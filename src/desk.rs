@@ -271,6 +271,17 @@ pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
     })
 }
 
+/// 命令头里写的模型是哪个：id、模型名、名字一样的，再是名字里带着它的（「sonnet」）；没有就照会话的来
+pub fn engine_like(name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    let all = models(false)["models"].take();
+    let all = all.as_array()?;
+    let names = |model: &Value| ["id", "model", "title"].map(|key| model[key].as_str().unwrap_or("").to_lowercase());
+    let same = all.iter().find(|model| names(model).contains(&name));
+    let like = || all.iter().find(|model| names(model)[1..].iter().any(|other| other.contains(&name)));
+    same.or_else(like).filter(|_| !name.is_empty())?["id"].as_str().map(str::to_string)
+}
+
 /// 记忆页一次最多给几条
 const MEMORIES: usize = 200;
 
@@ -286,6 +297,8 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
         "mcp.switch" => crate::mcp::switch(need("name")?, params["on"] == true).map(done),
         "mcp.remove" => crate::mcp::forget(need("name")?).map(done),
         "mcp.check" => crate::mcp::check(need("name")?).map(|tools| json!({ "tools": tools })),
+        "mcp.login" => crate::mcp::sign_in(need("name")?, need("redirect")?).map(|url| json!({ "url": url })),
+        "mcp.login.finish" => crate::mcp::signed_in(need("state")?, need("code")?).map(|names| json!({ "names": names })),
         "memory.list" => {
             let (items, total) = book.list(text("query"), MEMORIES);
             Ok(json!({ "items": items, "total": total }))

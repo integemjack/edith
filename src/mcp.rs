@@ -187,17 +187,47 @@ pub fn switch(name: &str, on: bool) -> Result<(), String> {
 /// 删掉：写着它的那层里去掉，本地那层记的开关也去掉
 pub fn forget(name: &str) -> Result<(), String> {
     let (layer, key) = defined_in(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
+    let url = address(name);
     write(layer, &key, None)?;
     if layer == Layer::Project && read_layer(Layer::Local).contains_key(&key) {
         write(Layer::Local, &key, None)?;
     }
     detach(name);
+    if let Ok(url) = url
+        && !configs().keys().any(|name| address(name).as_deref() == Ok(url.as_str()))
+    {
+        crate::mcp_auth::forget(&url);
+    }
     Ok(())
 }
 
+/// 这个服务的网址（本机起的没有）
+fn address(name: &str) -> Result<String, String> {
+    let config = configs().remove(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
+    config["url"].as_str().map(expand).ok_or("它是本机起的，不用登录".into())
+}
+
+/// 登录：开始（回要打开的网页）；浏览器跳回来之后换令牌
+pub fn sign_in(name: &str, redirect: &str) -> Result<String, String> {
+    let config = configs().remove(name).map(|config| expand_all(&config)).unwrap_or(Value::Null);
+    crate::mcp_auth::begin(&address(name)?, &config, redirect)
+}
+
+pub fn signed_in(state: &str, code: &str) -> Result<Vec<String>, String> {
+    let url = crate::mcp_auth::finish(state, code)?;
+    let names: Vec<String> = configs().into_keys().filter(|name| address(name).as_deref() == Ok(url.as_str())).collect();
+    for name in &names {
+        detach(name);
+    }
+    Ok(names)
+}
+
+pub const NEEDS_SIGN_IN: &str = "要登录";
+
 /// 连上看看有几个工具
 pub fn check(name: &str) -> Result<usize, String> {
-    ensure(name)?;
+    // 界面看到「要登录」就给登录按钮
+    ensure(name).map_err(|error| if error.contains("Authentication required") { NEEDS_SIGN_IN.to_string() } else { error })?;
     Ok(LIMBS.read().unwrap().get(name).map_or(0, |limb| limb.tools.len()))
 }
 
@@ -542,14 +572,30 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
         }
     };
     let url = data.get("url").and_then(Value::as_str).unwrap_or("");
-    let mut request = crate::http::agent().post(url);
-    for pair in data.get("headers").and_then(Value::as_array).into_iter().flatten() {
-        if let (Some(key), Some(value)) = (pair.get(0).and_then(Value::as_str), pair.get(1).and_then(Value::as_str)) {
-            request = request.header(key, value);
+    let pairs = data.get("headers").and_then(Value::as_array).into_iter().flatten();
+    let headers: Vec<(&str, &str)> = pairs.filter_map(|pair| Some((pair.get(0)?.as_str()?, pair.get(1)?.as_str()?))).collect();
+    // 配置里自己写了令牌的照它的；登录过的带上登录来的
+    let own = headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+    let send = |token: Option<&str>| {
+        let mut request = crate::http::agent().post(url);
+        for (key, value) in &headers {
+            request = request.header(*key, *value);
         }
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        request.send(data.get("body").and_then(Value::as_str).unwrap_or(""))
+    };
+    let token = if own { None } else { crate::mcp_auth::token(url, None) };
+    let mut sent = send(token.as_deref());
+    // 令牌被拒了：续一次再试
+    if let (Ok(response), Some(used)) = (&sent, &token)
+        && response.status().as_u16() == 401
+        && let Some(fresh) = crate::mcp_auth::token(url, Some(used))
+    {
+        sent = send(Some(&fresh));
     }
-    let body = data.get("body").and_then(Value::as_str).unwrap_or("").to_string();
-    let mut response = match request.send(body) {
+    let mut response = match sent {
         Ok(response) => response,
         Err(error) => return finish(Some(&error.to_string()), false),
     };

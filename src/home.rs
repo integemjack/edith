@@ -122,6 +122,21 @@ pub fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// 写只有自己能读的（令牌）：先建好空的、收紧权限，再写内容
+pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let failed = |error: std::io::Error| format!("写不了 {}：{error}", path.display());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let done = options.open(&temp).and_then(|mut file| {
+        std::io::Write::write_all(&mut file, format!("{value:#}\n").as_bytes())?;
+        std::fs::rename(&temp, path)
+    });
+    done.inspect_err(|_| drop(std::fs::remove_file(&temp))).map_err(failed)
+}
+
 /// 先写临时文件再换名（写到一半退出不留半份）
 pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;

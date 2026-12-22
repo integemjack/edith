@@ -26,11 +26,15 @@ impl Drop for FakeModel {
 }
 
 pub fn fake_model(log: &Path) -> FakeModel {
+    fake_server("model.py", &["0", &log.to_string_lossy()])
+}
+
+/// 起一个自己挑端口、打出来的假服务
+pub fn fake_server(script: &str, arguments: &[&str]) -> FakeModel {
     let mut child = Command::new(python())
         .arg("-u")
-        .arg(fake("model.py"))
-        .arg("0")
-        .arg(log)
+        .arg(fake(script))
+        .args(arguments)
         .stdout(Stdio::piped())
         .spawn()
         .expect("起不了假模型（要 python3）");

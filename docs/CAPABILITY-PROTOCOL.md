@@ -256,7 +256,9 @@ EDITH                                  能力
 | `tools.switch` | `{name, on}` | 关掉 / 打开一个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |
 | `mcp.add` | `{name?, what}` | `{names}`：加 MCP 服务，记进全局的 `mcp.json`。`what` 认三种：启动它的命令（前面可以带 `KEY=值`）、网址、粘贴的 JSON（整段 `mcpServers` 或其中一项）。没给名字就照包名、网址起。不在这里连 |
 | `mcp.switch` / `mcp.remove` | `{name, on}` / `{name}` | 关掉 / 打开、删掉：改写着它的那层；项目的 `.mcp.json` 的开关记在本地那层 |
-| `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因 |
+| `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因；要登录的报「要登录」 |
+| `mcp.login` | `{name, redirect}` | `{url}`：开始登录（OAuth 2.1 + PKCE）。界面在自己那台打开 `url`，在 `redirect`（只许 `http://127.0.0.1:端口/…`）上等浏览器跳回来 |
+| `mcp.login.finish` | `{state, code}` | `{names}`：拿跳回来的两样换令牌，回能用上的服务。令牌记在 `~/.edith/mcp-auth.json`，快到期、被拒时大脑自己续 |
 | `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
 | `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
 | `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |

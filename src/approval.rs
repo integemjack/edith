@@ -402,6 +402,18 @@ fn mode_allows(name: &str, arguments: &Map<String, Value>, mode: Option<&str>, s
     }
 }
 
+/// 不用问人就能做（命令正文里的 !`命令` 先跑不先跑）：没有 deny 规则拦着，而且模式放行、规则放开或者命令自己放开了
+pub fn free(name: &str, arguments: &Map<String, Value>, cwd: &Path, mode: Option<&str>, grants: &[crate::commands::Grant]) -> bool {
+    let Some(need) = classify(name, arguments, cwd) else { return true };
+    !need.sensitive
+        && !need.private_network
+        && !rules("deny").iter().any(|rule| matches(rule, &need))
+        && (auto()
+            || mode_allows(name, arguments, mode, need.stop)
+            || rules("allow").iter().any(|rule| matches(rule, &need))
+            || grants.iter().any(|grant| grant.allows(name, &need.target, cwd)))
+}
+
 /// 用工具之前：要批准的去问；不许做返回原因（交给模型）。Ok 里是许不许访问本机 / 内网（fetch_url 每一跳都看）
 pub fn check(
     call: &str,
@@ -454,6 +466,15 @@ pub fn check(
         && !need.private_network
         && !need.sensitive
         && mode_allows(name, arguments, context.prefs.mode.as_deref(), need.stop)
+    {
+        return Ok(false);
+    }
+    // 用户这一轮打的命令（allowed-tools）放开了的
+    if !forced
+        && !guest
+        && !need.sensitive
+        && !need.private_network
+        && context.grants.iter().any(|grant| grant.allows(name, &need.target, cwd))
     {
         return Ok(false);
     }

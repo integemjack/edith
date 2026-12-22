@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use common::{command, edith, fake, fake_model, python, scratch, text};
+use common::{command, edith, fake, fake_model, fake_server, python, scratch, text};
 use serde_json::{Value, json};
 
 /// 写 capabilities.json：假能力，script 是它握手后按时发的消息
@@ -1033,6 +1033,22 @@ fn slash_commands_and_files_from_the_desktop() {
         desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "commands": true })).unwrap();
         desk.until("做完", done);
     }
+    // 头里的 model、allowed-tools；正文里的 !`命令`：放开了的先跑好，没放开的让模型跑（那时照常问）
+    write(
+        home.join("commands/看.md"),
+        "---\nmodel: 小号\nallowed-tools: Bash(echo:*), Read\n---\n现在：!`echo 甲$1`\n然后：!`touch 不该有`\n调用工具 run_shell 参数 {\"command\":\"echo 跑到了\"}",
+    );
+    write(
+        home.join("config.json"),
+        &json!({ "permissions": { "deny": ["run_shell(touch*)"] }, "engines": [{ "id": "small", "title": "小号", "baseURL": format!("http://127.0.0.1:{}/v1", model.port), "model": "fake-small", "apiKey": "k" }] }).to_string(),
+    );
+    desk.ask("sense", json!({ "text": "/看 乙", "kind": "user", "session": id, "commands": true })).unwrap();
+    desk.until("做完", done);
+    let sent = std::fs::read_to_string(&log).unwrap();
+    let last = sent.lines().last().unwrap();
+    assert!(last.contains("fake-small") && last.contains("甲乙") && last.contains("先用 run_shell 运行 `touch 不该有`"), "没展开对");
+    assert!(last.contains("跑到了") && !last.contains("没做："), "放开了的不用批准");
+    assert!(!work.join("不该有").exists());
     // 没说 commands 的（Friday 的网关自己展开）：原样
     desk.say(id, "/git:发版 只聊天");
     let stored = desk.ask("sessions.get", json!({ "id": id })).unwrap();
@@ -1047,7 +1063,7 @@ fn slash_commands_and_files_from_the_desktop() {
     assert!(said[1].0.contains("先装 qpdf"), "{said:?}");
     assert_eq!((&said[0].1, &said[1].1), (&json!("/git:发版 1.2"), &json!("/PDF")));
     assert!(said[2].0.starts_with("/没有的 x") && said[2].1.is_null(), "{said:?}");
-    assert!(said[3].0.starts_with("/git:发版 只聊天") && said[3].1.is_null(), "{said:?}");
+    assert!(said.last().unwrap().0.starts_with("/git:发版 只聊天") && said.last().unwrap().1.is_null(), "{said:?}");
     let sent = std::fs::read_to_string(&log).unwrap();
     assert!(sent.contains("给 1.2 打标签") && !sent.contains("x_edith_typed"));
     // 标题、搜索按打的那句
@@ -1154,6 +1170,68 @@ fn a_running_sub_agent_can_be_told_more() {
     }
     // 交回了的补不了
     assert!(desk.ask("agents.send", json!({ "id": agent, "text": "再看看" })).is_err());
+}
+
+/// 开一个网址，回 (跳去哪, 正文)
+fn open(url: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_once('/').unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    write!(stream, "GET /{path} HTTP/1.0\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    let to = head.lines().find_map(|line| line.strip_prefix("Location: ")).unwrap_or("").to_string();
+    (to, body.to_string())
+}
+
+#[test]
+fn signs_in_to_an_mcp_server() {
+    let (work, home) = scratch("signin");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let server = fake_server("signin.py", &[]);
+    let at = |path: &str| format!("http://127.0.0.1:{}{path}", server.port);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.ask("mcp.add", json!({ "name": "s", "what": at("/mcp") })).unwrap();
+    assert_eq!(desk.ask("mcp.check", json!({ "name": "s" })).unwrap_err()["message"], "要登录");
+    let login = |desk: &mut Desk, redirect: &str| desk.ask("mcp.login", json!({ "name": "s", "redirect": redirect }));
+    assert!(login(&mut desk, "https://evil.example/").is_err(), "只许跳回本机");
+    let page = login(&mut desk, "http://127.0.0.1:4567/back").unwrap()["url"].as_str().unwrap().to_string();
+    let (back, _) = open(&page);
+    assert!(back.starts_with("http://127.0.0.1:4567/back?"), "{back}");
+    let value = |key: &str| back.split(['?', '&']).find_map(|part| part.strip_prefix(key)).unwrap().to_string();
+    let (code, state) = (value("code="), value("state="));
+    assert!(desk.ask("mcp.login.finish", json!({ "state": "别人的", "code": code })).is_err());
+    assert_eq!(desk.ask("mcp.login.finish", json!({ "state": state, "code": code })).unwrap()["names"], json!(["s"]));
+    assert!(desk.ask("mcp.login.finish", json!({ "state": state, "code": code })).is_err(), "一次登录只用一回");
+    assert_eq!(desk.ask("mcp.check", json!({ "name": "s" })).unwrap()["tools"], 1);
+    // 令牌只有自己能读，不进配置、不回给界面
+    let kept = std::fs::read_to_string(home.join("mcp-auth.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    let token = kept[at("/mcp")]["access"].as_str().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(home.join("mcp-auth.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(!std::fs::read_to_string(home.join("mcp.json")).unwrap().contains(token));
+    assert!(!desk.ask("tools.list", json!({})).unwrap().to_string().contains(token));
+    // 令牌被作废：续一次接着用
+    open(&at("/revoke"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e93";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let said = r#"调用工具 load_tools 参数 {"names":["s"]}"#;
+    for said in [said, "调用工具 s__whoami"] {
+        desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "mode": "full" })).unwrap();
+        desk.until("做完", done);
+    }
+    let stored = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].to_string();
+    assert!(stored.contains("登录的人"), "续了令牌没用上");
+    assert_eq!(open(&at("/count")).1, "2", "登录一次、续一次");
+    desk.ask("mcp.remove", json!({ "name": "s" })).unwrap();
+    assert_eq!(std::fs::read_to_string(home.join("mcp-auth.json")).unwrap().trim(), "{}", "删掉服务，令牌也不留");
 }
 
 #[test]

@@ -127,7 +127,7 @@ fn query_value(url: &str, key: &str) -> Option<String> {
 }
 
 /// 网址编码（查询参数的值）
-fn encode(text: &str) -> String {
+pub fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),

@@ -21,6 +21,7 @@ mod home;
 mod http;
 mod instance;
 mod mcp;
+mod mcp_auth;
 mod memory;
 mod merge;
 mod migrate;

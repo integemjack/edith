@@ -1,9 +1,11 @@
 //! 界面上打「/」用的：命令（同 Claude Code 的 commands：一个 .md 就是一条，规则同 Friday 网关的 mod commands）和技能；打「@」找的文件。
 //! 只有说了 `commands: true` 的话才认（桌面端）；Friday 的网关自己展开好了才交来，不经过这里。
-//! 命令头里的 allowed-tools、model 不认（照会话的权限模式和模型来），正文里的 !`命令` 不替它跑，写明让模型先跑。
+//! 命令头里的 model 换这一轮的模型；allowed-tools 放开的调用这一轮不用批准；正文里的 !`命令`：不用批准的先跑好把输出放进去，
+//! 要批准的写明让模型自己跑（那时照常问）。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,13 +94,89 @@ pub fn known(text: &str) -> bool {
     })
 }
 
-/// 展开成交给模型的那段；不是命令、技能回 None
-pub fn expand(text: &str) -> Option<String> {
+/// 展开了的：交给模型的那段、头里放开的调用、头里要的模型（engines 里的 id）
+#[derive(Debug, Default)]
+pub struct Expanded {
+    pub text: String,
+    pub grants: Vec<Grant>,
+    pub engine: Option<String>,
+}
+
+/// allowed-tools 里的一条：工具（EDITH 的名字）、目标（空 = 都行；末尾 * 按前缀）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grant {
+    tool: String,
+    pattern: String,
+}
+
+/// 头里的 allowed-tools：逗号、空白、YAML 列表都认，括号里的不拆（Bash(git add:*)）
+fn grants(value: &str) -> Vec<Grant> {
+    let (mut rules, mut depth) = (vec![String::new()], 0usize);
+    for c in value.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (c.is_whitespace() || matches!(c, ',' | '，' | '[' | ']' | '"' | '\'')) => {
+                rules.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        rules.last_mut().unwrap().push(c);
+    }
+    let rules = rules.iter().filter(|rule| !rule.is_empty() && *rule != "-");
+    rules
+        .map(|rule| {
+            let (tool, rest) = rule.split_once('(').unwrap_or((rule, ""));
+            let pattern = rest.trim_end_matches(')').trim().replace(":*", " *");
+            Grant {
+                tool: friday_core::tool_aliases::canonical_name(tool.trim()),
+                pattern: if pattern == "*" { String::new() } else { pattern },
+            }
+        })
+        .collect()
+}
+
+impl Grant {
+    /// 对不对得上：target 是命令原文，或文件的绝对路径。写了范围的，几条命令连着写的、路径里带 .. 的不认（只看得出第一条是什么）
+    pub fn allows(&self, tool: &str, target: &str, cwd: &Path) -> bool {
+        if self.tool != tool {
+            return false;
+        }
+        if self.pattern.is_empty() {
+            return true;
+        }
+        if tool == "run_shell" {
+            if target.contains([';', '|', '&', '\n', '`', '<', '>']) || target.contains("$(") {
+                return false;
+            }
+            return match self.pattern.strip_suffix('*') {
+                // 「git add *」也认光写 git add 的
+                Some(prefix) => target.starts_with(prefix) || target == prefix.trim_end(),
+                None => target == self.pattern,
+            };
+        }
+        let whole = slash_path(&crate::tools::resolve(&self.pattern, cwd));
+        !target.contains("..") && if whole.contains('*') { target.starts_with(whole.trim_end_matches('*')) } else { target == whole }
+    }
+}
+
+/// 展开成交给模型的那段；不是命令、技能回 None。mode：这段会话的权限模式（决定 !`命令` 先不先跑）
+pub fn expand(text: &str, cwd: &Path, mode: Option<&str>, cancel: &AtomicBool) -> Option<Expanded> {
     let (name, arguments) = typed(text)?;
+    let mut out = Expanded::default();
     let (name, file, body) = match commands().into_iter().find(|command| command.name.eq_ignore_ascii_case(name)) {
         Some(command) => {
-            let (_, body) = split_header(&std::fs::read_to_string(&command.file).ok()?);
-            (command.name, command.file, fill(&body, arguments))
+            let (header, body) = split_header(&std::fs::read_to_string(&command.file).ok()?);
+            out.grants = grants(&field(&header, "allowed-tools").unwrap_or_default());
+            out.engine = field(&header, "model").and_then(|model| crate::desk::engine_like(&model));
+            let grants = out.grants.clone();
+            let mut run = |line: &str| {
+                let asked = Map::from_iter([("command".to_string(), json!(line)), ("timeout_seconds".to_string(), json!(30))]);
+                crate::approval::free("run_shell", &asked, cwd, mode, &grants)
+                    .then(|| crate::tools::run_shell(line, Some(30), cwd, cancel).text)
+            };
+            (command.name, command.file, fill(&body, arguments, &mut run))
         }
         None => {
             let skill = skills::list().into_iter().find(|skill| skill.name.eq_ignore_ascii_case(name))?;
@@ -108,7 +186,9 @@ pub fn expand(text: &str) -> Option<String> {
     };
     let arguments = if arguments.is_empty() { "（没有）" } else { arguments };
     let values = [("name", name), ("arguments", arguments.to_string()), ("file", slash_path(&file)), ("body", body)];
-    Some(friday_core::prompts::text("command.prompt", &values.map(|(key, value)| (key.to_string(), value)).into_iter().collect(), None))
+    out.text =
+        friday_core::prompts::text("command.prompt", &values.map(|(key, value)| (key.to_string(), value)).into_iter().collect(), None);
+    Some(out)
 }
 
 /// 按空白拆参数，认单双引号
@@ -129,8 +209,8 @@ pub fn split_arguments(arguments: &str) -> Vec<String> {
     parts
 }
 
-/// 正文里的 $ARGUMENTS、$1 换成参数（一处都没用到就接在最后），!`命令` 换成让模型先跑
-fn fill(body: &str, arguments: &str) -> String {
+/// 正文里的 $ARGUMENTS、$1 换成参数（一处都没用到就接在最后），!`命令` 换成它的输出；run 回 None 的（要批准）写明让模型先跑
+fn fill(body: &str, arguments: &str, run: &mut dyn FnMut(&str) -> Option<String>) -> String {
     static MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$ARGUMENTS|\$([1-9][0-9]?)|!`([^`\n]+)`").unwrap());
     let positional = split_arguments(arguments);
     let argument = |index: &str| positional.get(index.parse::<usize>().unwrap_or(1) - 1).cloned().unwrap_or_default();
@@ -152,7 +232,8 @@ fn fill(body: &str, arguments: &str) -> String {
     for found in MARKS.captures_iter(body).filter(|found| found.get(2).is_some()) {
         let whole = found.get(0).unwrap();
         out += &place(&body[last..whole.start()]);
-        out += &format!("（先用 run_shell 运行 `{}`，用它的输出）", place(&found[2]));
+        let line = place(&found[2]);
+        out += &run(&line).unwrap_or_else(|| format!("（先用 run_shell 运行 `{line}`，用它的输出）"));
         last = whole.end();
     }
     out += &place(&body[last..]);
@@ -243,12 +324,12 @@ mod tests {
 
     #[test]
     fn fills_arguments_and_leaves_shell_to_the_model() {
-        assert_eq!(fill("看 $1 和 $ARGUMENTS", "a \"b c\""), "看 a 和 a \"b c\"");
-        assert_eq!(fill("第二个是 $2。", "a \"b c\""), "第二个是 b c。");
-        assert_eq!(fill("做这个", "x y"), "做这个\n\nARGUMENTS: x y");
-        assert_eq!(fill("状态 !`git log $1`", "main"), "状态 （先用 run_shell 运行 `git log main`，用它的输出）");
+        assert_eq!(fill("看 $1 和 $ARGUMENTS", "a \"b c\"", &mut |_| None), "看 a 和 a \"b c\"");
+        assert_eq!(fill("第二个是 $2。", "a \"b c\"", &mut |_| None), "第二个是 b c。");
+        assert_eq!(fill("做这个", "x y", &mut |_| None), "做这个\n\nARGUMENTS: x y");
+        assert_eq!(fill("状态 !`git log $1`", "main", &mut |_| None), "状态 （先用 run_shell 运行 `git log main`，用它的输出）");
         // 参数里带的不当命令
-        assert_eq!(fill("说 $1", "'!`rm x`'"), "说 !`rm x`");
+        assert_eq!(fill("说 $1", "'!`rm x`'", &mut |_| None), "说 !`rm x`");
         assert_eq!((typed("/发版 1.2"), typed("/Users/a b"), typed("你好"), typed("/")), (Some(("发版", "1.2")), None, None, None));
     }
 
@@ -270,5 +351,28 @@ mod tests {
         );
         assert_eq!((rank("src/main.rs", "smr"), rank("src/main.rs", "xyz"), rank("main/", "main")), (Some(3), None, Some(0)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allowed_tools_cover_what_they_say() {
+        let cwd = Path::new("/w");
+        let all = grants("Bash(git add:*), Bash(npm test) Read, Write(src/*)");
+        let ok = |tool: &str, target: &str| all.iter().any(|grant| grant.allows(tool, target, cwd));
+        assert!(ok("run_shell", "git add a") && ok("run_shell", "git add") && ok("run_shell", "npm test"));
+        // 写了范围的：别的命令、几条连着的、换行的都不算
+        for bad in [
+            "git push",
+            "git address",
+            "npm test x",
+            "git add a; rm -rf /",
+            "git add a && b",
+            "git add `x`",
+            "git add $(x)",
+            "git add a\nrm b",
+        ] {
+            assert!(!ok("run_shell", bad), "{bad}");
+        }
+        assert!(ok("read_file", "/x") && ok("write_file", "/w/src/a") && !ok("write_file", "/w/b") && !ok("write_file", "/w/src/../b"));
+        assert_eq!(grants("\n- Bash\n- Edit").iter().map(|grant| grant.tool.as_str()).collect::<Vec<_>>(), ["run_shell", "edit_file"]);
     }
 }

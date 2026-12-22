@@ -446,20 +446,28 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if session.title.is_empty() {
         session.title = input.text.replace('\n', " ").chars().take(40).collect();
     }
-    let model = match Model::load_engine(input.origin.prefs.engine.as_deref()) {
+    let cwd = PathBuf::from(&session.cwd);
+    let cwd = if cwd.is_dir() { cwd } else { crate::home::user_home() };
+    // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
+    let mut prefs = input.origin.prefs.clone();
+    let expanded = if input.origin.commands && !input.interjected {
+        crate::commands::expand(&input.text, &cwd, prefs.mode.as_deref(), cancel)
+    } else {
+        None
+    };
+    if let Some(engine) = expanded.as_ref().and_then(|command| command.engine.clone()) {
+        prefs.engine = Some(engine);
+    }
+    let model = match Model::load_engine(prefs.engine.as_deref()) {
         Ok(model) => model,
         Err(message) => return failed(message),
     };
-    let cwd = PathBuf::from(&session.cwd);
-    let cwd = if cwd.is_dir() { cwd } else { crate::home::user_home() };
     // v2.86 存档里是原样的历史：每轮开头成批整理较早的部分怎么交给模型（folds.rs），照标记拼出这一轮的那份
     let echoes = crate::folds::echoes_reasoning(&model.base_url, &model.model);
     let change = crate::folds::fold(&session.history, &mut session.folds, echoes);
     let turn_number = crate::folds::next_turn(&session.history);
     let pending = Arc::new(Mutex::new(Vec::<Value>::new()));
-    // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
-    let expanded = if input.origin.commands && !input.interjected { crate::commands::expand(&input.text) } else { None };
-    let said = expanded.as_deref().unwrap_or(&input.text);
+    let said = expanded.as_ref().map_or(&input.text, |command| &command.text);
     let asks = {
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.to_string()).or_default();
@@ -473,7 +481,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     };
     let context = brain::Context {
         session: session_id.to_string(),
-        prefs: input.origin.prefs.clone(),
+        prefs,
         turn: input.turn.clone(),
         tools: input.origin.tools.clone(),
         origin: input.origin.capability.clone(),
@@ -484,6 +492,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         history_turn: Some(turn_number),
         prior_calls: Some(Arc::new(brain::calls_with_folds(&session.history, &session.folds))),
         pending: Some(pending.clone()),
+        grants: expanded.as_ref().map(|command| command.grants.clone()).unwrap_or_default(),
     };
     let recorder = Mutex::new(crate::checks::Recorder::default());
     let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));

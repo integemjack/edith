@@ -84,6 +84,8 @@ pub struct Context {
     pub prior_calls: Option<std::sync::Arc<Vec<Value>>>,
     /// v2.86 这一轮前面几段（交付检查追的、钩子让接着做的）已经接上、还没存档的消息（read_history 看这一轮用）
     pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+    /// 用户这一轮打的命令（allowed-tools）放开的调用：不用批准（子智能体不带）
+    pub grants: Vec<crate::commands::Grant>,
 }
 
 /// 这一轮按什么来（sense 带来的，只认全权的连接；没给的照 EDITH 自己的规则和 config.json）

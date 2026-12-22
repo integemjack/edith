@@ -366,7 +366,7 @@ fn change(arguments: &Map<String, Value>) -> Change {
 
 /// 跑命令：Unix 用登录时的 shell（$SHELL，没有用 /bin/sh），Windows 用 PowerShell；标准输出和错误按到达顺序合在一起；
 /// 超时或被停下时整组进程一起结束
-fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &AtomicBool) -> Outcome {
+pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &AtomicBool) -> Outcome {
     if command.trim().is_empty() {
         return Outcome::failed("command 是空的");
     }
