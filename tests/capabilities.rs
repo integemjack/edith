@@ -977,6 +977,11 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     let level = desk.ask("files.list", json!({ "path": work })).unwrap();
     assert!(level["items"].as_array().unwrap().iter().any(|item| item["name"] == "a.bin" && item["dir"] == false), "{level}");
     assert!(desk.ask("files.list", json!({ "path": work.join("没有这个") })).is_err());
+    let space = desk.ask("space.list", json!({})).unwrap();
+    let talks = space["items"].as_array().unwrap().iter().find(|item| item["id"] == "talks").unwrap();
+    assert!(talks["bytes"].as_u64() > Some(0) && talks["spare"] == 0, "{space}");
+    assert!(desk.ask("space.clear", json!({ "id": "talks" })).is_err());
+    assert_eq!(desk.ask("space.clear", json!({ "id": "uploads" })).unwrap()["freed"], 0);
     let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
 }

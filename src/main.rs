@@ -35,6 +35,7 @@ mod question;
 mod secrets;
 mod sessions;
 mod skills;
+mod space;
 mod subagents;
 mod team;
 mod terminal;
