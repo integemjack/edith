@@ -807,11 +807,17 @@ fn every_approver_is_asked_and_the_rest_are_told() {
     assert_eq!(asked["method"], "approve", "{asked}");
     let other = second_messages.recv_timeout(Duration::from_secs(15)).expect("第二个没被问");
     assert_eq!(other["method"], "approve", "{other}");
-    // 第一个先答：第二个收到 approve.cancel
+    // 等着的时候才连上来的也问
+    let (_late, late_messages) = connect_as_approver(&home);
+    let late = late_messages.recv_timeout(Duration::from_secs(5)).expect("后连上来的没被问");
+    assert_eq!((late["method"].as_str(), &late["params"]["call"]), (Some("approve"), &asked["params"]["call"]), "{late}");
+    // 第一个先答：别的收到 approve.cancel
     writeln!(first, "{}", json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "decision": "allow" } })).unwrap();
     let cancel = second_messages.recv_timeout(Duration::from_secs(10)).expect("第二个没收到 approve.cancel");
     assert_eq!(cancel["method"], "approve.cancel", "{cancel}");
     assert_eq!(cancel["params"]["call"], asked["params"]["call"]);
+    let cancel = late_messages.recv_timeout(Duration::from_secs(10)).expect("后来的没收到 approve.cancel");
+    assert_eq!(cancel["method"], "approve.cancel", "{cancel}");
     assert!(wait_until(30, || work.join("w.txt").exists()), "批准了没写");
 }
 
@@ -994,9 +1000,17 @@ fn questions_are_answered_on_the_desktop() {
     let question = asked(&mut desk);
     let first = &question["params"]["questions"][0];
     assert_eq!((first["options"][0]["detail"].as_str(), first["recommended"].as_i64()), (Some("占地方"), Some(1)), "{question}");
-    desk.write(json!({ "jsonrpc": "2.0", "id": question["id"], "result": { "answers": ["卡片"] } }));
+    // 第一个还连着，换一个后连上的来答：第一个收掉
+    let mut other = Desk::attach(&home, model.port, &work);
+    let early = other.events.iter().position(|message| message["method"] == "question");
+    let same =
+        early.map(|at| other.events.remove(at)).unwrap_or_else(|| other.until("也来问", |message| message["method"] == "question"));
+    assert_eq!(same["params"], question["params"]);
+    other.write(json!({ "jsonrpc": "2.0", "id": same["id"], "result": { "answers": ["卡片"] } }));
+    desk.until("第一个收掉", |message| message["method"] == "question.cancel" && message["params"]["session"] == id);
     let answer = desk.until("做完", done)["params"]["data"]["answer"].to_string();
     assert!(answer.contains("哪种样式 → 卡片"), "{answer}");
+    drop(other);
     // 不点，另外说一句：收掉题，照那句接着做
     asked(&mut desk);
     desk.ask("sense", json!({ "text": "先不管样式，瀑布流", "kind": "user", "session": id, "urgency": "interject" })).unwrap();

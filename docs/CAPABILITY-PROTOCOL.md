@@ -379,7 +379,7 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 `call` 是哪一个工具调用（同 `tool` 事件的 `id`）：界面按它把「允许 / 拒绝」放在那张工具卡片上。子 Agent 要做的还带 `agent`（它的 id）：
 那张卡片在它的运行记录里（`agent.event` 的 `tool`），不在主会话这一轮。
 
-能批准的全权连接有几个（几个 Friday 客户端开着）就都问，谁先答算谁的；其余的收一条 `approve.cancel`（通知 `{session, call, agent}`），把待确认收掉。
+能批准的全权连接有几个（几个 Friday 客户端开着）就都问，等着的时候才连上来的也问，谁先答算谁的；其余的收一条 `approve.cancel`（通知 `{session, call, agent}`），把待确认收掉。
 
 回话：`{"decision": "allow" | "always" | "deny", "reason"?: "…"}`。`always`：这个会话里同类的都行；`deny` 的 `reason` 交给模型。
 最多等 10 分钟，这一轮被停下就不等了。没人能批的就不做——`edith run`（一直开着的大脑）例外：等能批准的连上来再问它（同样最多 10 分钟，
@@ -402,7 +402,7 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 
 ### 6.5.1 `question`（请求）
 
-模型拿不准、用 `ask_user` 问用户时，EDITH 问全部声明了 `asks` 的全权连接，谁先答算谁的，其余的收一条 `question.cancel`（通知 `{session, call}`）：
+模型拿不准、用 `ask_user` 问用户时，EDITH 问全部声明了 `asks` 的全权连接（等着的时候才连上来的也问），谁先答算谁的，其余的收一条 `question.cancel`（通知 `{session, call}`）：
 
 ```json
 {"jsonrpc": "2.0", "id": 31, "method": "question", "params": {

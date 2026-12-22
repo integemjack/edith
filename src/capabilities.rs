@@ -1638,9 +1638,10 @@ pub fn can_answer(name: &str) -> bool {
 }
 
 /// 同一件事问几个连着的（几个客户端都显示），谁先答算谁的；其余的不再等、收一条 `<method>.cancel`（界面收掉）。
+/// can：谁能答；等着的时候才连上来的也问（藏着没退的客户端也算连着，换一台打开的照样要能答）。
 /// elsewhere：别处先有了结果。没人能答、问着的都断了、停下了返回 None
 fn first_answer<T>(
-    asked: &[Arc<Capability>],
+    can: impl Fn(&Capability) -> bool,
     method: &'static str,
     request: &Value,
     timeout: Duration,
@@ -1649,21 +1650,30 @@ fn first_answer<T>(
     parse: impl Fn(&str, Result<Value, String>) -> T,
 ) -> Option<T> {
     // 已经停下了就不问（ask_once 问完一遍没答案会再问一遍）：不然这一问和收掉它的 cancel 抢着发，界面上留下作废的
-    if asked.is_empty() || cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) {
         return None;
     }
     let settled = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = mpsc::channel::<(String, Result<Value, Value>)>();
-    for capability in asked {
-        let (capability, request, sender, settled) = (capability.clone(), request.clone(), sender.clone(), settled.clone());
-        std::thread::spawn(move || {
-            let reply = capability.request(method, request, timeout, Some(&settled));
-            let _ = sender.send((capability.name.clone(), reply));
-        });
-    }
-    drop(sender);
+    let mut asked: Vec<Arc<Capability>> = Vec::new();
+    let mut waiting = 0;
     let mut outcome = None;
     while !cancel.load(Ordering::Relaxed) {
+        for capability in native() {
+            if !can(&capability) || asked.iter().any(|one| Arc::ptr_eq(one, &capability)) {
+                continue;
+            }
+            asked.push(capability.clone());
+            waiting += 1;
+            let (request, sender, settled) = (request.clone(), sender.clone(), settled.clone());
+            std::thread::spawn(move || {
+                let reply = capability.request(method, request, timeout, Some(&settled));
+                let _ = sender.send((capability.name.clone(), reply));
+            });
+        }
+        if waiting == 0 {
+            break;
+        }
         outcome = elsewhere();
         if outcome.is_some() {
             break;
@@ -1674,13 +1684,12 @@ fn first_answer<T>(
                 break;
             }
             // 问着问着断了（客户端关了）：等别的答；都断了当没人能答，等着的会改问下一个连上来的
-            Ok((_, Err(error))) if error_text(&error) == GONE => {}
+            Ok((_, Err(error))) if error_text(&error) == GONE => waiting -= 1,
             Ok((name, Err(error))) => {
                 outcome = Some(parse(&name, Err(error_text(&error))));
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(_) => {}
         }
     }
     settled.store(true, Ordering::Relaxed);
@@ -1694,13 +1703,10 @@ fn first_answer<T>(
 /// 请能力批准（approve 请求）。who：只问这一个（交话的那个能力）；None：问全部能批准的全权能力
 pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> Option<crate::approval::Decision> {
     use crate::approval::Decision;
-    let approvers: Vec<Arc<Capability>> = native()
-        .into_iter()
-        .filter(|capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who))
-        .collect();
+    let can = |capability: &Capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who);
     // 别处替用户答了（approvals.resolve）：算它的
     let elsewhere = || crate::approval::take_answer(request);
-    first_answer(&approvers, "approve", request, Duration::from_secs(600), cancel, elsewhere, |name, reply| match reply {
+    first_answer(can, "approve", request, Duration::from_secs(600), cancel, elsewhere, |name, reply| match reply {
         Ok(result) => Decision::parse(&result),
         Err(error) => Decision::Deny(format!("「{name}」没答上：{error}")),
     })
@@ -1708,11 +1714,10 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
 
 /// 请用户答题（question 请求）：问全部能答题的界面，回它答的（没答上的当跳过）；都断了、这时用户另外说了话返回 None
 pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
-    let asked: Vec<Arc<Capability>> = native().into_iter().filter(|capability| capability.asks && capability.full()).collect();
+    let can = |capability: &Capability| capability.asks && capability.full();
     let session = request["session"].as_str().unwrap_or("");
     let elsewhere = || mind::has_more(session).then_some(None);
-    first_answer(&asked, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default()))
-        .flatten()
+    first_answer(can, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 
 /// 这个工具名是能力的只读动作
