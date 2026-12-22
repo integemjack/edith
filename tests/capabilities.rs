@@ -844,7 +844,7 @@ fn sessions_fork_truncate_and_copy() {
 
 /// 桌面客户端那一头：`edith --stdio attach 目录`，发一条、等它的回话
 struct Desk {
-    child: Running,
+    _child: Running,
     writer: std::process::ChildStdin,
     messages: std::sync::mpsc::Receiver<Value>,
     events: Vec<Value>,
@@ -854,7 +854,7 @@ struct Desk {
 impl Desk {
     fn attach(home: &Path, port: u16, work: &Path) -> Desk {
         use std::io::{BufRead, BufReader};
-        let mut child = command(home, port, work, &["--stdio", "attach", work.to_str().unwrap()])
+        let mut child = command(home, port, work, &["--stdio", "--linger", "2", "attach", work.to_str().unwrap()])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -870,7 +870,7 @@ impl Desk {
                 }
             }
         });
-        let mut desk = Desk { child: Running(child), writer, messages, events: Vec::new(), next: 1 };
+        let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
         let hello = desk.until(|message| message["method"] == "initialize");
         let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true });
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
@@ -951,7 +951,11 @@ fn desktop_edits_a_message_and_switches_back() {
     assert_eq!((prefs["mode"].as_str(), prefs["team"].as_str()), (Some("plan"), Some("default")));
     let file = desk.ask("files.put", json!({ "id": "u1", "name": "记.txt", "data": "5L2g" })).unwrap();
     assert_eq!(std::fs::read_to_string(file["path"].as_str().unwrap()).unwrap(), "你");
-    drop(desk.child);
+    // 大脑脱离这个进程跑着：断开后闲 2 秒自己退
+    drop(desk);
+    let registered = |entry: &std::fs::DirEntry| entry.path().extension().is_some_and(|extension| extension == "json");
+    let running = || std::fs::read_dir(home.join("instances")).unwrap().flatten().any(|entry| registered(&entry));
+    assert!(wait_until(20, || !running()), "大脑没退");
 }
 
 #[test]

@@ -319,7 +319,8 @@ fn first_user_text(history: &[Value]) -> String {
             _ => break,
         }
     }
-    text.replace('\n', " ")
+    // 随话带的附件清单不进标题
+    text.split("\n\n（附件，在这台机器上：").next().unwrap_or(text).replace('\n', " ")
 }
 
 /// 所有会话（新的在前），只有元数据
@@ -379,6 +380,8 @@ mod tests {
         let noted =
             vec![json!({ "role": "user", "content": "（能力「friday」记下了下面这段，不用回复，之后用得着时参考）\n/loop 10m 看 CI" })];
         assert_eq!(first_user_text(&noted), "/loop 10m 看 CI");
+        let attached = vec![json!({ "role": "user", "content": "看看这个\n\n（附件，在这台机器上：/a/b.txt、/a/c.png）" })];
+        assert_eq!(first_user_text(&attached), "看看这个");
         // 助手替用户转达的那一行说明也不算（补充进来的有两行）
         let relayed = vec![
             json!({ "role": "user", "content": "（这条是「助手」替用户转达的：「」里引的是用户原话；其余是助手的建议。）\n把「跑测试」做完" }),
