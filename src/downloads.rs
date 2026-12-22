@@ -163,6 +163,19 @@ pub fn install(name: &str) -> Result<String, String> {
     install_from(&index()?, name)
 }
 
+/// 装过的、有新版的才装，回装上的版本；不是 edith tools 装的不碰
+pub fn update(name: &str) -> Result<Option<String>, String> {
+    let current = installed()[name]["version"].as_str().unwrap_or("").to_string();
+    if current.is_empty() {
+        return Ok(None);
+    }
+    let index = index()?;
+    if index["tools"].get(name).is_none_or(|tool| version_of(&index, tool) == current) {
+        return Ok(None);
+    }
+    install_from(&index, name).map(Some)
+}
+
 fn install_from(index: &Value, name: &str) -> Result<String, String> {
     let tool = index["tools"].get(name).ok_or(format!("edith.tools 里没有 {name}（edith tools 看有哪些）"))?;
     let asset = tool["assets"].get(platform()).ok_or(format!("{name} 没有这个平台（{}）的包", platform()))?;

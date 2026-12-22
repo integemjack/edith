@@ -71,6 +71,15 @@ fn installs_checks_and_resolves_tools() {
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("edith "), "装上的程序跑不起来");
     let listed = with_index(&home, model.port, &work, &index, &["tools"]);
     assert!(String::from_utf8_lossy(&listed.stdout).contains("fake-tool  装了 v9.9.9"), "{}", text(&listed));
+    // 更新：没新的、没装过的什么也不做；有新的才下
+    let update = |name: &str| with_index(&home, model.port, &work, &index, &["tools", "update", name]);
+    for name in ["fake-tool", "nope"] {
+        let same = update(name);
+        assert!(same.status.success() && same.stdout.is_empty(), "{}", text(&same));
+    }
+    let record = home.join("tools").join("installed.json");
+    std::fs::write(&record, std::fs::read_to_string(&record).unwrap().replace("v9.9.9", "v9.9.8")).unwrap();
+    assert!(String::from_utf8_lossy(&update("fake-tool").stdout).contains("装好了 fake-tool v9.9.9"));
     // 跑它：参数原样过去；没装的说没装
     let ran = with_index(&home, model.port, &work, &index, &["tools", "run", "fake-tool", "--version"]);
     assert!(String::from_utf8_lossy(&ran.stdout).starts_with("edith "), "{}", text(&ran));

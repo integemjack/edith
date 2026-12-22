@@ -770,7 +770,15 @@ fn tools_command(arguments: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        Some("install" | "update") if arguments.len() >= 2 => {
+        Some("update") if arguments.len() >= 2 => {
+            for name in &arguments[1..] {
+                if let Some(version) = downloads::update(name)? {
+                    println!("装好了 {name} {version}");
+                }
+            }
+            Ok(())
+        }
+        Some("install") if arguments.len() >= 2 => {
             for name in &arguments[1..] {
                 let version = downloads::install(name)?;
                 println!("装好了 {name} {version}");
@@ -784,7 +792,7 @@ fn tools_command(arguments: &[String]) -> Result<(), String> {
                 Err(format!("没装 {}", arguments[1]))
             }
         }
-        _ => Err("用法：edith tools [install <工具>… | remove <工具> | run <工具> 参数…]".into()),
+        _ => Err("用法：edith tools [install <工具>… | update <工具>… | remove <工具> | run <工具> 参数…]".into()),
     }
 }
 

@@ -40,7 +40,7 @@
 - **能力**（`src/capabilities.rs`、`src/protocol.rs`）：[能力协议](CAPABILITY-PROTOCOL.md)，开放接口；配置里的程序由大脑起、等它连进来，断了重起。
 - **套接字**（`src/instance.rs`）：127.0.0.1 随机端口 + 令牌；在跑的大脑登记在 `~/.edith/instances/`。
 - **worktree**（`src/worktree.rs`）：`-w` 时开，退出时没改东西就删掉。
-- **工具下载**（`src/downloads.rs`）：共用的工具在 [edith.tools](https://github.com/integemjack/edith.tools)，`edith tools` 或要用时自己下。
+- **工具下载**（`src/downloads.rs`）：共用的工具在 [edith.tools](https://github.com/integemjack/edith.tools)，`edith tools` 或要用时自己下，`edith tools update` 只在有新的时候下。
 
 ## 按目录工作
 
@@ -208,7 +208,7 @@ edith sessions                          列出这个目录的会话
 edith instances                         列出这台机器上在跑的大脑、它们的能力和入口地址
 edith capabilities [add | remove]       管能力（默认本地那层；--project 项目那层、--global 全局那层）
 edith mcp [add | add-url | remove]      管 MCP 服务（同上）
-edith tools [install | remove | run]    共用的工具（edith.tools）
+edith tools [install | update | remove | run]    共用的工具（edith.tools）
 edith friday [install | uninstall | status]   装成这台的 Friday 服务端（edith-friday 网关放进 ~/.friday-server/bin，Friday 客户端连这台就是 EDITH）
 ```
 
