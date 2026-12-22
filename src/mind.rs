@@ -591,6 +591,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     {
         answer[STEPS] = json!(steps);
     }
+    let start = session.history.len();
     session.history.extend(appended);
     let notes: Vec<String> = {
         let mut sessions = SESSIONS.lock().unwrap();
@@ -598,7 +599,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     };
     session.history.extend(notes.into_iter().map(|note| json!({ "role": "user", "content": note })));
     let saved = session.save().err();
-    json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved) })
+    json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start })
 }
 
 /// 回答那条消息上记的 Claude Code 工具活动（[{id, name, input, status, output, offset}]；网关画成只显示的工具行）

@@ -346,6 +346,13 @@ fn mark_vision(config: &mut Value, base_url: &str, model: &str, top: &(String, S
     marked
 }
 
+/// 单元测试在一个进程里，EDITH_HOME 是整个进程的：要用自己的家目录的排队（panic 了的不挡后面的）
+#[cfg(test)]
+pub fn own_home() -> std::sync::MutexGuard<'static, ()> {
+    static HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HOME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

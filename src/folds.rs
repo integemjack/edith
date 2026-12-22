@@ -603,10 +603,12 @@ pub fn fold_with(history: &[Value], marks: &mut Map<String, Value>, echoes: bool
 mod tests {
     use super::*;
 
-    fn setup() {
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
+        let home = crate::home::own_home();
         // 提示词会装进数据目录：别写进真的 ~/.edith
         unsafe { std::env::set_var("EDITH_HOME", std::env::temp_dir().join(format!("edith-unit-{}", std::process::id()))) };
         crate::brain::setup_prompts();
+        home
     }
 
     /// 12 轮：每轮 4 步读文件（最后一轮 12 步）、结果 3000 字，前 11 轮最后写一段结论
@@ -659,7 +661,7 @@ mod tests {
     /// 拼出来的说明、轮次、合法的顺序；再整理一次不动；存档那份原样
     #[test]
     fn levels() {
-        setup();
+        let _home = setup();
         let history = sessions();
         let original = history.clone();
         let mut marks = Map::new();
@@ -704,7 +706,7 @@ mod tests {
     /// 折叠的工具结果中间的说明：主智能体（有 read_history）让它用那个看全文，子智能体只说重新调用只读的工具（同 Friday）
     #[test]
     fn folded_notes() {
-        setup();
+        let _home = setup();
         let long = "长".repeat(3_000);
         let main = folding::tool_result("run_shell", &long, &special(true));
         assert!(main.contains("要看全文用 read_history") && !main.contains("重新调用"), "{}", &main[900..]);
@@ -720,7 +722,7 @@ mod tests {
     /// 没超预算不动；没有标记的旧会话每条用户消息开一轮；省掉的几步后面紧接着用户消息时说明单独一条回答
     #[test]
     fn small_and_legacy() {
-        setup();
+        let _home = setup();
         let short = vec![json!({ "role": "user", "content": "你好", TURN: 1 }), json!({ "role": "assistant", "content": "好" })];
         let mut marks = Map::new();
         assert!(fold_with(&short, &mut marks, false, 3_000).is_empty());

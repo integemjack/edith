@@ -108,6 +108,9 @@ pub fn set_default_workflow(on: bool) {
     DEFAULT_WORKFLOW.store(on, Ordering::Relaxed);
 }
 
+/// 认得的思考档位
+pub const THINKING: [&str; 5] = ["off", "low", "medium", "high", "ultra"];
+
 impl Prefs {
     pub fn from_params(params: &Value) -> Prefs {
         let text = |key: &str, allowed: &[&str]| {
@@ -115,7 +118,7 @@ impl Prefs {
         };
         Prefs {
             mode: text("mode", &["auto", "plan", "full"]),
-            thinking: text("thinking", &["off", "low", "medium", "high", "ultra"]),
+            thinking: text("thinking", &THINKING),
             engine: text("engine", &[]).filter(|engine| !engine.is_empty()),
             // Friday 的任务模式「工作流」原始值是 ultra
             team: text("team", &["workflow", "ultra", "default"]).map(|team| if team == "ultra" { "workflow".into() } else { team }),

@@ -842,6 +842,118 @@ fn sessions_fork_truncate_and_copy() {
     assert_eq!((history(&fork), history(&session)), (2, full));
 }
 
+/// 桌面客户端那一头：`edith --stdio attach 目录`，发一条、等它的回话
+struct Desk {
+    child: Running,
+    writer: std::process::ChildStdin,
+    messages: std::sync::mpsc::Receiver<Value>,
+    events: Vec<Value>,
+    next: i64,
+}
+
+impl Desk {
+    fn attach(home: &Path, port: u16, work: &Path) -> Desk {
+        use std::io::{BufRead, BufReader};
+        let mut child = command(home, port, work, &["--stdio", "attach", work.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (writer, reader) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                let Ok(message) = serde_json::from_str(&line) else { continue };
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut desk = Desk { child: Running(child), writer, messages, events: Vec::new(), next: 1 };
+        let hello = desk.until(|message| message["method"] == "initialize");
+        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true });
+        desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
+        desk.until(|message| message["method"] == "initialized");
+        desk
+    }
+
+    fn write(&mut self, message: Value) {
+        writeln!(self.writer, "{message}").unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let message = self.messages.recv_timeout(Duration::from_secs(30)).expect("等不到大脑的话");
+            if wanted(&message) {
+                return message;
+            }
+            self.events.push(message);
+        }
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.next += 1;
+        let id = self.next;
+        self.write(request(id, method, params));
+        let answer = self.until(|message| message["id"] == id && message.get("method").is_none());
+        answer.get("result").cloned().ok_or_else(|| answer["error"].clone())
+    }
+
+    /// 发一句，等这一轮做完，回 done 的 data
+    fn say(&mut self, session: &str, text: &str) -> Value {
+        self.ask("sense", json!({ "text": text, "kind": "user", "session": session })).unwrap();
+        let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == session;
+        let early = self.events.iter().position(done);
+        let event = match early {
+            Some(at) => self.events.remove(at),
+            None => self.until(done),
+        };
+        event["params"]["data"].clone()
+    }
+}
+
+#[test]
+fn desktop_edits_a_message_and_switches_back() {
+    let (work, home) = scratch("desk");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let models = desk.ask("models.list", json!({})).unwrap();
+    assert_eq!((models["default"].as_str(), models["models"][0]["id"].as_str()), (Some("edith"), Some("edith")), "{models}");
+
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e6f";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    assert_eq!(desk.say(id, "第一句")["start"], 0);
+    let second = desk.say(id, "第二句")["start"].as_u64().unwrap();
+    assert!(second >= 2, "{second}");
+    let history = |desk: &mut Desk| desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().clone();
+    assert!(history(&mut desk)[second as usize]["content"].as_str().unwrap().contains("第二句"));
+
+    // 改第二句重发：分成两支，正在用的是新的
+    let forks = desk.ask("sessions.branch", json!({ "id": id, "at": second })).unwrap();
+    assert_eq!(history(&mut desk).len() as u64, second);
+    // 新的那句还没发：发不出去时从这里能切回来
+    assert_eq!((forks[0]["at"].as_u64(), forks[0]["index"].as_u64()), (Some(second), Some(1)), "{forks}");
+    assert_eq!(desk.say(id, "第二句改过")["start"], second);
+    let forks = desk.ask("sessions.branches", json!({ "id": id })).unwrap();
+    assert_eq!((forks[0]["at"].as_u64(), forks[0]["index"].as_u64()), (Some(second), Some(1)), "{forks}");
+    // 切回去，历史是原来的；列表里仍旧只有一段会话
+    let forks = desk.ask("sessions.select", json!({ "id": id, "branch": forks[0]["choices"][0] })).unwrap();
+    assert_eq!(forks[0]["index"], 0, "{forks}");
+    let content = history(&mut desk)[second as usize]["content"].to_string();
+    assert!(content.contains("第二句") && !content.contains("改过"), "{content}");
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().len(), 1);
+    assert!(desk.ask("sessions.select", json!({ "id": id, "branch": "没有的" })).is_err());
+
+    // 会话上选的、传文件
+    let prefs = desk.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
+    assert_eq!((prefs["mode"].as_str(), prefs["team"].as_str()), (Some("plan"), Some("default")));
+    let file = desk.ask("files.put", json!({ "id": "u1", "name": "记.txt", "data": "5L2g" })).unwrap();
+    assert_eq!(std::fs::read_to_string(file["path"].as_str().unwrap()).unwrap(), "你");
+    drop(desk.child);
+}
+
 #[test]
 fn sense_brings_mode_thinking_engine_team_and_images() {
     let (work, home) = scratch("prefs");

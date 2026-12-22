@@ -1,0 +1,362 @@
+//! 直接连大脑的桌面客户端（edith.build）要的几样：能选哪些模型、这段会话上选了什么、改一条重发分出去的几支、传文件上来。
+//!
+//! 选了什么、分支记在 `~/.edith/friday.json`，和 edith-friday 网关是同一份、同一种写法（网关一直记在那里）：两种客户端看到的一样，
+//! 在哪边改过一条重发，另一边都能切回去。几个进程都写它：每次改都先读回最新的，整个换掉（不会读到半个）。
+
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde_json::{Map, Value, json};
+
+use crate::home;
+use crate::sessions::{self, Session};
+
+/// config.json 顶层那个模型的 id（同网关）
+const TOP: &str = "edith";
+/// 上传一块最多多大（同网关的 file.upload）
+const CHUNK: usize = 1 << 20;
+
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn path() -> PathBuf {
+    home::dir().join("friday.json")
+}
+
+fn read() -> Value {
+    home::read_json(&path()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn update(change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap();
+    let file = path();
+    // 在、但读不懂（别的版本写的、坏了）：不动它，免得把别人记的清掉
+    if file.exists() && home::read_json(&file).is_none_or(|value| !value.is_object()) {
+        return Err(format!("{} 读不懂，没有改", file.display()));
+    }
+    let mut value = read();
+    change(&mut value);
+    home::write_json(&file, &value)
+}
+
+fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
+    if !value[key].is_object() {
+        value[key] = json!({});
+    }
+    value[key].as_object_mut().unwrap()
+}
+
+// MARK: - 模型
+
+/// 能选的模型：`{default, models: [{id, title, model, vision, levels}]}`。不带地址和密钥；关掉的、现在没有能力提供的（Friday 的本地模型）不列
+pub fn models() -> Value {
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_else(|| json!({}));
+    let variable = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+    let mut list = Vec::new();
+    if let Some(model) = variable("EDITH_MODEL").or_else(|| config["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string))
+    {
+        let base = variable("EDITH_BASE_URL").or_else(|| config["baseURL"].as_str().map(str::to_string)).unwrap_or_default();
+        let mut entry = json!({ "id": TOP, "title": model, "model": model, "baseURL": base.trim_end_matches('/'),
+            "supportsVision": config["supportsVision"].as_bool().unwrap_or(false), "visionChecked": config["visionChecked"].as_str().unwrap_or("") });
+        if let Some(thinking) = config["thinking"].as_str() {
+            entry["thinking"] = json!(thinking);
+        }
+        list.push(entry);
+    }
+    list.extend(config["engines"].as_array().into_iter().flatten().filter(|entry| entry["id"].is_string()).cloned());
+    let models: Vec<Value> = friday_core::engines::normalize(list)
+        .into_iter()
+        .filter(|engine| engine.disabled != Some(true))
+        .filter(|engine| engine.base_url.starts_with("http") || crate::capabilities::serves_model(&engine.base_url))
+        .map(|engine| {
+            let levels = match engine.extra.get("effortLevels").and_then(Value::as_array) {
+                Some(efforts) => {
+                    let efforts: Vec<String> = efforts.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                    friday_core::engines::effort_thinking_levels(&efforts)
+                }
+                None => {
+                    let inferred = friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking);
+                    friday_core::engines::thinking_levels(engine.thinking.as_deref().unwrap_or(inferred)).to_vec()
+                }
+            };
+            // 大脑认得的档位才列（brain::Prefs）
+            let levels: Vec<&str> = levels.into_iter().filter(|level| crate::brain::THINKING.contains(level)).collect();
+            let title = if engine.title.is_empty() { &engine.model } else { &engine.title };
+            json!({ "id": engine.id, "title": title, "model": engine.model, "vision": engine.supports_vision, "levels": levels })
+        })
+        .collect();
+    let known = |id: &str| models.iter().any(|model| model["id"] == id);
+    // 同 Model::load_engine：设了环境变量 EDITH_MODEL 就是顶层那个
+    let default = match variable("EDITH_MODEL") {
+        Some(_) => TOP.to_string(),
+        None => config["defaultEngine"].as_str().filter(|id| known(id)).unwrap_or(if known(TOP) { TOP } else { "" }).to_string(),
+    };
+    json!({ "default": default, "models": models })
+}
+
+// MARK: - 会话上选的
+
+/// 协议里的名字 → friday.json 里的
+const PREFS: [(&str, &str); 4] = [("mode", "permissionMode"), ("thinking", "thinking"), ("engine", "engineID"), ("team", "teamMode")];
+
+/// 这段会话上选的：`{mode, thinking, engine, team}`，没选过的是 null。mode、team 没选过时给新对话的默认
+pub fn prefs(id: &str) -> Value {
+    let value = read();
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let chosen = &value["settings"][id.to_lowercase()];
+    let mut out = json!({});
+    for (name, key) in PREFS {
+        out[name] = chosen[key].clone();
+    }
+    if out["mode"].is_null() {
+        out["mode"] =
+            json!(config["defaultPermissionMode"].as_str().filter(|mode| ["auto", "plan", "full"].contains(mode)).unwrap_or("auto"));
+    }
+    let team = out["team"].as_str().or(value["teamMode"].as_str()).unwrap_or("");
+    out["team"] = json!(if ["ultra", "workflow"].contains(&team) { "workflow" } else { "default" });
+    out
+}
+
+/// 改选的（给了哪几样改哪几样）
+pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
+    let given = crate::brain::Prefs::from_params(params);
+    let team = given.team.map(|team| if team == "workflow" { "ultra".to_string() } else { "delegatesHeavy".into() });
+    let new = [("permissionMode", given.mode), ("thinking", given.thinking), ("engineID", given.engine), ("teamMode", team)];
+    if new.iter().all(|(_, value)| value.is_none()) {
+        return Ok(());
+    }
+    update(|value| {
+        let entry = object(value, "settings").entry(id.to_lowercase()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        for (key, chosen) in new {
+            if let Some(chosen) = chosen {
+                entry[key] = json!(chosen);
+            }
+        }
+    })
+}
+
+// MARK: - 分支
+
+/// 记着的：(主干的先后, [(藏起来的会话, 先后)])
+fn recorded(id: &str) -> (u64, Vec<(String, u64)>) {
+    let entry = &read()["branches"][id.to_lowercase()];
+    let paths = entry["paths"].as_array().into_iter().flatten();
+    let paths = paths.filter_map(|path| Some((path["id"].as_str()?.to_string(), path["rank"].as_u64()?))).collect();
+    (entry["main"].as_u64().unwrap_or(0), paths)
+}
+
+/// 分支换了以后跟着消息走的（网关记的增删行数、用量、怎么结束的）一起搬，规则同网关的 move_with_branch
+fn record(id: &str, archive: &str, picked: Option<&str>, main: u64, paths: &[(String, u64)]) -> Result<(), String> {
+    let id = id.to_lowercase();
+    update(|value| {
+        let paths: Vec<Value> = paths.iter().map(|(path, rank)| json!({ "id": path, "rank": rank })).collect();
+        object(value, "branches").insert(id.clone(), json!({ "main": main, "paths": paths }));
+        for key in ["lines", "stats", "ended"] {
+            let entries = object(value, key);
+            let current = entries.get(&id).cloned();
+            if let Some(picked) = picked {
+                entries.remove(&id);
+                if let Some(entry) = entries.remove(&picked.to_lowercase()) {
+                    entries.insert(id.clone(), entry);
+                }
+            } else if key != "lines" {
+                entries.remove(&id);
+            }
+            if let Some(current) = current {
+                entries.insert(archive.to_lowercase(), current);
+            }
+        }
+    })
+}
+
+/// 整段存成藏起来的一支
+fn archive(session: &Session) -> Result<String, String> {
+    let mut copy = Session::new(&session.cwd);
+    copy.history = session.history.clone();
+    copy.title = session.title.clone();
+    copy.instructions = session.instructions.clone();
+    copy.owner = sessions::ARCHIVED.into();
+    copy.save()?;
+    Ok(copy.id)
+}
+
+/// 这段会话分出去的几支：`[{at, index, choices: [分支 id，正在用的这支是 null]}]`——在历史第 at 条分开，按分出来的先后排，
+/// 正在用的是第 index 个。同一处分开、开头又一样的几支只算一个（它们在更后面才分开），取最近分出来的
+pub fn branches(session: &Session) -> Value {
+    let (main, paths) = recorded(&session.id);
+    // 分开的地方 → [(先后, 分支, 分开后的头一条)]
+    let mut forks: std::collections::BTreeMap<usize, Vec<(u64, Option<String>, Value)>> = Default::default();
+    let mut paths: Vec<_> = paths.into_iter().filter_map(|(id, rank)| Some((rank, Session::load(&id)?))).collect();
+    paths.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    for (rank, other) in paths {
+        let at = session.history.iter().zip(&other.history).take_while(|(a, b)| a == b).count();
+        // 一支是另一支的开头：没有分开的那一条，切过去也看不出来
+        let Some(first) = other.history.get(at).cloned() else { continue };
+        let list = forks.entry(at).or_default();
+        match list.iter_mut().find(|item| item.2 == first) {
+            Some(item) => item.0 = item.0.min(rank),
+            None => list.push((rank, Some(other.id), first)),
+        }
+    }
+    let forks = forks.into_iter().map(|(at, mut list)| {
+        list.push((main, None, Value::Null));
+        list.sort_by_key(|item| item.0);
+        let index = list.iter().position(|item| item.1.is_none());
+        json!({ "at": at, "index": index, "choices": list.into_iter().map(|item| item.1).collect::<Vec<_>>() })
+    });
+    Value::Array(forks.collect())
+}
+
+/// 改一条重发之前：整段存成另一支，历史截到第 at 条之前
+pub fn branch(session: &mut Session, at: usize) -> Result<(), String> {
+    if at >= session.history.len() {
+        return Err(format!("没有第 {at} 条"));
+    }
+    let archived = archive(session)?;
+    let (main, mut paths) = recorded(&session.id);
+    let next = paths.iter().map(|path| path.1).chain([main]).max().unwrap_or(0) + 1;
+    paths.push((archived.clone(), main));
+    // 先记下再截：中间断了最多多出一支，不会丢
+    record(&session.id, &archived, None, next, &paths)?;
+    session.history.truncate(at);
+    session.save()
+}
+
+/// 切到另一支：正在用的整个存起来，选中的换上来
+pub fn select(session: &mut Session, wanted: &str) -> Result<(), String> {
+    let (main, paths) = recorded(&session.id);
+    let rank = paths.iter().find(|path| path.0 == wanted).map(|path| path.1).ok_or("没有这一支")?;
+    let picked = Session::load(wanted).ok_or("这一支的存档不在了")?;
+    let archived = archive(session)?;
+    let paths: Vec<_> = paths.into_iter().map(|path| if path.0 == wanted { (archived.clone(), main) } else { path }).collect();
+    session.history = picked.history;
+    session.save()?;
+    record(&session.id, &archived, Some(wanted), rank, &paths)?;
+    sessions::remove(wanted);
+    Ok(())
+}
+
+// MARK: - 传文件上来
+
+/// 一块一块写（同网关的 file.upload，放在同一个地方）：`{id, name, offset?, data（base64）}` → 存在哪
+pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String, String> {
+    use base64::Engine;
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("id 只能是字母、数字和 -".into());
+    }
+    let name = Path::new(name).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "附件".into());
+    let data = base64::engine::general_purpose::STANDARD.decode(data).map_err(|error| format!("data 不是 base64：{error}"))?;
+    if data.len() > CHUNK {
+        return Err("一块最多 1 MB".into());
+    }
+    let dir = home::dir().join("uploads").join(id);
+    let file = dir.join(name);
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let mut handle = std::fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).open(&file)?;
+        handle.seek(std::io::SeekFrom::Start(offset))?;
+        handle.write_all(&data)
+    };
+    write().map_err(|error| format!("写不了 {}：{error}", file.display()))?;
+    Ok(file.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        json!({ "role": "user", "content": text })
+    }
+
+    #[test]
+    fn branches_come_and_go() {
+        let _home = home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-desk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        home::set_workspace(home.join("work"));
+        // 网关记的别的东西不能动
+        home::write_json(&path(), &json!({ "pinned": ["x"], "settings": { "other": { "thinking": "low" } } })).unwrap();
+        let mut session = Session::new("/w");
+        session.history = vec![user("一"), json!({ "role": "assistant", "content": "A" }), user("二")];
+        session.save().unwrap();
+        assert_eq!(branches(&session), json!([]));
+
+        // 改第二句重发，再改一次：同一处三支
+        for text in ["二改", "二再改"] {
+            branch(&mut session, 2).unwrap();
+            assert_eq!(session.history.len(), 2);
+            session.history.push(user(text));
+            session.save().unwrap();
+        }
+        let forks = branches(&session);
+        assert_eq!(
+            (forks[0]["at"].as_u64(), forks[0]["index"].as_u64(), forks[0]["choices"].as_array().unwrap().len()),
+            (Some(2), Some(2), 3)
+        );
+
+        // 切回最早那支：先后不变，换下来的那支还在
+        let first = forks[0]["choices"][0].as_str().unwrap().to_string();
+        select(&mut session, &first).unwrap();
+        assert_eq!(session.history[2], user("二"));
+        let forks = branches(&session);
+        assert_eq!((forks[0]["index"].as_u64(), forks[0]["choices"].as_array().unwrap().len()), (Some(0), 3));
+        assert!(Session::load(&first).is_none(), "换上来的那份不用再留");
+        let last = forks[0]["choices"][2].as_str().unwrap().to_string();
+        assert_eq!(Session::load(&last).unwrap().history[2], user("二再改"));
+
+        // 在第一句上再分：三支在那里只算一个，切过去是最近的那支
+        branch(&mut session, 0).unwrap();
+        session.history.push(user("重来"));
+        session.save().unwrap();
+        let forks = branches(&session);
+        assert_eq!(forks.as_array().unwrap().len(), 1);
+        assert_eq!(
+            (forks[0]["at"].as_u64(), forks[0]["index"].as_u64(), forks[0]["choices"].as_array().unwrap().len()),
+            (Some(0), Some(1), 2)
+        );
+
+        assert!(select(&mut session, "0000").is_err());
+        assert!(branch(&mut session, 9).is_err());
+
+        // 选的：和网关同一份、同一种写法
+        set_prefs(&session.id, &json!({ "mode": "plan", "team": "workflow", "thinking": "乱写" })).unwrap();
+        assert_eq!(prefs(&session.id), json!({ "mode": "plan", "thinking": null, "engine": null, "team": "workflow" }));
+        let saved = read();
+        assert_eq!(saved["settings"][&session.id], json!({ "permissionMode": "plan", "teamMode": "ultra" }));
+        assert_eq!((&saved["pinned"], &saved["settings"]["other"]["thinking"]), (&json!(["x"]), &json!("low")));
+
+        // 模型：不露地址、密钥；关掉的、没有能力提供的不列
+        home::write_json(
+            &home.join("config.json"),
+            &json!({ "baseURL": "https://a/v1", "apiKey": "密", "model": "m", "defaultEngine": "E1", "engines": [
+                { "id": "E1", "title": "快的", "baseURL": "https://b/v1", "model": "b", "thinking": "toggle", "apiKeySecret": "K" },
+                { "id": "E2", "title": "关掉的", "baseURL": "https://b/v1", "model": "c", "disabled": true },
+                { "id": "E3", "title": "本地的", "baseURL": "power://llm", "model": "d" },
+            ]}),
+        )
+        .unwrap();
+        let listed = models();
+        let ids: Vec<_> = listed["models"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect();
+        assert_eq!((ids, listed["default"].as_str()), (vec!["edith", "E1"], Some("E1")));
+        assert_eq!(listed["models"][1]["levels"], json!(["off", "medium"]));
+        assert!(!["密", "https", "\"K\""].iter().any(|secret| listed.to_string().contains(secret)), "{listed}");
+
+        // 传文件：分两块；名字里的路径不算
+        put_file("u1", "../../a b.txt", 0, "5L2g").unwrap();
+        let saved = put_file("u1", "../../a b.txt", 3, "5aW9").unwrap();
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "你好");
+        assert_eq!(Path::new(&saved), home.join("uploads/u1/a b.txt"));
+        assert!(put_file("../x", "a", 0, "").is_err());
+
+        // 文件坏了：不动它
+        std::fs::write(path(), "{坏的").unwrap();
+        assert!(set_prefs(&session.id, &json!({ "mode": "full" })).is_err());
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), "{坏的");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

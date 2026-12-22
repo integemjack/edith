@@ -358,6 +358,7 @@ mod tests {
 
     #[test]
     fn appends_and_resets() {
+        let _home = home::own_home();
         let home = std::env::temp_dir().join(format!("edith-sessions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         unsafe { std::env::set_var("EDITH_HOME", &home) };

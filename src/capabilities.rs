@@ -772,6 +772,11 @@ impl Capability {
         self.grant.tools == permissions::Tools::All && self.grant.sessions == Sessions::All
     }
 
+    /// 模型地址归不归它管
+    fn serves(&self, base_url: &str) -> bool {
+        self.full() && self.models.iter().any(|prefix| base_url.starts_with(prefix.as_str()))
+    }
+
     /// 客人能不能碰这个会话
     fn owns(&self, session: &str) -> bool {
         self.full() || sessions::owner_of(session) == self.name
@@ -815,6 +820,42 @@ impl Capability {
             "ping" => Ok(json!({})),
             "sense" => self.sense(params),
             "ask" => self.ask(params),
+            // 桌面客户端要的（desk.rs）：都只给全权的连接
+            "models.list" | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "files.put"
+                if !self.full() =>
+            {
+                Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
+            }
+            "models.list" => Ok(crate::desk::models()),
+            "files.put" => {
+                let text = |key: &str| params[key].as_str().unwrap_or("");
+                let offset = params["offset"].as_u64().unwrap_or(0);
+                let path = crate::desk::put_file(text("id"), text("name"), offset, text("data")).map_err(invalid)?;
+                Ok(json!({ "path": path }))
+            }
+            "sessions.prefs" => {
+                let id =
+                    params["id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()).ok_or_else(|| invalid("id 要是会话的 UUID"))?;
+                crate::desk::set_prefs(id, params).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                Ok(crate::desk::prefs(id))
+            }
+            "sessions.branches" | "sessions.branch" | "sessions.select" => {
+                let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
+                let mut session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
+                if method != "sessions.branches" {
+                    if mind::working(&session.id).is_some() {
+                        return Err((protocol::INVALID_REQUEST, "这段会话在干活：先停下".into()));
+                    }
+                    if method == "sessions.branch" {
+                        let at = params["at"].as_u64().ok_or_else(|| invalid("要给 at"))?;
+                        crate::desk::branch(&mut session, at as usize).map_err(invalid)?;
+                    } else {
+                        let branch = params["branch"].as_str().ok_or_else(|| invalid("要给 branch"))?;
+                        crate::desk::select(&mut session, branch).map_err(invalid)?;
+                    }
+                }
+                Ok(crate::desk::branches(&session))
+            }
             // 2026-11-25 替用户答一件正在等批准的（Friday 助手按设置自己批、用户在聊天工具里点了批准）：只有全权的连接能
             "approvals.resolve" => {
                 if !self.full() {
@@ -1415,6 +1456,11 @@ pub fn is_action(full_name: &str) -> bool {
 
 // MARK: - 两个口子：模型地址、钩子
 
+/// 现在有没有能力管这个模型地址
+pub fn serves_model(base_url: &str) -> bool {
+    native().iter().any(|capability| capability.serves(base_url))
+}
+
 /// 模型的真地址（model.endpoint）：`{baseURL, apiKey?, body?}`——body 并进请求体（如 Friday 本地模型的 x_friday）。
 /// 能力可能要先拉起模型服务（下好的模型、friday-llm），最多等 3 分钟。
 /// cwd、mode：这段会话的工作目录、这一轮的权限模式（Claude Code 那种自己干活的模型按它们在哪做、问不问）
@@ -1428,7 +1474,7 @@ pub fn model_endpoint(
 ) -> Result<Value, String> {
     let capability = native()
         .into_iter()
-        .find(|capability| capability.full() && capability.models.iter().any(|prefix| base_url.starts_with(prefix.as_str())))
+        .find(|capability| capability.serves(base_url))
         .ok_or_else(|| format!("模型地址 {base_url} 要由能力提供（Friday 的本地模型要 edith-friday 常驻的那份连着），现在没有能力管它"))?;
     capability
         .request(
