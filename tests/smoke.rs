@@ -267,7 +267,18 @@ fn settings_can_be_carried_over() {
             {"id": "E2", "baseURL": "https://api.b.com/v1/", "model": "m2", "apiKeySecret": "K_B"},
             {"id": "E3", "baseURL": "http://127.0.0.1:1/v1", "model": "这台上的"}]}"#,
     );
-    put(&here, "secrets.json", r#"{"K_A": "key-a", "K_B": "key-b", "别的": "key-c"}"#);
+    put(&here, "secrets.json", r#"{"K_A": "key-a", "K_B": "key-b", "DASHSCOPE_API_KEY": "key-d", "别的": "key-c"}"#);
+    // 在线服务（语音、生图这些）：关着的、没密钥的、开在本机的不带
+    put(
+        &here,
+        "friday/capabilities.json",
+        r#"{"entries": [{"id": "dashscope", "type": "dashscope", "title": "百炼", "enabled": true, "options": {}},
+            {"id": "openaicompatible", "type": "openAICompatible", "title": "甲", "enabled": true, "options": {"baseURL": "https://api.a.com/v1", "apiKeySecret": "K_A"}},
+            {"id": "ark", "type": "volcengineArk", "title": "方舟", "enabled": true, "options": {}},
+            {"id": "off", "type": "openAICompatible", "title": "关着", "enabled": false, "options": {"baseURL": "https://api.b.com/v1", "apiKeySecret": "K_B"}},
+            {"id": "lan", "type": "openAICompatible", "title": "本机", "enabled": true, "options": {"baseURL": "http://localhost:1/v1", "apiKeySecret": "none"}}],
+            "powerEntries": [{"id": "power-voice", "type": "power", "title": "本地语音", "enabled": true, "options": {}}]}"#,
+    );
     put(
         &here,
         "memory.json",
@@ -284,12 +295,18 @@ fn settings_can_be_carried_over() {
     put(&there, "config.json", r#"{"engines": [{"id": "X", "baseURL": "https://api.b.com/v1", "model": "m2", "apiKeySecret": "none"}]}"#);
     put(&there, "secrets.json", r#"{"K_A": "那台自己的"}"#);
     put(&there, "commands/git/ship.md", "那台自己的");
+    put(
+        &there,
+        "friday/capabilities.json",
+        r#"{"entries": [{"id": "openaicompatible", "type": "openAICompatible", "title": "别家", "enabled": true, "options": {"baseURL": "https://api.z.com/v1"}}],
+            "powerEntries": [{"id": "power-llm", "type": "power", "title": "本地大模型", "enabled": true, "options": {}}]}"#,
+    );
 
     let listed = edith(&here, &["--pack", "--list"], "");
     assert!(!listed.contains("key-") && !listed.contains("tok-"), "{listed}");
     let missing = json(&edith(&there, &["--unpack", "--list"], &listed))["items"].clone();
     let kinds: Vec<&str> = missing.as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["model", "model", "memory", "mcp", "skill", "agent"], "{missing}");
+    assert_eq!(kinds, ["model", "model", "service", "service", "memory", "mcp", "skill", "agent"], "{missing}");
 
     // 挑了的才带
     let picked: Vec<_> = missing.as_array().unwrap().iter().filter(|item| item["kind"] != "agent").map(|item| &item["id"]).collect();
@@ -298,12 +315,19 @@ fn settings_can_be_carried_over() {
     let done = json(&edith(&there, &["--unpack"], &bundle));
     assert_eq!(
         done,
-        serde_json::json!({ "model": 2, "key": 0, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
+        serde_json::json!({ "model": 2, "service": 2, "key": 0, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
     );
     let (config, secrets) = (read("config.json"), read("secrets.json"));
     assert_eq!((&config["defaultEngine"], &config["engines"][0]["apiKeySecret"]), (&serde_json::json!("E1"), &serde_json::json!("K_B")));
     assert_eq!(secrets[config["engines"][1]["apiKeySecret"].as_str().unwrap()], "key-a");
     assert_eq!((&secrets["K_A"], &secrets["K_B"]), (&serde_json::json!("那台自己的"), &serde_json::json!("key-b")));
+    // 原来的都在；同一把密钥和模型用一个名字
+    let services = read("friday/capabilities.json");
+    let titles: Vec<_> = services["entries"].as_array().unwrap().iter().map(|entry| entry["title"].as_str().unwrap()).collect();
+    assert_eq!((titles, &services["powerEntries"][0]["id"]), (vec!["别家", "百炼", "甲"], &"power-llm".into()));
+    assert_eq!(services["entries"][2]["options"]["apiKeySecret"], config["engines"][1]["apiKeySecret"]);
+    assert_ne!(services["entries"][2]["id"], "openaicompatible");
+    assert_eq!(secrets["DASHSCOPE_API_KEY"], "key-d");
     assert_eq!(read("memory.json")["items"][0]["pinned"], true);
     assert_eq!(read("mcp.json")["mcpServers"]["docs"]["env"]["T"], "tok-1");
     assert_eq!(std::fs::read_to_string(there.join("skills/draw/scripts/a.sh")).unwrap(), "echo a");
@@ -312,23 +336,21 @@ fn settings_can_be_carried_over() {
     assert_eq!((left.as_array().unwrap().len(), &left[0]["name"]), (1, &serde_json::json!("look")));
 
     // 这台换了密钥：列出来，整包带的不换，点了名才换
-    put(&here, "secrets.json", r#"{"K_A": "key-new", "K_B": "key-b"}"#);
+    put(&here, "secrets.json", r#"{"K_A": "key-new", "K_B": "key-b", "DASHSCOPE_API_KEY": "key-d2"}"#);
     let listed = edith(&here, &["--pack", "--list"], "");
     assert!(!listed.contains("key-"), "{listed}");
     let missing = json(&edith(&there, &["--unpack", "--list"], &listed))["items"].clone();
-    assert_eq!(
-        (&missing[0]["kind"], &missing[0]["name"], &missing[1]["kind"]),
-        (&"key".into(), &"m1".into(), &"agent".into()),
-        "{missing}"
-    );
+    let names: Vec<_> =
+        missing.as_array().unwrap().iter().map(|item| (item["kind"].as_str().unwrap(), item["name"].as_str().unwrap())).collect();
+    assert_eq!(names, [("key", "m1"), ("key", "百炼"), ("key", "甲"), ("agent", "look")]);
     let count = |done: String| json(&done)["key"].clone();
     assert_eq!(count(edith(&there, &["--unpack"], &edith(&here, &["--pack"], ""))), 0);
     assert_eq!(read("secrets.json"), secrets);
-    let bundle = edith(&here, &["--pack", "--pick"], &serde_json::json!([missing[0]["id"]]).to_string());
-    assert_eq!(count(edith(&there, &["--unpack"], &bundle)), 1);
+    let bundle = edith(&here, &["--pack", "--pick"], &serde_json::json!([missing[0]["id"], missing[1]["id"]]).to_string());
+    assert_eq!(count(edith(&there, &["--unpack"], &bundle)), 2);
     let now = read("secrets.json");
     assert_eq!(now[config["engines"][1]["apiKeySecret"].as_str().unwrap()], "key-new");
-    assert_eq!((&now["K_A"], read("config.json")), (&secrets["K_A"], config));
+    assert_eq!((&now["K_A"], &now["DASHSCOPE_API_KEY"], read("config.json")), (&secrets["K_A"], &"key-d2".into(), config));
     assert_eq!(json(&edith(&there, &["--unpack", "--list"], &edith(&here, &["--pack", "--list"], "")))["items"], serde_json::json!([]));
     // 写在 config.json 顶层的也一样
     put(&there, "config.json", r#"{"baseURL": "https://api.a.com/v1", "model": "m1", "apiKey": "old"}"#);

@@ -1,5 +1,5 @@
-//! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、通用的记忆、MCP 服务、技能、「/」命令、子智能体，
-//! 只带自己的（项目里的跟着仓库走），那台已经有的不盖（两边密钥不一样的模型：`--list` 列成 `key`，`--pick` 点了名才换）。桌面端先用 `--list` 看那台缺什么：
+//! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、在线服务（语音、生图这些）、通用的记忆、MCP 服务、技能、「/」命令、子智能体，
+//! 只带自己的（项目里的跟着仓库走），那台已经有的不盖（两边密钥不一样的：`--list` 列成 `key`，`--pick` 点了名才换）。桌面端先用 `--list` 看那台缺什么：
 //! `edith --pack --list | ssh 主机 edith --unpack --list`，挑好了把 id 从标准输入给 `edith --pack --pick`。
 //!
 //! 包是一份 JSON：`{items: [{id, kind, name, text, data}], failed}`；`--list` 的没有 data——密钥只在真带的时候出来。
@@ -66,6 +66,7 @@ fn key(item: &Value) -> String {
     match text(item, "kind") {
         "memory" => memory_key(text(item, "text"), ""),
         "model" => model_key(text(item, "url"), text(item, "model")),
+        "service" => format!("service|{}|{}", text(item, "type"), text(item, "url").trim().trim_end_matches('/').to_lowercase()),
         "mcp" => format!("mcp|{}", crate::capabilities::clean_name(name).to_lowercase()),
         kind => format!("{kind}|{}", name.to_lowercase()),
     }
@@ -78,6 +79,66 @@ fn model_key(url: &str, model: &str) -> String {
 /// 密钥的指纹：两边比是不是同一把，看不出密钥是什么
 fn mark(item: &Value, secret: &str) -> String {
     hash(&format!("{}|{secret}", key(item)))
+}
+
+// MARK: 在线服务
+
+/// 语音、生图这些的连接记在 edith-friday 那边（~/.edith/friday/capabilities.json），密钥和模型的放在一起。
+/// 类型、名字、没写用哪把密钥时用的（同 edith-friday 的 secret_names）
+const SERVICES: [(&str, &str, &str); 4] = [
+    ("dashscope", "阿里云百炼", "DASHSCOPE_API_KEY"),
+    ("volcengineArk", "火山方舟", "ARK_API_KEY"),
+    ("volcengineSpeech", "豆包语音", "VOLC_SPEECH_KEY"),
+    ("openAICompatible", "", "OPENAI_API_KEY"),
+];
+
+fn services_path() -> PathBuf {
+    home::dir().join("friday").join("capabilities.json")
+}
+
+fn services() -> Vec<Value> {
+    let file = friday_core::capability_store::load_config(&services_path());
+    file["entries"].as_array().cloned().unwrap_or_default()
+}
+
+/// 用的哪把密钥；不要密钥的回空的。不是在线服务的回 None
+fn service_secret(entry: &Value) -> Option<String> {
+    let default = SERVICES.iter().find(|service| service.0 == text(entry, "type"))?.2;
+    let name = Some(text(&entry["options"], "apiKeySecret").trim()).filter(|name| !name.is_empty()).unwrap_or(default);
+    Some(if name.eq_ignore_ascii_case("none") { String::new() } else { name.to_uppercase().replace(['-', ' '], "_") })
+}
+
+fn service_item(entry: &Value) -> Value {
+    json!({ "kind": "service", "name": entry["title"], "type": entry["type"], "url": text(&entry["options"], "baseURL") })
+}
+
+/// 新加一个；有同样的、只是没密钥的补上密钥
+fn adopt_service(item: &Value) -> Result<(), String> {
+    let (mut entry, secret) = (item["data"]["entry"].clone(), text(&item["data"], "key"));
+    let mut name = service_secret(&entry).ok_or("不认识这种在线服务")?;
+    if services_path().exists() && home::read_json(&services_path()).is_none() {
+        return Err(format!("{} 读不懂，没有改", services_path().display()));
+    }
+    if !name.is_empty() {
+        name = desk::free_name(name, secret);
+        desk::store_secret(&name, secret)?;
+    }
+    if !entry["options"].is_object() {
+        entry["options"] = json!({});
+    }
+    entry["options"]["apiKeySecret"] = json!(if name.is_empty() { "none" } else { &name });
+    let mut all = services();
+    match all.iter_mut().find(|other| service_secret(other).is_some() && key(&service_item(other)) == key(item)) {
+        Some(other) if other["options"].is_object() => other["options"]["apiKeySecret"] = entry["options"]["apiKeySecret"].clone(),
+        _ => {
+            if all.iter().any(|other| other["id"] == entry["id"]) {
+                entry["id"] = json!(format!("{}-{}", text(&entry, "type").to_lowercase(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
+            }
+            all.push(entry);
+        }
+    }
+    std::fs::create_dir_all(services_path().parent().unwrap()).map_err(|error| error.to_string())?;
+    friday_core::capability_store::save_config(&services_path(), &all)
 }
 
 // MARK: 打包
@@ -146,6 +207,30 @@ impl Packing<'_> {
                 item["mark"] = json!(mark(&item, &key));
             }
             self.add(item, || Ok(json!({ "engine": engine, "key": key, "default": default })));
+        }
+    }
+
+    fn services(&mut self) {
+        for entry in services().iter().filter(|entry| entry["enabled"] != false) {
+            let (url, Some(secret)) = (text(&entry["options"], "baseURL"), service_secret(entry)) else { continue };
+            let key = home::secret(&secret).unwrap_or_default();
+            if (!url.is_empty() && !elsewhere(url)) || (key.is_empty() && !secret.is_empty()) {
+                continue;
+            }
+            let about = SERVICES.iter().find(|service| service.0 == text(entry, "type")).map_or("", |service| service.1);
+            let mut item = service_item(entry);
+            item["text"] = json!(if about == text(entry, "title") {
+                ""
+            } else if about.is_empty() {
+                url.split('/').nth(2).unwrap_or("api.openai.com")
+            } else {
+                about
+            });
+            item["locked"] = json!(!key.is_empty());
+            if !key.is_empty() {
+                item["mark"] = json!(mark(&item, &key));
+            }
+            self.add(item, || Ok(json!({ "entry": entry, "key": key })));
         }
     }
 
@@ -241,6 +326,7 @@ fn read_folder(dir: &Path, prefix: &str, depth: usize, left: &mut u64, files: &m
 fn pack(list: bool, wanted: Option<&HashSet<String>>) -> Value {
     let mut packing = Packing { list, wanted, items: Vec::new(), seen: HashSet::new(), failed: Vec::new() };
     packing.models();
+    packing.services();
     packing.memories();
     packing.servers();
     packing.skills();
@@ -274,7 +360,7 @@ fn have() -> HashSet<String> {
     have
 }
 
-/// 这台的这个模型
+/// 这台的这个模型、这个在线服务
 #[derive(PartialEq)]
 enum Here {
     /// 没有；或者有、但没有能用的密钥（带过来补上）
@@ -285,32 +371,44 @@ enum Here {
 }
 
 fn here(item: &Value) -> Here {
+    if item["kind"] == "service" {
+        let same = |entry: &&Value| key(&service_item(entry)) == key(item);
+        let secret =
+            |entry: &Value| service_secret(entry).map(|name| (text(entry, "id").to_string(), home::secret(&name).unwrap_or_default()));
+        return compare(item, services().iter().filter(same).filter_map(secret).collect());
+    }
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
     let same = |engine: &&Value| model_key(text(engine, "baseURL"), text(engine, "model")) == key(item);
     let engines = config["engines"].as_array().into_iter().flatten().filter(same);
-    let mut all: Vec<(&str, String)> =
-        engines.map(|engine| (text(engine, "id"), home::secret(text(engine, "apiKeySecret").trim()).unwrap_or_default())).collect();
+    let mut all: Vec<(String, String)> = engines
+        .map(|engine| (text(engine, "id").to_string(), home::secret(text(engine, "apiKeySecret").trim()).unwrap_or_default()))
+        .collect();
     if same(&&config) {
-        all.push((desk::TOP, text(&config, "apiKey").to_string()));
+        all.push((desk::TOP.into(), text(&config, "apiKey").to_string()));
     }
+    compare(item, all)
+}
+
+/// all 是这台一样的那几个：id、密钥
+fn compare(item: &Value, all: Vec<(String, String)>) -> Here {
     // 旧的那头没给指纹：有就行
-    let fits = |(id, secret): &(&str, String)| {
+    let fits = |(id, secret): &(String, String)| {
         item["locked"] != true
             || if secret.is_empty() { *id == desk::TOP } else { item["mark"].is_null() || item["mark"] == mark(item, secret).as_str() }
     };
     if all.iter().any(fits) {
         return Here::Same;
     }
-    all.iter().find(|(_, secret)| !secret.is_empty()).map_or(Here::Missing, |(id, _)| Here::Changed(id.to_string()))
+    all.iter().find(|(_, secret)| !secret.is_empty()).map_or(Here::Missing, |(id, _)| Here::Changed(id.clone()))
 }
 
-/// 包里有、这台没有的；密钥不一样的模型另算一类 `key`
+/// 包里有、这台没有的；密钥不一样的另算一类 `key`
 fn items(bundle: &Value) -> Result<Vec<Value>, String> {
     let all = bundle["items"].as_array().ok_or("这不是 edith --pack 打的包")?;
     let have = have();
     let pick = |item: &Value| {
         let mut item = item.clone();
-        if item["kind"] != "model" {
+        if item["kind"] != "model" && item["kind"] != "service" {
             return (!have.contains(&key(&item))).then_some(item);
         }
         let state = here(&item);
@@ -370,6 +468,11 @@ fn put(item: &Value) -> Result<(), String> {
     let (name, data) = (text(item, "name"), &item["data"]);
     match text(item, "kind") {
         "model" => desk::adopt_model(data),
+        "service" => adopt_service(item),
+        "key" if item["type"].is_string() => {
+            let entry = services().into_iter().find(|entry| entry["id"] == item["here"]).ok_or("这个服务已经不在了")?;
+            desk::store_secret(&service_secret(&entry).unwrap_or_default(), text(data, "key"))
+        }
         "key" => desk::change_key(text(item, "here"), text(data, "key")),
         "mcp" => mcp::save(name, data.clone(), Layer::Global),
         "skill" => put_skill(name, data),
@@ -383,7 +486,7 @@ fn put(item: &Value) -> Result<(), String> {
 
 /// 放进来：各几个，没成的为什么
 fn unpack(bundle: &Value) -> Result<Value, String> {
-    let mut counts = HashMap::from(["model", "key", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
+    let mut counts = HashMap::from(["model", "service", "key", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
     let mut failed: Vec<String> = bundle["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut memories = Vec::new();
     // 换密钥要点了名：整包带过来的不动这台的

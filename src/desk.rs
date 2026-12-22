@@ -131,7 +131,7 @@ fn secret_name(url: &str, wanted: &str) -> String {
     format!("{host}_API_KEY")
 }
 
-fn store_secret(name: &str, value: &str) -> Result<(), String> {
+pub fn store_secret(name: &str, value: &str) -> Result<(), String> {
     let path = home::secrets_path();
     if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
         return Err(format!("{} 读不懂，没有改", path.display()));
@@ -141,6 +141,16 @@ fn store_secret(name: &str, value: &str) -> Result<(), String> {
     home::write_json(&path, &all)?;
     home::only_mine(&path);
     Ok(())
+}
+
+/// 同名的密钥这台已经有、值不一样：另起一个名字，不把原来的换掉（同一把以前另起过名字的用那个）
+pub fn free_name(name: String, key: &str) -> String {
+    if home::secret(&name).is_none_or(|old| old == key) {
+        return name;
+    }
+    let all = home::read_json(&home::secrets_path()).unwrap_or_default();
+    let before = all.as_object().into_iter().flatten().find(|(other, value)| other.starts_with(&format!("{name}_")) && *value == key);
+    before.map_or_else(|| format!("{name}_{}", &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..8]), |(other, _)| other.clone())
 }
 
 /// 改 config.json：读不懂的不动（同 friday.json）
@@ -253,11 +263,8 @@ pub fn adopt_model(data: &Value) -> Result<(), String> {
         let at = all.iter().position(|entry| part(entry, "baseURL") == part(&engine, "baseURL") && part(entry, "model") == model);
         let given = engine["id"].as_str().filter(|id| !id.is_empty() && *id != TOP && !all.iter().any(|entry| entry["id"] == *id));
         let id = given.map_or_else(|| uuid::Uuid::new_v4().to_string().to_uppercase(), str::to_string);
-        // 同名的密钥这台已经有、值不一样：另起一个名字，不把原来的换掉
-        let mut name = secret_name(&url, engine["apiKeySecret"].as_str().filter(|name| !name.eq_ignore_ascii_case("none")).unwrap_or(""));
-        if home::secret(&name).is_some_and(|old| old != key) {
-            name = format!("{name}_{}", id.replace('-', "_").chars().take(8).collect::<String>());
-        }
+        let name = secret_name(&url, engine["apiKeySecret"].as_str().filter(|name| !name.eq_ignore_ascii_case("none")).unwrap_or(""));
+        let name = free_name(name, key);
         let name = if key.is_empty() { "none".to_string() } else { name };
         if !key.is_empty() {
             secret.clone_from(&name);
