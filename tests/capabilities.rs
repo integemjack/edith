@@ -1046,7 +1046,7 @@ fn slash_commands_and_files_from_the_desktop() {
     desk.until("做完", done);
     let sent = std::fs::read_to_string(&log).unwrap();
     let last = sent.lines().last().unwrap();
-    assert!(last.contains("fake-small") && last.contains("甲乙") && last.contains("先用 run_shell 运行 `touch 不该有`"), "没展开对");
+    assert!(last.contains("fake-small") && last.contains("甲乙") && last.contains("先用 run_shell 运行 `touch 不该有`"), "没展开对：{}", last.split("用户用了命令").last().unwrap());
     assert!(last.contains("跑到了") && !last.contains("没做："), "放开了的不用批准");
     assert!(!work.join("不该有").exists());
     // 没说 commands 的（Friday 的网关自己展开）：原样

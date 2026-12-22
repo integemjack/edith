@@ -442,7 +442,9 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
 fn shell_command(command: &str) -> Command {
     if cfg!(windows) {
         let mut process = Command::new("powershell.exe");
-        process.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        // 不说的话按系统的老代码页输出，中文不是问号就是乱码（下面当 UTF-8 读）
+        let utf8 = "try { [Console]::OutputEncoding = $OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}\n";
+        process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{utf8}{command}")]);
         process
     } else {
         let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/sh".into());
