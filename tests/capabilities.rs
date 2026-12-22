@@ -1008,6 +1008,63 @@ fn questions_are_answered_on_the_desktop() {
 }
 
 #[test]
+fn slash_commands_and_files_from_the_desktop() {
+    let (work, home) = scratch("slash");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let write = |path: std::path::PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(home.join("commands/git/发版.md"), "---\ndescription: 打标签发出去\nargument-hint: 版本号\n---\n只聊天：给 $1 打标签");
+    write(home.join("skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: 处理 PDF\n---\n只聊天：先装 qpdf");
+    write(work.join("src/main.rs"), "");
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let list = desk.ask("commands.list", json!({})).unwrap();
+    let one = |name: &str| list.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{list}")).clone();
+    assert_eq!((one("git:发版")["hint"].as_str(), one("git:发版")["kind"].as_str()), (Some("版本号"), Some("command")));
+    assert_eq!((one("pdf")["description"].as_str(), one("pdf")["kind"].as_str()), (Some("处理 PDF"), Some("skill")));
+    assert_eq!(desk.ask("files.find", json!({ "query": "main" })).unwrap(), json!(["src/main.rs"]));
+
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e81";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    for said in ["/git:发版 1.2", "/PDF", "/没有的 x"] {
+        desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "commands": true })).unwrap();
+        desk.until("做完", done);
+    }
+    // 没说 commands 的（Friday 的网关自己展开）：原样
+    desk.say(id, "/git:发版 只聊天");
+    let stored = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    let said: Vec<(String, Value)> = stored["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .map(|item| (item["content"].as_str().unwrap().to_string(), item["x_edith_typed"].clone()))
+        .collect();
+    assert!(said[0].0.contains("用户用了命令 /git:发版（参数：1.2）") && said[0].0.contains("给 1.2 打标签"), "{said:?}");
+    assert!(said[1].0.contains("先装 qpdf"), "{said:?}");
+    assert_eq!((&said[0].1, &said[1].1), (&json!("/git:发版 1.2"), &json!("/PDF")));
+    assert!(said[2].0.starts_with("/没有的 x") && said[2].1.is_null(), "{said:?}");
+    assert!(said[3].0.starts_with("/git:发版 只聊天") && said[3].1.is_null(), "{said:?}");
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("给 1.2 打标签") && !sent.contains("x_edith_typed"));
+    // 标题、搜索按打的那句
+    let sessions = desk.ask("sessions.list", json!({})).unwrap();
+    assert_eq!(sessions[0]["title"], "/git:发版 1.2");
+    assert_eq!(desk.ask("sessions.search", json!({ "query": "qpdf" })).unwrap(), json!([]));
+    // 正在干时打命令：自己是一件事，排到后面；别的话照旧补充进去
+    let slow = r#"调用工具 run_shell 参数 {"command":"sleep 2"}"#;
+    desk.ask("sense", json!({ "text": slow, "kind": "user", "session": id, "mode": "full" })).unwrap();
+    let mut join = |text: &str| {
+        let params = json!({ "text": text, "kind": "user", "session": id, "commands": true, "urgency": "interject" });
+        desk.ask("sense", params).unwrap()["disposition"].as_str().unwrap().to_string()
+    };
+    assert_eq!((join("/pdf"), join("/没有的")), ("queued".into(), "interjected".into()));
+}
+
+#[test]
 fn a_quiet_connection_stays() {
     // 报令牌时的读超时是 10 秒：握完手要取消掉，不说话的界面不能被断开
     let (work, home) = scratch("quiet");

@@ -59,6 +59,8 @@ pub struct Origin {
     pub prefs: brain::Prefs,
     /// 附的图片（这台上的路径）：模型能看图时随这段话一起给它（只认全权的连接）
     pub images: Vec<String>,
+    /// 「/名字 参数」认不认（commands.rs；只认全权的连接）
+    pub commands: bool,
 }
 
 impl Origin {
@@ -327,6 +329,8 @@ pub fn submit(
     if text.is_empty() {
         return Err("text 是空的".into());
     }
+    // 命令自己是一件事：正在干时排到后面，不塞进这一轮
+    let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
     if !state.working && Session::load(session).is_none() {
@@ -453,11 +457,17 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let change = crate::folds::fold(&session.history, &mut session.folds, echoes);
     let turn_number = crate::folds::next_turn(&session.history);
     let pending = Arc::new(Mutex::new(Vec::<Value>::new()));
+    // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
+    let expanded = if input.origin.commands && !input.interjected { crate::commands::expand(&input.text) } else { None };
+    let said = expanded.as_deref().unwrap_or(&input.text);
     let asks = {
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.to_string()).or_default();
         if input.origin.kind != "agent" {
             state.asks = crate::capabilities::can_answer(&input.origin.capability);
+            if expanded.is_some() {
+                state.request = said.to_string();
+            }
         }
         state.asks
     };
@@ -476,8 +486,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         pending: Some(pending.clone()),
     };
     let recorder = Mutex::new(crate::checks::Recorder::default());
-    let mut text =
-        stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, &input.text));
+    let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
     if input.origin.kind != "agent" && crate::capabilities::has_hook("UserPromptSubmit") {
         let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": input.text });
@@ -591,6 +600,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if let Some(first) = appended.first_mut().filter(|first| first["role"] == "user") {
         first[crate::folds::TURN] = json!(turn_number);
         first[AT] = json!(began);
+        if expanded.is_some() {
+            first[TYPED] = json!(input.text);
+        }
     }
     // Claude Code 的工具活动记在这一轮最后那条回答上（x_ 开头的键存着、发给模型前去掉）
     let externals = std::mem::take(&mut *externals.lock().unwrap());
@@ -631,6 +643,9 @@ pub const AT: &str = "x_edith_at";
 pub const STEPS: &str = "x_edith_steps";
 /// 同一条回答上记的最后一次请求的用量（stats 事件的内容）：重新打开会话时界面还看得到上下文用了多少
 pub const STATS: &str = "x_edith_stats";
+
+/// 打的是「/命令」时用户那条上记的原话（content 是展开的）
+pub const TYPED: &str = "x_edith_typed";
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

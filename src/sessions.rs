@@ -300,7 +300,7 @@ fn first_user_text(history: &[Value]) -> String {
     let text = history
         .iter()
         .find(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|entry| entry.get("content").and_then(Value::as_str))
+        .and_then(|entry| entry[crate::mind::TYPED].as_str().or(entry["content"].as_str()))
         .unwrap_or("");
     plain(text).replace('\n', " ")
 }
@@ -339,7 +339,7 @@ pub fn search(query: &str) -> Vec<Value> {
         session.history.iter().rev().find_map(|entry| {
             let text = crate::folds::text_of(entry);
             let text = match entry["role"].as_str() {
-                Some("user") => plain(&text),
+                Some("user") => entry[crate::mind::TYPED].as_str().unwrap_or_else(|| plain(&text)),
                 Some("assistant") => text.as_str(),
                 _ => return None,
             };

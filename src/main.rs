@@ -11,6 +11,7 @@ mod bridge;
 mod capabilities;
 mod changes;
 mod checks;
+mod commands;
 mod deferred;
 mod desk;
 mod downloads;

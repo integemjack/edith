@@ -767,6 +767,7 @@ impl Capability {
             tools: self.grant.tools.clone(),
             prefs: if full { crate::brain::Prefs::from_params(params) } else { Default::default() },
             images,
+            commands: full && params["commands"] == true,
         }
     }
 
@@ -827,7 +828,7 @@ impl Capability {
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "sessions.prefs"
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
-            | "files.get"
+            | "files.get" | "files.find" | "commands.list"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -841,6 +842,8 @@ impl Capability {
                 Ok(json!({}))
             }
             "sessions.search" => Ok(Value::Array(sessions::search(params["query"].as_str().unwrap_or("")))),
+            "commands.list" => Ok(crate::commands::list()),
+            "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
             "sessions.rename" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
