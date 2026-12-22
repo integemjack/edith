@@ -666,6 +666,20 @@ fn linger_exits_when_idle() {
 }
 
 #[test]
+fn lost_registration_comes_back() {
+    let (work, home) = scratch("lost-registration");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _edith = run(&home, model.port, &work);
+    let registered = || {
+        let entries = std::fs::read_dir(home.join("instances")).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).find(|path| path.extension().is_some_and(|extension| extension == "json"))
+    };
+    assert!(wait_until(20, || registered().is_some()), "没登记");
+    std::fs::remove_file(registered().unwrap()).unwrap();
+    assert!(wait_until(20, || registered().is_some()), "登记没补回来");
+}
+
+#[test]
 fn linger_exits_after_upgrade_when_calm() {
     let (work, home) = scratch("linger-upgrade");
     let model = fake_model(&home.join("requests.jsonl"));

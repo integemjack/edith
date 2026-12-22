@@ -43,6 +43,15 @@ pub fn serve() -> Result<(), String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     *SERVING.lock().unwrap() = Some((address, token.clone()));
     refresh();
+    // 登记被别人当成没了的清掉（正换着读不到、机器太忙没连上）：还在跑就补回去，不然谁也找不到这个大脑
+    std::thread::spawn(|| {
+        while access().is_some() {
+            if !registry_path().exists() {
+                refresh();
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let token = token.clone();
