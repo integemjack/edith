@@ -12,6 +12,7 @@ mod capabilities;
 mod changes;
 mod checks;
 mod deferred;
+mod desk;
 mod downloads;
 mod folds;
 mod history;
@@ -415,6 +416,9 @@ fn run(options: Options) -> Result<(), String> {
     if let Some(session) = &session {
         mind::set_focus(&session.id);
     }
+    // 程序文件现在的样子：登记（prepare）之前就记下，登记完马上被换掉的也认得出来
+    let exe = std::env::current_exe().ok();
+    let built = exe.as_deref().and_then(build_stamp);
     prepare()?;
     // 一直开着：要批准时没人能批就等能批准的连上来
     approval::wait_for_approver();
@@ -439,8 +443,6 @@ fn run(options: Options) -> Result<(), String> {
     let mut idle_since = std::time::Instant::now();
     // 程序文件换了（升级装了新版本）、手上没活一阵了：也退出，下次交话时起的就是新版本
     // （不然客户端一直连着，这个大脑一直是旧版本，升级装上的修复都不生效）
-    let exe = std::env::current_exe().ok();
-    let built = exe.as_deref().and_then(build_stamp);
     let mut calm_since = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
