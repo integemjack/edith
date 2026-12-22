@@ -1519,7 +1519,8 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
         .into_iter()
         .filter(|capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who))
         .collect();
-    if approvers.is_empty() {
+    // 已经停下了就不问（ask_once 问完一遍没答案会再问一遍）：不然这一问和收掉它的 approve.cancel 抢着发，界面上留下作废的待确认
+    if approvers.is_empty() || cancel.load(Ordering::Relaxed) {
         return None;
     }
     let settled = Arc::new(AtomicBool::new(false));
