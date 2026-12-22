@@ -832,10 +832,10 @@ impl Capability {
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "sessions.prefs"
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
-            | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
-            | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list"
-            | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set"
-            | "secrets.remove" | "secrets.release"
+            | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove"
+            | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove"
+            | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list"
+            | "secrets.set" | "secrets.remove" | "secrets.release"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -885,6 +885,10 @@ impl Capability {
                 session.title = title.clone();
                 session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
                 Ok(json!({ "title": title }))
+            }
+            "files.list" => {
+                let path = params["path"].as_str().ok_or_else(|| invalid("要给 path"))?;
+                crate::desk::list_dir(path).map_err(invalid)
             }
             "files.get" => {
                 let path = params["path"].as_str().ok_or_else(|| invalid("要给 path"))?;

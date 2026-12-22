@@ -644,9 +644,67 @@ pub fn get_file(path: &str, offset: u64) -> Result<Value, String> {
     Ok(json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) }))
 }
 
+/// 目录里的一层（界面翻目录用）：`{path, items: [{name, dir, size}], more}`，目录在前、按名字（不分大小写、数字按大小）排。
+/// 指到目录的链接算目录；最多列 LISTED 个，more 是没列的有几个
+pub fn list_dir(path: &str) -> Result<Value, String> {
+    const LISTED: usize = 2000;
+    let entries = std::fs::read_dir(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有权限看".to_string(),
+        std::io::ErrorKind::NotFound => "没有这个目录".to_string(),
+        _ => format!("打不开：{error}"),
+    })?;
+    let mut items: Vec<(bool, String, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 断了的链接：照文件列
+            let metadata = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()).ok()?;
+            Some((metadata.is_dir(), name, if metadata.is_file() { metadata.len() } else { 0 }))
+        })
+        .collect();
+    items.sort_by_cached_key(|(dir, name, _)| (!dir, in_order(name), name.clone()));
+    let more = items.len().saturating_sub(LISTED);
+    items.truncate(LISTED);
+    let items: Vec<Value> = items.into_iter().map(|(dir, name, size)| json!({ "name": name, "dir": dir, "size": size })).collect();
+    Ok(json!({ "path": path, "items": items, "more": more }))
+}
+
+/// 排名字用的：小写，一串数字补零到一样长（2 在 10 前面）
+fn in_order(name: &str) -> String {
+    let (mut out, mut digits) = (String::new(), String::new());
+    for c in name.to_lowercase().chars().chain(['\0']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            if !digits.is_empty() {
+                out.push_str(&format!("{:0>20}", std::mem::take(&mut digits)));
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_one_level_in_order() {
+        let root = std::env::temp_dir().join(format!("edith-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("源码/里面")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        for (name, text) in [("b10.txt", "12"), ("B2.txt", ""), ("a.txt", "1"), (".env", "")] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let got = list_dir(&root.to_string_lossy()).unwrap();
+        let names: Vec<&str> = got["items"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [".git", "源码", ".env", "a.txt", "B2.txt", "b10.txt"]);
+        assert_eq!((&got["items"][1]["dir"], &got["items"][5]["size"], &got["more"]), (&json!(true), &json!(2), &json!(0)));
+        assert!(list_dir(&root.join("没有").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn models_are_added_changed_and_removed() {

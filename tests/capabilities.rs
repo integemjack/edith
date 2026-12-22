@@ -974,6 +974,9 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     assert!(desk.ask("sessions.list", json!({})).unwrap()[0]["pinned"].is_null());
     assert!(desk.ask("sessions.pin", json!({ "id": "没有" })).is_err());
     std::fs::write(work.join("a.bin"), [1u8, 2, 3]).unwrap();
+    let level = desk.ask("files.list", json!({ "path": work })).unwrap();
+    assert!(level["items"].as_array().unwrap().iter().any(|item| item["name"] == "a.bin" && item["dir"] == false), "{level}");
+    assert!(desk.ask("files.list", json!({ "path": work.join("没有这个") })).is_err());
     let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
 }

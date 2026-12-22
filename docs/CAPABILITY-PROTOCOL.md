@@ -256,6 +256,7 @@ EDITH                                  能力
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |
+| `files.list` | `{path}` | `{path, items: [{name, dir, size}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；最多 2000 个，`more` 是没列的有几个 |
 | `tools.switch` | `{name, on}` | 关掉 / 打开一个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |
 | `mcp.add` | `{name?, what}` | `{names}`：加 MCP 服务，记进全局的 `mcp.json`。`what` 认三种：启动它的命令（前面可以带 `KEY=值`）、网址、粘贴的 JSON（整段 `mcpServers` 或其中一项）。没给名字就照包名、网址起。不在这里连 |
 | `mcp.switch` / `mcp.remove` | `{name, on}` / `{name}` | 关掉 / 打开、删掉：改写着它的那层；项目的 `.mcp.json` 的开关记在本地那层 |
