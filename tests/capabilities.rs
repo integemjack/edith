@@ -963,6 +963,11 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     assert!(done["error"].is_null() && !done["answer"].as_str().unwrap().is_empty(), "{done}");
     assert_eq!(desk.ask("sessions.rename", json!({ "id": id, "title": " 新 名字\n" })).unwrap()["title"], "新 名字");
     assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["title"], "新 名字");
+    desk.ask("sessions.pin", json!({ "id": id })).unwrap();
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["pinned"], true);
+    desk.ask("sessions.pin", json!({ "id": id, "pinned": false })).unwrap();
+    assert!(desk.ask("sessions.list", json!({})).unwrap()[0]["pinned"].is_null());
+    assert!(desk.ask("sessions.pin", json!({ "id": "没有" })).is_err());
     std::fs::write(work.join("a.bin"), [1u8, 2, 3]).unwrap();
     let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));

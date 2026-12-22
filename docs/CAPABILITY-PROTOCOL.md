@@ -250,6 +250,7 @@ EDITH                                  能力
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
+| `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |

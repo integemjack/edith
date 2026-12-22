@@ -393,6 +393,23 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     })
 }
 
+/// 置顶的会话（小写 id），和网关、Friday 是同一份
+pub fn pinned() -> Vec<String> {
+    read()["pinned"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_lowercase)).collect()
+}
+
+pub fn pin(id: &str, on: bool) -> Result<(), String> {
+    let id = id.to_lowercase();
+    update(|value| {
+        let mut ids: Vec<Value> = value["pinned"].as_array().cloned().unwrap_or_default();
+        ids.retain(|had| had.as_str().is_none_or(|had| had.to_lowercase() != id));
+        if on {
+            ids.push(json!(id));
+        }
+        value["pinned"] = json!(ids);
+    })
+}
+
 // MARK: - 分支
 
 /// 记着的：(主干的先后, [(藏起来的会话, 先后)])
@@ -642,6 +659,12 @@ mod tests {
         let saved = read();
         assert_eq!(saved["settings"][&session.id], json!({ "permissionMode": "plan", "teamMode": "ultra" }));
         assert_eq!((&saved["pinned"], &saved["settings"]["other"]["thinking"]), (&json!(["x"]), &json!("low")));
+        // 置顶：大小写不管，重复的不多记，取消只去掉它
+        pin("ABC", true).unwrap();
+        pin("abc", true).unwrap();
+        assert_eq!(pinned(), ["x", "abc"]);
+        pin("Abc", false).unwrap();
+        assert_eq!(pinned(), ["x"]);
 
         // 模型：不露地址、密钥；关掉的、没有能力提供的不列
         home::write_json(

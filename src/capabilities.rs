@@ -830,7 +830,7 @@ impl Capability {
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
             | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
             | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "defs.list"
-            | "defs.get" | "defs.save" | "defs.remove"
+            | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -853,6 +853,13 @@ impl Capability {
             "commands.list" => Ok(crate::commands::list()),
             "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
+            "sessions.pin" => {
+                let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
+                let session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
+                crate::desk::pin(&session.id, params["pinned"].as_bool().unwrap_or(true))
+                    .map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                Ok(json!({}))
+            }
             "sessions.rename" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
                 let title =
@@ -920,27 +927,33 @@ impl Capability {
                 };
                 Ok(json!({ "resolved": crate::approval::resolve(text("session"), text("call"), text("agent"), decision) }))
             }
-            "sessions.list" => Ok(Value::Array(
-                sessions::list()
-                    .iter()
-                    .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
-                    .map(|session| {
-                        let mut summary = session.summary();
-                        let current = mind::current(&session.id);
-                        summary["working"] = json!(current.is_some());
-                        // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
-                        if let Some((turn, text)) = current {
-                            summary["turn"] = json!({ "id": turn, "text": text });
-                        }
-                        let queue = mind::queue_of(&session.id);
-                        if !queue.is_empty() {
-                            summary["queue"] =
-                                json!(queue.iter().map(|(turn, text)| json!({ "turn": turn, "text": text })).collect::<Vec<_>>());
-                        }
-                        summary
-                    })
-                    .collect(),
-            )),
+            "sessions.list" => {
+                let pinned = crate::desk::pinned();
+                Ok(Value::Array(
+                    sessions::list()
+                        .iter()
+                        .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
+                        .map(|session| {
+                            let mut summary = session.summary();
+                            let current = mind::current(&session.id);
+                            summary["working"] = json!(current.is_some());
+                            // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
+                            if let Some((turn, text)) = current {
+                                summary["turn"] = json!({ "id": turn, "text": text });
+                            }
+                            let queue = mind::queue_of(&session.id);
+                            if !queue.is_empty() {
+                                summary["queue"] =
+                                    json!(queue.iter().map(|(turn, text)| json!({ "turn": turn, "text": text })).collect::<Vec<_>>());
+                            }
+                            if pinned.contains(&session.id.to_lowercase()) {
+                                summary["pinned"] = json!(true);
+                            }
+                            summary
+                        })
+                        .collect(),
+                ))
+            }
             "sessions.create" => {
                 let cwd = match params.get("cwd").and_then(Value::as_str) {
                     Some(cwd) => cwd.to_string(),

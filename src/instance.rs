@@ -109,8 +109,12 @@ impl Drop for SocketWriter {
     }
 }
 
+/// 一次只有一个在写登记：临时文件是同一个名字，两个一起写，换上去的可能是刚清空的——别人看着像没有大脑，会再起一个
+static WRITING: Mutex<()> = Mutex::new(());
+
 /// 重写登记（能力接上、断开时调）
 pub fn refresh() {
+    let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some((address, token)) = SERVING.lock().unwrap().clone() else { return };
     let entry = json!({
         "id": brain_id(),
@@ -148,6 +152,7 @@ fn restrict(_: &std::path::Path, _: u32) {}
 
 /// 退出前：删登记
 pub fn release() {
+    let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if SERVING.lock().unwrap().take().is_some() {
         let _ = std::fs::remove_file(registry_path());
     }
@@ -217,4 +222,30 @@ pub fn connect(entry: &Value) -> Result<TcpStream, String> {
     let auth = json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } });
     writeln!(stream, "{auth}").map_err(|error| error.to_string())?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_is_whole_while_several_connect() {
+        let _home = home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-instance-{}", std::process::id()));
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        *SERVING.lock().unwrap() = Some(("127.0.0.1:9".into(), "t".into()));
+        refresh();
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4).map(|_| scope.spawn(|| (0..100).for_each(|_| refresh()))).collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                // Windows 上正在换名时可能读不到，读到了就得是整份
+                let text = std::fs::read_to_string(registry_path());
+                assert!(cfg!(windows) || text.is_ok(), "{text:?}");
+                assert!(text.is_err() || home::read_json(&registry_path()).is_some() || cfg!(windows), "只写了一半");
+            }
+        });
+        release();
+        assert!(!registry_path().exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
