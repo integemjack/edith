@@ -142,6 +142,15 @@ pub fn release() {
     }
 }
 
+/// 起这个目录的大脑时拿的锁（bridge.rs）：几个界面同时打开也只起一个
+pub fn start_lock() -> Result<std::fs::File, String> {
+    let dir = registry_dir();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    restrict(&dir, 0o700);
+    let path = dir.join(format!("{}.lock", brain_id()));
+    std::fs::File::create(&path).map_err(|error| format!("开不了 {}：{error}", path.display()))
+}
+
 /// 登记的那个还活着（接入地址连得上）
 fn alive(entry: &Value) -> bool {
     let Some(address) = entry["address"].as_str().and_then(|address| address.parse().ok()) else { return false };

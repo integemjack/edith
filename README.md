@@ -20,6 +20,7 @@ edith -w "重构登录"                    # 开一个 git worktree 去那里干
 edith .                               # 一句一句聊（干活时再打字算补充；改文件、跑命令前问你批不批）
 edith trust                           # 看这个目录的配置要起哪些程序、信任它（别人的仓库先看再信）
 edith attach                          # 接到这个目录正在跑的大脑上
+edith attach --stdio                  # 给界面用：标准输入 / 输出就是能力协议的连接，没在跑就起一个（远程：ssh 主机 edith attach --stdio 目录）
 edith instances                       # 这台机器上在跑的大脑
 edith capabilities add inbox python3 -u examples/inbox.py ~/edith-inbox   # 接一个能力
 edith capabilities add ws edith-websocket          # 让网页、手机连进来（edith-websocket 本机没有就自己下）
@@ -37,7 +38,7 @@ edith run                             # 一直开着，只听能力的
 src/            main（命令行）、mind（调度：会话、急缓、事件）、brain（一轮对话）、tools（自带工具、先读后改）、web（搜网页、看网页）、
                 checks（交付检查）、team（子智能体、工作流）、approval（审批）、trust（信任目录）、migrate（升级）、
                 mcp（读 .mcp.json 连 MCP 服务）、capabilities + protocol（能力协议）、permissions（令牌和权限）、
-                instance（套接字、登记）、attach（接上去的终端）、downloads（edith tools）、
+                instance（套接字、登记）、attach（接上去的终端）、bridge（attach --stdio）、downloads（edith tools）、
                 worktree（-w 开 git worktree）、terminal（终端上的样子）、sessions、http、home
 examples/       示例能力（Python 标准库）
 prompts/        提示词：prompts-edith.md 是 EDITH 自己的；prompts-tools.md、prompts-framework.md 抄自 Friday（工具说明、循环里的提醒）

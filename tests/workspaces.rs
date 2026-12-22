@@ -25,6 +25,8 @@ fn registry(home: &Path) -> Vec<Value> {
         .into_iter()
         .flatten()
         .flatten()
+        // 登记先写临时文件再改名：只认 .json
+        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
         .filter_map(|entry| serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok())
         .collect()
 }
@@ -188,6 +190,134 @@ fn attach_to_an_idle_brain_works_in_its_workspace() {
     let cwd = sessions[0]["cwd"].as_str().expect("会话没记工作目录");
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     assert_eq!(real(Path::new(cwd)), real(&work), "attach 新开的会话该在大脑的工作目录");
+}
+
+/// edith attach --stdio 起的一头：一行一条 JSON
+struct Bridge {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Bridge {
+    fn open(home: &Path, port: u16, cwd: &Path, arguments: &[&str]) -> Bridge {
+        use std::io::BufRead;
+        let mut child = command(home, port, cwd, arguments)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
+                let _ = sender.send(serde_json::from_str(&line).expect("不是 JSON 的一行"));
+            }
+        });
+        Bridge { input: child.stdin.take(), child, lines }
+    }
+
+    fn send(&mut self, message: Value) {
+        use std::io::Write;
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{message}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn until(&self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let message = self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("等不到要的消息");
+            if wanted(&message) {
+                return message;
+            }
+        }
+    }
+
+    /// 握手；返回大脑报的工作目录
+    fn shake(&mut self) -> String {
+        let hello = self.until(|message| message["method"] == "initialize");
+        self.send(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": {
+            "protocolVersion": "1", "name": "desktop", "receives": ["*"], "approves": true,
+        }}));
+        self.until(|message| message["method"] == "initialized");
+        hello["params"]["brain"]["workspace"].as_str().unwrap().to_string()
+    }
+
+    /// 界面关了：输入到头，这个进程该自己退
+    fn close(mut self) {
+        self.input = None;
+        assert!(wait_until(10, || self.child.try_wait().unwrap().is_some()), "输入关了还没退");
+    }
+}
+
+/// 桥起的大脑脱离了测试进程：按登记的进程号结束
+struct Brains(std::path::PathBuf);
+
+impl Drop for Brains {
+    fn drop(&mut self) {
+        for entry in registry(&self.0) {
+            let pid = entry["pid"].to_string();
+            let _ = if cfg!(windows) {
+                std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output()
+            } else {
+                std::process::Command::new("kill").arg(&pid).output()
+            };
+        }
+    }
+}
+
+#[test]
+fn stdio_starts_one_detached_brain_and_shares_it() {
+    let (work, home) = scratch("stdio");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _brains = Brains(home.clone());
+    std::fs::create_dir_all(work.join(".edith")).unwrap();
+    let inner = work.join("src/deep");
+    std::fs::create_dir_all(&inner).unwrap();
+    // 没有大脑在跑，两个界面同时打开（一个给的是子目录）：只起一个，两边接的是它
+    let inner_argument = inner.to_string_lossy().into_owned();
+    let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    let mut second = Bridge::open(&home, model.port, &home, &["attach", "--stdio", &inner_argument]);
+    assert_eq!(first.shake(), second.shake());
+    let entries = registry(&home);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let pid = entries[0]["pid"].clone();
+    // 一边发话，另一边也收得到
+    first.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": "只聊天", "kind": "user", "session": "new" } }));
+    let reply = first.until(|message| message["id"] == 1 && message.get("result").is_some());
+    let session = reply["result"]["session"].as_str().unwrap().to_string();
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == session.as_str();
+    let seen = second.until(done);
+    assert_eq!(seen["params"]["data"]["error"], Value::Null, "{seen}");
+    // 起它的那个界面关了，大脑还在，另一边照样能用
+    first.close();
+    second.send(json!({ "jsonrpc": "2.0", "id": 7, "method": "sessions.get", "params": { "id": session } }));
+    let got = second.until(|message| message["id"] == 7);
+    assert!(got["result"]["history"].as_array().is_some_and(|history| history.len() >= 2), "{got}");
+    second.close();
+    std::thread::sleep(Duration::from_millis(1500));
+    let entries = registry(&home);
+    assert!(entries.len() == 1 && entries[0]["pid"] == pid, "界面都关了大脑不该跟着退：{entries:?}");
+    // 只看事件的界面不进系统提示（不然一开一关前缀缓存就作废）
+    let requests = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    assert!(requests.contains("只聊天") && !requests.contains("desktop"), "{requests}");
+    // 之后再打开还是接它
+    let mut third = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    third.shake();
+    assert_eq!(registry(&home)[0]["pid"], pid);
+    third.close();
+}
+
+#[test]
+fn stdio_says_why_the_brain_did_not_start() {
+    let (work, home) = scratch("stdio-fail");
+    let output = command(&home, 1, &work, &["attach", "--stdio"]).env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL").output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && said.contains("起来就退了") && output.stdout.is_empty(), "{}", text(&output));
+    let missing = edith(&home, 1, &work, &["attach", "--stdio", "没有这个目录"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("目录不存在"), "{}", text(&missing));
 }
 
 #[test]

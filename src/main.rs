@@ -7,6 +7,7 @@
 mod approval;
 mod attach;
 mod brain;
+mod bridge;
 mod capabilities;
 mod changes;
 mod checks;
@@ -57,6 +58,7 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
   edith -r <会话 id> [\"…\"]         接着某个会话（id 写开头几位就行）
   edith run [目录]                 一直开着，只听能力的（新开一个会话；-c 接最近的；--idle 不开；--linger <秒> 闲这么久就退；Ctrl+C 退出）
   edith attach [目录] [\"…\"]        接到这个目录正在跑的大脑上（一句一句聊，或干一件事就退）
+  edith attach --stdio [目录]      给界面用：标准输入 / 输出接到大脑上转发能力协议，没在跑就起一个（远程用 ssh 主机 edith attach --stdio 目录）
   edith sessions                   列出这个目录的会话
   edith instances                  列出这台机器上在跑的大脑
   edith capabilities               列出能力（全局 → 项目 → 本地，同名的后面盖前面）
@@ -150,6 +152,8 @@ struct Options {
     idle: bool,
     /// run --linger <秒>：没有连接（按配置起的不算）、没在干活这么久就退出（edith-friday 起的大脑用，不然一直开着）
     linger: Option<u64>,
+    /// attach --stdio：只转发（界面用的一头，bridge.rs）
+    stdio: bool,
     words: Vec<String>,
 }
 
@@ -200,7 +204,8 @@ fn main() {
             options.words.clear();
         }
     }
-    let mut workspace = if options.explicit { options.cwd.clone() } else { home::find_workspace(&options.cwd) };
+    // attach --stdio 明说了目录也往上找（同 edith-friday）：给的是子目录时接的还是 Friday 用的那个大脑，不另起一个
+    let mut workspace = if options.explicit && !options.stdio { options.cwd.clone() } else { home::find_workspace(&options.cwd) };
     // --worktree：开一个 git worktree 去那里干（干活、聊天、run 才开）
     let starts_brain = !matches!(
         command.as_str(),
@@ -308,6 +313,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         auto: false,
         idle: false,
         linger: None,
+        stdio: false,
         words: Vec::new(),
     };
     let mut rest = arguments.iter();
@@ -333,6 +339,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--auto" => options.auto = true,
             "--workflow" => brain::set_default_workflow(true),
             "--idle" => options.idle = true,
+            "--stdio" => options.stdio = true,
             "--linger" => {
                 let seconds = rest.next().ok_or("--linger 后面要跟秒数")?;
                 options.linger = Some(seconds.parse().map_err(|_| format!("--linger 要的是秒数，不是 {seconds}"))?);
@@ -501,6 +508,12 @@ fn task(options: &Options) -> Result<Option<String>, String> {
 /// edith attach：接到这个目录正在跑的大脑上（几个的话接最新起的那个）
 fn attach_to(mut options: Options) -> Result<(), String> {
     options.words.remove(0);
+    if options.stdio {
+        return match options.words.first() {
+            Some(word) => Err(format!("目录不存在：{word}")),
+            None => bridge::run(options.linger),
+        };
+    }
     let task = task(&options)?;
     let running = instance::running_in(&home::workspace());
     let entry = running.first().ok_or_else(|| format!("{} 没有在跑的大脑（edith instances 看有哪些）", home::workspace().display()))?;

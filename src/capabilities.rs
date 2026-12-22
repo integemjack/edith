@@ -1372,10 +1372,12 @@ fn specs_where(tools: &permissions::Tools, session: &str, always: bool) -> Vec<V
     specs
 }
 
-/// 给提示词看的：接着哪些能力、能做什么、能感知什么
+/// 给提示词看的：接着哪些能力、能做什么、能感知什么。只看事件的（界面）不写：模型用不着，写了的话界面一开一关系统提示就变，
+/// 前缀缓存整段作废
 pub fn summary() -> String {
     native()
         .iter()
+        .filter(|capability| !capability.senses.is_empty() || !capability.actions().is_empty())
         .map(|capability| {
             let list = capability.actions();
             let actions: Vec<&str> = list.iter().filter_map(|action| action["name"].as_str()).collect();
@@ -1388,7 +1390,7 @@ pub fn summary() -> String {
             if !senses.is_empty() {
                 parts.push(format!("会主动传来 {}", senses.join("、")));
             }
-            format!("- {}{title}：{}", capability.name, if parts.is_empty() { "只看事件".into() } else { parts.join("；") })
+            format!("- {}{title}：{}", capability.name, parts.join("；"))
         })
         .collect::<Vec<_>>()
         .join("\n")

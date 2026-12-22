@@ -202,6 +202,8 @@ edith -w "…"                            开一个 git worktree 去那里干（
 edith worktree [list | prune | remove <编号> [--force]]   看 -w 开的 worktree、清掉没改东西的（被强行结束留下的）、删掉一个
 edith run [目录]                        一直开着，只听能力的（新会话是焦点；-c / -r 同上；--idle 不新开会话；--linger <秒> 没有连接、闲这么久就退）
 edith attach [目录] ["…"]               接到这个目录正在跑的大脑上（经套接字，自己当一个叫 terminal 的能力）
+edith attach --stdio [目录]             给界面用：标准输入 / 输出接到大脑上，原样转发能力协议；没在跑就起一个（run --idle --linger 1800，脱离这个进程）；
+                                        远程就是 ssh 主机 edith attach --stdio 目录。目录往上找 .edith/、到 git 根，和 edith-friday 用的是同一个大脑
 edith sessions                          列出这个目录的会话
 edith instances                         列出这台机器上在跑的大脑、它们的能力和入口地址
 edith capabilities [add | remove]       管能力（默认本地那层；--project 项目那层、--global 全局那层）
