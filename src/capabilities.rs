@@ -75,6 +75,8 @@ pub struct Capability {
     approves: bool,
     /// 它能替用户答题（initialize 回了 asks: true；只有全权的才问它）
     asks: bool,
+    /// 它能让用户填密钥（initialize 回了 secrets: true；只有全权的才问它）
+    fills: bool,
     /// 只要焦点会话的事件（sessions: "focus"）
     focus_only: bool,
     /// 握手做完了（之前它发来的请求一律回 NOT_INITIALIZED）
@@ -519,6 +521,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         grant: authority.grant.clone(),
         approves: false,
         asks: false,
+        fills: false,
         focus_only: false,
         ready: false,
         endpoints: Vec::new(),
@@ -586,6 +589,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         grant: authority.grant,
         approves: reply.get("approves").and_then(Value::as_bool) == Some(true),
         asks: reply.get("asks").and_then(Value::as_bool) == Some(true),
+        fills: reply.get("secrets").and_then(Value::as_bool) == Some(true),
         focus_only: reply.get("sessions").and_then(Value::as_str) == Some("focus"),
         ready: true,
         endpoints: reply.get("endpoints").and_then(Value::as_array).cloned().unwrap_or_default(),
@@ -830,7 +834,8 @@ impl Capability {
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
             | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
             | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list"
-            | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin"
+            | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set"
+            | "secrets.remove"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -848,6 +853,7 @@ impl Capability {
             | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
                 crate::desk::settings(method, params).map_err(invalid)
             }
+            "secrets.list" | "secrets.set" | "secrets.remove" => crate::secrets::serve(method, params).map_err(invalid),
             "defs.list" => Ok(crate::defs::list()),
             "defs.get" => crate::defs::get(params).map_err(invalid),
             "defs.save" => crate::defs::save(params).map(|_| json!({})).map_err(invalid),
@@ -1655,6 +1661,11 @@ pub fn can_answer(name: &str) -> bool {
     native().iter().any(|capability| capability.name == name && capability.asks && capability.full())
 }
 
+/// 这个能力能让用户填密钥
+pub fn can_fill(name: &str) -> bool {
+    native().iter().any(|capability| capability.name == name && capability.fills && capability.full())
+}
+
 /// 同一件事问几个连着的（几个客户端都显示），谁先答算谁的；其余的不再等、收一条 `<method>.cancel`（界面收掉）。
 /// can：谁能答；等着的时候才连上来的也问（藏着没退的客户端也算连着，换一台打开的照样要能答）。
 /// elsewhere：别处先有了结果。没人能答、问着的都断了、停下了返回 None
@@ -1736,6 +1747,15 @@ pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let session = request["session"].as_str().unwrap_or("");
     let elsewhere = || mind::has_more(session).then_some(None);
     first_answer(can, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
+}
+
+/// 请用户填一个密钥（secret 请求）：回 `{value}`，不给的空着
+pub fn ask_secret(request: &Value, cancel: &AtomicBool) -> Option<Value> {
+    let can = |capability: &Capability| capability.fills && capability.full();
+    let (session, name) = (request["session"].as_str().unwrap_or(""), request["name"].as_str().unwrap_or(""));
+    // 另外说了话，或者别处已经给了这个密钥（别的会话也在要、设置里加的）：不等了
+    let elsewhere = || (mind::has_more(session) || crate::secrets::has(name)).then_some(None);
+    first_answer(can, "secret", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 
 /// 这个工具名是能力的只读动作

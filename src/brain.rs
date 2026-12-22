@@ -72,6 +72,8 @@ pub struct Context {
     pub origin: String,
     /// 用户现在用的界面能答题（question.rs）：给 ask_user
     pub asks: bool,
+    /// 也能让用户填密钥（secrets.rs）：给 request_secret
+    pub keys: bool,
     /// 这一轮的停下标记（派出去的子智能体跟着停）
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     /// 子智能体自己是谁（主智能体是 None）
@@ -312,6 +314,9 @@ pub fn tool_specs(context: &Context, history: &[Value]) -> Vec<Value> {
     if context.asks && context.me.is_none() && *allowed == crate::permissions::Tools::All {
         specs.push(crate::question::spec());
     }
+    if context.keys && context.me.is_none() && *allowed == crate::permissions::Tools::All {
+        specs.push(crate::secrets::spec());
+    }
     // v2.86 看这段会话较早的原文：同 Friday v2.92 折叠过才给（按需工具里不列，calls_with_folds 在第一处折叠补一次调用）
     specs.extend(crate::deferred::specs(context, history));
     usable(context, &mut specs);
@@ -422,6 +427,7 @@ fn run_tool(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, 
         Err(text) => return refused(text),
     };
     ran.outcome = dispatch(call, name, &canonical, arguments, cwd, cancel, context, private_ok);
+    ran.outcome.text = crate::secrets::mask(&ran.outcome.text);
     ran
 }
 
@@ -448,9 +454,16 @@ fn dispatch(
     if name == crate::question::NAME {
         return crate::question::run(call, arguments, context, cancel);
     }
+    if name == crate::secrets::NAME {
+        return crate::secrets::run(call, arguments, context, cancel);
+    }
+    // 真要执行的这一刻才把 ${secret:名字} 换成值；派给子智能体的话、写给以后用的脚本（create_*）留着名字
+    let named = arguments;
+    let arguments = &crate::secrets::fill(arguments);
+    let kept = name.rsplit(capabilities::SEPARATOR).next().is_some_and(|action| action.starts_with("create_"));
     if let Some(outcome) = tools::run(name, arguments, cwd, cancel, &context.session, private_ok)
-        .or_else(|| crate::team::call(name, arguments, cwd, context, call))
-        .or_else(|| capabilities::call(name, arguments, context, cancel))
+        .or_else(|| crate::team::call(name, named, cwd, context, call))
+        .or_else(|| capabilities::call(name, if kept { named } else { arguments }, context, cancel))
         .or_else(|| crate::mcp::call(name, arguments))
     {
         return outcome;

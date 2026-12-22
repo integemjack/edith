@@ -128,6 +128,7 @@ EDITH                                  能力
 | `name` | 否 | 叫什么：只对主令牌的连接有用（不写是 `client`；重名的、和配置里能力重名的 EDITH 加 `-2`、`-3`……）；专用令牌、中转的名字由大脑定，这里写的不管 |
 | `approves` | 否 | `true`：它能替用户批准（[§6.5](#65-approve请求)）。只有全权的连接会被问 |
 | `asks` | 否 | `true`：它能替用户答题（[§6.5.1](#651-question请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `ask_user` |
+| `secrets` | 否 | `true`：它能让用户填密钥（[§6.5.2](#652-secret请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `request_secret` |
 | `endpoints` | 否 | 它对外开的入口：`[{kind, url}]`（比如 `{"kind": "websocket", "url": "ws://127.0.0.1:52731"}`），EDITH 登记进 `instances/`，`edith instances` 列得出来 |
 | `models` | 否 | 它能给出真地址的模型网址前缀（如 `["power://"]`）：`config.json` 里 `baseURL` 是这个开头的模型，每段请求前问它 `model.endpoint`（[§6.6](#66-modelendpoint请求)）。只认全权的连接 |
 | `hooks` | 否 | 要它管的钩子时机：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`，到时候问它 `hook`（[§6.7](#67-hook请求)）。只认全权的连接 |
@@ -264,6 +265,8 @@ EDITH                                  能力
 | `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
 | `defs.list` / `defs.get` | `{}` / `{kind, name}` | 现成的子智能体和命令：`{agents, commands}`，每个 `{name, description, source, file, fixed}`（fixed：插件带的，只能看）；get 另有 `tools`、`hint`、`body` |
 | `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent` 或 `command`；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
+| `secrets.list` | `{}` | `{secrets: [{name, users}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务） |
+| `secrets.set` / `secrets.remove` | `{name, value}` / `{name}` | 存一个（同名的换掉；名字用大写字母、数字、下划线）、删一个 |
 | `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
 | `import.list` | `{}` | 这台上 Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`。只看不动；MCP 服务的环境变量、请求头不给出来 |
 | `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的要点名才换） |
@@ -417,6 +420,18 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 
 这一轮停在这里等，最多 24 小时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」）就收掉题，按那句接着做。
 没有能答题的界面交来的话，模型拿不到这个工具（Friday 的网关没声明 `asks`，经它说的话不受影响）。
+
+### 6.5.2 `secret`（请求）
+
+模型缺一个密钥、用 `request_secret` 要时，EDITH 问全部声明了 `secrets` 的全权连接，规矩和 `question` 一样（谁先答算谁的，其余的收 `secret.cancel`）：
+
+```json
+{"jsonrpc": "2.0", "id": 32, "method": "secret", "params": {
+  "session": "…", "turn": "…", "call": "call_8f2…", "name": "GITHUB_TOKEN", "reason": "查私有仓库的问题列表用；在 github.com 的设置里建一个"}}
+```
+
+界面把输入遮住，回话 `{"value": "…"}`，空的 = 不给。值直接进密钥库（`secrets.json`），模型只知道存好了；库里已有的不问，等着时别处给了（另一段会话、`secrets.set`）就不等了。
+模型写 `${secret:名字}`：跑工具的那一刻换成值，工具结果里出现的值（8 个字以上的）再换回名字；派给子智能体的话、`create_*` 建的脚本里留着名字。
 
 ### 6.6 `model.endpoint`（请求）
 

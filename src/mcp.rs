@@ -1,7 +1,8 @@
 //! MCP 服务：大脑直接读配置连（不是能力：MCP 只会被调用、不会主动说话，不用走套接字）。
 //! 配置三层，和 Claude Code 一样的写法 `{"mcpServers": {"<名字>": {command, args?, env?, cwd?} | {type: "http", url, headers?}}}`：
 //! 全局 `~/.edith/mcp.json` → 项目 `<工作目录>/.mcp.json`（提交进仓库）→ 本地 `<工作目录>/.edith/mcp.local.json`；
-//! 同名的后面盖前面，`{"disabled": true}` 关掉前面那层的。字符串里的 `${VAR}`、`${VAR:-默认}` 换成环境变量。
+//! 同名的后面盖前面，`{"disabled": true}` 关掉前面那层的。字符串里的 `${VAR}`、`${VAR:-默认}` 换成环境变量，
+//! `${secret:名字}` 换成密钥库里的（没有看同名的环境变量）。
 //! 工具名「<服务名>__<工具名>」；写了 readOnlyHint 的算只读（权限 tools: "read" 时能用）。
 //! **用到时再起**（同 Claude Code 的按需加载）：起来时不连；工具清单按配置的哈希记在 `~/.edith/mcp-cache.json`，系统提示里只列名字
 //! （deferred.rs），模型用 load_tools 取回定义、或者调用它的工具时才连上；连上后刷新缓存。没连过的服务清单里写「还不知道有哪些工具」。
@@ -276,15 +277,15 @@ pub fn remove(name: &str, layer: Layer) -> bool {
     removed
 }
 
-/// `${VAR}`、`${VAR:-默认}` 换成环境变量
+/// `${VAR}`、`${VAR:-默认}` 换成环境变量，`${secret:名字}` 换成密钥
 fn expand(text: &str) -> String {
-    static VARIABLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").unwrap());
+    static VARIABLE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\$\{(secret:)?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").unwrap());
     VARIABLE
         .replace_all(text, |captures: &regex::Captures| {
-            std::env::var(&captures[1])
-                .ok()
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| captures.get(2).map_or("", |m| m.as_str()).to_string())
+            let name = &captures[2];
+            let found = if captures.get(1).is_some() { crate::home::secret(name) } else { std::env::var(name).ok() };
+            found.filter(|value| !value.is_empty()).unwrap_or_else(|| captures.get(3).map_or("", |m| m.as_str()).to_string())
         })
         .into_owned()
 }
@@ -630,6 +631,7 @@ mod tests {
         unsafe { std::env::set_var("EDITH_TEST_TOKEN", "abc") };
         assert_eq!(super::expand("Bearer ${EDITH_TEST_TOKEN}"), "Bearer abc");
         assert_eq!(super::expand("${EDITH_NOPE_X:-def}/x"), "def/x");
+        assert_eq!(super::expand("Bearer ${secret:EDITH_TEST_TOKEN}"), "Bearer abc");
     }
 
     #[test]

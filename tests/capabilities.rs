@@ -898,8 +898,7 @@ impl Desk {
         });
         let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
-        let answer =
-            json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true, "asks": true });
+        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
         desk.until("握完手", |message| message["method"] == "initialized");
         desk
@@ -1033,6 +1032,65 @@ fn questions_are_answered_on_the_desktop() {
     assert_eq!((found.as_array().unwrap().len(), found[0]["id"].as_str()), (1, Some(id)), "{found}");
     assert!(found[0]["text"].as_str().unwrap().contains("瀑布流"), "{found}");
     assert_eq!(desk.ask("sessions.search", json!({ "query": "发出时间" })).unwrap(), json!([]));
+}
+
+#[test]
+fn secrets_are_asked_for_and_travel_by_name() {
+    let (work, home) = scratch("secret");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    assert!(edith(&home, model.port, &work, &["只聊天"]).status.success());
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("request_secret"), "填不了密钥的界面不给这个工具");
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e72";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let asked = |desk: &mut Desk, value: Value| {
+        let text = r#"调用工具 request_secret 参数 {"name":"demo_key","reason":"发请求用，去 example.com 拿"}"#;
+        desk.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
+        let wanted = |message: &Value| message["method"] == "secret";
+        let early = desk.events.iter().position(wanted);
+        let request = early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until("来要密钥", wanted));
+        desk.write(json!({ "jsonrpc": "2.0", "id": request["id"], "result": value }));
+        let done = desk.until("做完", |message| message["params"]["type"] == "done" && message["params"]["session"] == id);
+        (request["params"].clone(), done["params"]["data"]["answer"].as_str().unwrap().to_string())
+    };
+    let (request, answer) = asked(&mut desk, json!({}));
+    assert_eq!((request["name"].as_str(), request["reason"].as_str()), (Some("DEMO_KEY"), Some("发请求用，去 example.com 拿")));
+    assert!(answer.contains("用户没给密钥 DEMO_KEY"), "{answer}");
+    // 等着的时候在设置里加上了：不用再点，接着做
+    let text = r#"调用工具 request_secret 参数 {"name":"LATER_KEY","reason":"x"}"#;
+    desk.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
+    if !desk.events.iter().any(|message| message["method"] == "secret") {
+        desk.until("来要密钥", |message| message["method"] == "secret");
+    }
+    desk.ask("secrets.set", json!({ "name": "LATER_KEY", "value": "later" })).unwrap();
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let early = desk.events.iter().position(done);
+    let done = early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until("接着做完", done));
+    assert!(done["params"]["data"]["answer"].as_str().unwrap().contains("已经有了"), "{done}");
+    desk.ask("secrets.remove", json!({ "name": "LATER_KEY" })).unwrap();
+    desk.events.clear();
+    let (_, answer) = asked(&mut desk, json!({ "value": " demo-value-0123456789 " }));
+    assert!(answer.contains("已经存好") && answer.contains("${secret:DEMO_KEY}"), "{answer}");
+    // 有了就不再问
+    let text = r#"调用工具 request_secret 参数 {"name":"DEMO_KEY","reason":"x"}"#;
+    assert!(desk.say(id, text)["answer"].as_str().unwrap().contains("已经有了"));
+    // 真执行时是值；写进文件的是值；读回来给模型看的又是名字
+    let write = r#"调用工具 write_file 参数 {"path":"k.txt","content":"key=${secret:DEMO_KEY}"}"#;
+    desk.say(id, write);
+    assert_eq!(std::fs::read_to_string(work.join("k.txt")).unwrap(), "key=demo-value-0123456789");
+    let answer = desk.say(id, r#"调用工具 read_file 参数 {"path":"k.txt"}"#)["answer"].to_string();
+    assert!(answer.contains("key=${secret:DEMO_KEY}"), "{answer}");
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("demo-value"), "明文交给了模型");
+    let got = desk.ask("sessions.get", json!({ "id": id })).unwrap().to_string();
+    assert!(!got.contains("demo-value"), "明文进了存档：{got}");
+    // 设置里：列名字和谁在用、加、删
+    desk.ask("mcp.add", json!({ "name": "demo", "what": "https://example.invalid/mcp?key=${secret:DEMO_KEY}" })).unwrap();
+    assert_eq!(desk.ask("secrets.list", json!({})).unwrap(), json!({ "secrets": [{ "name": "DEMO_KEY", "users": ["demo"] }] }));
+    assert!(desk.ask("secrets.set", json!({ "name": "中文", "value": "x" })).is_err());
+    desk.ask("secrets.set", json!({ "name": "other", "value": "1" })).unwrap();
+    desk.ask("secrets.remove", json!({ "name": "DEMO_KEY" })).unwrap();
+    assert_eq!(desk.ask("secrets.list", json!({})).unwrap(), json!({ "secrets": [{ "name": "OTHER", "users": [] }] }));
 }
 
 #[test]

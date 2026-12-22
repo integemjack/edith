@@ -155,7 +155,8 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
 - **模型**（`src/home.rs`）：`config.json` 顶层的 `baseURL` / `apiKey` / `model`（环境变量 `EDITH_BASE_URL` / `EDITH_API_KEY` / `EDITH_MODEL` 盖掉同名的）是默认的那个；
   `engines` 里还能列几个（格式同 Friday 的 EngineConfig：`id`、`title`、`baseURL`、`model`、`apiKeySecret`、`supportsVision`、`thinking`、`extraBody`……），
   密钥按名字在 `secrets.json`（`{名字: 值}`，只有自己能读；没有看同名的环境变量）。`defaultEngine` 选默认用哪个；`sense` 带 `engine` 的那一轮用那个，
-  它派的子 Agent 跟着用。Friday 的模型菜单、设置 › 服务与密钥经 edith-friday 读写的就是这几样。
+  它派的子 Agent 跟着用。智能体缺密钥时用 `request_secret` 要（界面能填的才有），之后只写 `${secret:名字}`：跑工具时换成值，
+  结果里的值换回名字；`mcp.json` 里也认这个写法。用户在对话里贴出来的还不会自动收进库（Friday 会）。Friday 的模型菜单、设置 › 服务与密钥经 edith-friday 读写的就是这几样。
 - **思考档位**：`sense` 带 `thinking`（off / low / medium / high / ultra）的那一轮按它开关、分档（这个模型能调的才管用）；不带照 `enableThinking`。
 - **图片**：`sense` 带 `images`（这台上的路径），模型能看图（`supportsVision`）时随这段话给它；历史里只记 `file://路径`，发请求时才读成 base64（存档不变大），
   看不了图的换成写着路径的一句话（模型能照路径调 analyze_image）。
@@ -246,6 +247,6 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 ## 原型之后
 
 - 子智能体按活挑模型（`work`、`thinking`、`engine` 现在收下不用）、看门狗（`liveness`）、往下派的放后台（`wait_agents`）、`report_to_parent`；
-- 记忆、任务状态、密钥只以名字流转（`secret_guard`）；
+- 记忆、任务状态；
 - 能力层的「本事」：能力声明自己能做「听录音」「生图」这类固定的本事，大脑挑由谁来做（Friday 的 Capability / Provider 规则）；
 - 桌面端（Swift / Qt）改成 EDITH 的能力；远程机器只装 EDITH。

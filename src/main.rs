@@ -32,6 +32,7 @@ mod pack;
 mod permissions;
 mod protocol;
 mod question;
+mod secrets;
 mod sessions;
 mod skills;
 mod subagents;

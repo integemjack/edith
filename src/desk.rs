@@ -143,6 +143,15 @@ pub fn store_secret(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn drop_secret(name: &str) -> Result<(), String> {
+    let path = home::secrets_path();
+    let mut all = home::read_json(&path).filter(Value::is_object).ok_or_else(|| format!("{} 读不懂，没有改", path.display()))?;
+    all.as_object_mut().unwrap().remove(name).ok_or("没有这个密钥")?;
+    home::write_json(&path, &all)?;
+    home::only_mine(&path);
+    Ok(())
+}
+
 /// 同名的密钥这台已经有、值不一样：另起一个名字，不把原来的换掉（同一把以前另起过名字的用那个）
 pub fn free_name(name: String, key: &str) -> String {
     if home::secret(&name).is_none_or(|old| old == key) {

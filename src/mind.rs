@@ -215,6 +215,8 @@ struct State {
     request: String,
     /// 最近交话来的界面能答题（子智能体交回的那一轮照它：工具表不变）
     asks: bool,
+    /// 也能填密钥
+    keys: bool,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
 }
@@ -522,16 +524,17 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let turn_number = crate::folds::next_turn(&session.history);
     let pending = Arc::new(Mutex::new(Vec::<Value>::new()));
     let said = expanded.as_ref().map_or(&input.text, |command| &command.text);
-    let asks = {
+    let (asks, keys) = {
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.to_string()).or_default();
         if input.origin.kind != "agent" {
             state.asks = crate::capabilities::can_answer(&input.origin.capability);
+            state.keys = crate::capabilities::can_fill(&input.origin.capability);
             if expanded.is_some() {
                 state.request = said.to_string();
             }
         }
-        state.asks
+        (state.asks, state.keys)
     };
     let context = brain::Context {
         session: session_id.to_string(),
@@ -540,6 +543,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         tools: input.origin.tools.clone(),
         origin: input.origin.capability.clone(),
         asks,
+        keys,
         cancel: Some(cancel.clone()),
         me: None,
         instructions: session.instructions.clone(),
