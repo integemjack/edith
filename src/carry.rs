@@ -551,7 +551,7 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
                 "newer" => *count.get_mut("newer_bytes").unwrap() += size,
                 _ => *count.get_mut("bytes").unwrap() += size,
             }
-            need.push(json!({ "id": format!("{kind}:{path}"), "what": what }));
+            need.push(json!({ "id": format!("{kind}:{path}"), "what": what, "size": size }));
         }
         return Ok(
             json!({ "state": state, "id": id, "dir": shown(&to), "exists": to.is_dir(), "left": head["left"], "count": count, "need": need }),
