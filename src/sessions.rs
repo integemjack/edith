@@ -323,6 +323,22 @@ fn first_user_text(history: &[Value]) -> String {
     text.split("\n\n（附件，在这台机器上：").next().unwrap_or(text).replace('\n', " ")
 }
 
+/// 历史的一段：`from` 到 `before` 之前；没给 `from` 的取最后 `limit` 条，再往前凑到一轮的开头（一轮不拆开给）
+pub fn part(history: &[Value], from: Option<usize>, before: Option<usize>, limit: Option<usize>) -> std::ops::Range<usize> {
+    let end = before.unwrap_or(history.len()).min(history.len());
+    if let Some(from) = from {
+        return from.min(end)..end;
+    }
+    let start = end.saturating_sub(limit.unwrap_or(end));
+    if start == 0 || start == end {
+        return start..end;
+    }
+    // 一轮的头一句记着时间；老的存档没记，就找最近的一句用户的话
+    let opens =
+        |marked: bool| history[..=start].iter().rposition(|item| if marked { item["x_edith_at"].is_i64() } else { item["role"] == "user" });
+    opens(true).or_else(|| opens(false)).unwrap_or(0)..end
+}
+
 /// 所有会话（新的在前），只有元数据
 pub fn list() -> Vec<Session> {
     let mut ids: Vec<String> = std::fs::read_dir(dir())
@@ -356,6 +372,30 @@ pub fn latest() -> Option<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_start_at_a_turn() {
+        let said = |marked: bool| {
+            let mut item = json!({ "role": "user", "content": "x" });
+            if marked {
+                item["x_edith_at"] = json!(1);
+            }
+            item
+        };
+        let answer = json!({ "role": "assistant", "content": "y" });
+        // 第 2 轮中途补充过一句（没记时间）
+        let history = [said(true), answer.clone(), said(true), answer.clone(), said(false), answer.clone(), said(true), answer.clone()];
+        assert_eq!(part(&history, None, None, Some(1)), 6..8);
+        assert_eq!(part(&history, None, None, Some(3)), 2..8);
+        assert_eq!(part(&history, None, Some(6), Some(1)), 2..6);
+        assert_eq!(part(&history, None, None, Some(99)), 0..8);
+        assert_eq!(part(&history, Some(3), None, None), 3..8);
+        assert_eq!(part(&history, Some(20), Some(20), None), 8..8);
+        // 老的存档都没记时间
+        let old = [said(false), answer.clone(), said(false), answer];
+        assert_eq!(part(&old, None, None, Some(1)), 2..4);
+        assert_eq!(part(&[], None, None, Some(5)), 0..0);
+    }
 
     #[test]
     fn appends_and_resets() {

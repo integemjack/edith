@@ -945,6 +945,15 @@ impl Capability {
                 let session =
                     Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 let mut value = session.to_json();
+                // 只要一段（长会话先看最近的，往上翻再要）：带上从第几条开始、一共几条
+                let number = |key: &str| params.get(key).and_then(Value::as_u64).map(|number| number as usize);
+                let (from, before, limit) = (number("from"), number("before"), number("limit"));
+                if from.is_some() || before.is_some() || limit.is_some() {
+                    let part = sessions::part(&session.history, from, before, limit);
+                    value["from"] = json!(part.start);
+                    value["total"] = json!(session.history.len());
+                    value["history"] = json!(session.history[part]);
+                }
                 value["working"] = json!(mind::working(&session.id));
                 value["focus"] = json!(session.id == mind::focus());
                 Ok(value)
