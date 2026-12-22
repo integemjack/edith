@@ -82,6 +82,8 @@ fn accept(stream: TcpStream, token: &str) {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
+    // 在读的那个副本上取消：Windows 上超时是各副本自己的，只在 stream 上取消的话，对方安静 10 秒就被当成断了
+    let _ = reader.get_ref().set_read_timeout(None);
     let _ = stream.set_read_timeout(None);
     if let Err(error) = capabilities::accept(Box::new(reader), Box::new(SocketWriter(stream)), authority) {
         eprintln!("\x1b[33m连进来的没握上手：{error}\x1b[0m");

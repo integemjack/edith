@@ -933,6 +933,16 @@ impl Desk {
 }
 
 #[test]
+fn a_quiet_connection_stays() {
+    // 报令牌时的读超时是 10 秒：握完手要取消掉，不说话的界面不能被断开
+    let (work, home) = scratch("quiet");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(desk.ask("models.list", json!({})).is_ok());
+}
+
+#[test]
 fn desktop_edits_a_message_and_switches_back() {
     let (work, home) = scratch("desk");
     let model = fake_model(&home.join("requests.jsonl"));

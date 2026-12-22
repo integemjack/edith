@@ -78,6 +78,19 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
     Err(format!("{} 里的大脑 30 秒内没起来（日志在 {}）", workspace.display(), log.display()))
 }
 
+/// Windows 上子进程会把能继承的句柄全拿走：大脑拿着这个进程的标准输入 / 输出，这头断了界面（SSH）也看不到结束，一直等到大脑退
+#[cfg(windows)]
+fn keep_own_pipes() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 /// 起一个大脑进程，脱离这个进程（和这次 SSH）
 fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -100,6 +113,7 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        keep_own_pipes();
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
