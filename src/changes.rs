@@ -282,6 +282,34 @@ fn revert_in(store: &Store, path: Option<&str>) -> Value {
     json!({ "failed": failed })
 }
 
+/// 带到别处的（carry.rs）：root 下面动过的，`[{path 相对路径, existed, blob?}]`
+pub fn records(session: &str, root: &str) -> Vec<Value> {
+    let root = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
+    let index = Store::of(session).read();
+    let inside = |file: &Value| {
+        let path = file["path"].as_str()?.replace('\\', "/");
+        let mut file = file.clone();
+        file["path"] = json!(path.strip_prefix(&root)?);
+        Some(file)
+    };
+    index["files"].as_array().into_iter().flatten().filter_map(inside).collect()
+}
+
+/// 一份原文在哪
+pub fn original(session: &str, n: &str) -> PathBuf {
+    Store::of(session).0.join("blobs").join(n)
+}
+
+/// 别处带来的一条：这里记过的不动（基线是第一次动它之前的样子）。content 同 note
+pub fn adopt(session: &str, path: &str, content: Option<Option<Vec<u8>>>) {
+    let _guard = LOCK.lock().unwrap();
+    note(&Store::of(session), path, content);
+}
+
+pub fn recorded(session: &str, path: &str) -> bool {
+    entry(&Store::of(session).read(), path).is_some()
+}
+
 /// 删会话时：基线不要了
 pub fn remove(session: &str) {
     let _ = std::fs::remove_dir_all(&Store::of(session).0);

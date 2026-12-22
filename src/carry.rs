@@ -1,6 +1,8 @@
 //! 把一段会话带到另一台（或者这台的另一个目录）接着聊：`edith --give 目录 会话 | ssh 主机 edith --take 目录`。带会话、提到的附件、
 //! 派出去的子 Agent 的记录和项目文件；里面写着的路径跟着换成那边的。只追加、不倒退：
 //! - 那边没有这段：放进去（同一台的另一个目录换个编号）；有、是这段的前半截：接上后面的；那边聊得更多：不动；两边各聊各的：另存成一段新的；
+//! - 这段选的模型、思考档、工作方式、权限：那边没选过的才照这边的；「都不问」不带；
+//! - 改过哪些文件的记录（撤回用的原样）：那边的文件和这边现在一样的才记，对不上的撤回会改错；
 //! - 项目文件（git 仓库按 .gitignore 筛，不带 .git）：那边没有的、更旧的才写；那边改得更晚的不动，`--over` 才换；多出来的不删。
 //!
 //! 桌面端先用 `--list` 看要带什么（`--give … --list | --take … --list`），再把要的文件从标准输入给 `--give … --pick`。
@@ -25,6 +27,10 @@ const BYTES: u64 = 5 << 30;
 const HASHED: u64 = 1 << 30;
 /// 不是 git 仓库时跳过的目录：装出来的、编出来的
 const SKIPPED: [&str; 9] = [".git", "node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".DS_Store"];
+/// 单子上这一类是改过的文件原来的样子（changes.rs 的 blobs）
+const CHANGES: &str = "changes";
+/// 现在比这大的文件，改过的记录不带（要算指纹）
+const MATCHED: u64 = 64 << 20;
 /// 会话里提到的文件在数据目录的哪：传上来的附件、生成的图和声音
 const STORES: [&str; 2] = ["uploads", "friday/media"];
 
@@ -355,6 +361,33 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
     if !session.instructions.is_empty() {
         head["instructions"] = json!(session.instructions);
     }
+    let prefs = crate::desk::chosen(&session.id);
+    if prefs.as_object().is_some_and(|prefs| !prefs.is_empty()) {
+        head["prefs"] = prefs;
+    }
+    // 改过哪些文件：记着现在的样子，那边对得上才认；原文跟在文件后面送
+    let mut changes = crate::changes::records(&session.id, &shown(&root));
+    if listed.why == "home" {
+        changes.clear();
+    }
+    for change in &mut changes {
+        let path = root.join(text(change, "path"));
+        change["now"] = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.len() > MATCHED => json!("big"),
+            Ok(_) if !list => json!(digest(&path)),
+            _ => Value::Null,
+        };
+        if let Some(file) = change["blob"].as_u64().map(|n| n.to_string()).and_then(|n| {
+            let path = crate::changes::original(&session.id, &n);
+            entry(CHANGES, path.parent()?, &n)
+        }) {
+            listed.files.push(file);
+        }
+    }
+    changes.retain(|change| change["now"] != "big");
+    if !changes.is_empty() {
+        (head["changes"], head["files"]) = (json!(changes), json!(listed.files));
+    }
     let failed = |error: std::io::Error| format!("送不出去：{error}");
     let mut out = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     writeln!(out, "{head}").map_err(failed)?;
@@ -369,6 +402,7 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
         let from = match loose.iter().find(|(_, name)| name == path) {
             Some((from, _)) if kind == "uploads" => PathBuf::from(from),
             _ if kind == "project" => root.join(path),
+            _ if kind == CHANGES => crate::changes::original(&session.id, path),
             _ => home::dir().join(kind).join(path),
         };
         // 列完以后没了、改了的：按现在的给；读到一半变短了就补齐，那头按大小认
@@ -496,6 +530,37 @@ fn root_of(kind: &str, project: &Path) -> Option<PathBuf> {
     }
 }
 
+/// 收到的原文先放这里，对得上的再记进去；用完就删
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 改过哪些文件的记录：这里的文件和那头现在一样（都没有也算）才记
+fn note_changes(session: &str, to: &Path, changes: &Value, staged: &Path) {
+    for change in changes.as_array().into_iter().flatten() {
+        let Ok(at) = inside(to, text(change, "path")) else { continue };
+        let now = if at.is_file() { digest(&at) } else { None };
+        if now.as_deref() != change["now"].as_str() || (now.is_none() && at.exists()) {
+            continue;
+        }
+        let blob = change["blob"].as_u64().map(|n| staged.join(n.to_string()));
+        // 该有原文没收到：先不记，下次再带
+        let content = match (change["existed"] == false, blob) {
+            (true, _) => None,
+            (false, None) => Some(None),
+            (false, Some(blob)) => match std::fs::read(blob) {
+                Ok(bytes) => Some(Some(bytes)),
+                Err(_) => continue,
+            },
+        };
+        crate::changes::adopt(session, &shown(&at).replace('\\', "/"), content);
+    }
+}
+
 fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
     let to = place(dir);
     if to.exists() && !to.is_dir() {
@@ -536,6 +601,15 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
             std::collections::BTreeMap::from([("fresh", 0), ("older", 0), ("newer", 0), ("bytes", 0), ("newer_bytes", 0), ("attached", 0)]);
         for file in files.as_array().into_iter().flatten() {
             let (kind, path, size) = (text(file, "in"), text(file, "path"), file["size"].as_u64().unwrap_or(0));
+            if kind == CHANGES {
+                let of = |change: &&Value| change["blob"].as_u64().is_some_and(|n| n.to_string() == path);
+                let change = head["changes"].as_array().into_iter().flatten().find(of);
+                let at = change.and_then(|change| inside(&to, text(change, "path")).ok());
+                if state != "less" && at.is_some_and(|at| !crate::changes::recorded(&id, &shown(&at).replace('\\', "/"))) {
+                    need.push(json!({ "id": format!("{kind}:{path}"), "what": "changes", "size": size }));
+                }
+                continue;
+            }
             let Some(Ok(at)) = root_of(kind, &to).map(|root| inside(&root, path)) else { continue };
             let had = have(&at, file);
             let what = match had {
@@ -560,6 +634,7 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
 
     std::fs::create_dir_all(&to).map_err(|error| format!("建不了 {}：{error}", to.display()))?;
     let (mut written, mut kept, mut failed) = (0, 0, Vec::new());
+    let staged = Staged(home::project_dir().join("changes").join(format!(".{}", uuid::Uuid::new_v4().simple())));
     loop {
         let file = line(&mut input).map_err(|_| format!("没有收全：带过来 {written} 个文件，会话还没放；再来一次，到了的不重传"))?;
         if file["end"] == true {
@@ -567,6 +642,13 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
         }
         let (kind, path) = (text(&file, "in").to_string(), text(&file, "path").to_string());
         let mut body = (&mut input).take(file["size"].as_u64().unwrap_or(0));
+        if kind == CHANGES {
+            if path.chars().all(|c| c.is_ascii_digit()) && !path.is_empty() {
+                let _ = put(&staged.0.join(&path), &mut body, &file); // 没收全的下一行就读不出来
+            }
+            std::io::copy(&mut body, &mut std::io::sink()).map_err(|error| format!("读不了标准输入：{error}"))?;
+            continue;
+        }
         let at = root_of(&kind, &to).ok_or_else(|| "收到的不对".to_string()).and_then(|root| inside(&root, &path));
         let done = match at.map(|at| (have(&at, &file), at)) {
             Err(error) => Err(error),
@@ -621,8 +703,14 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
         }
         session.save()?;
     }
+    let mut missed = json!({});
+    if state != "less" {
+        note_changes(&session.id, &to, &head["changes"], &staged.0);
+        missed = crate::desk::adopt(&session.id, &head["prefs"])?;
+    }
     Ok(
-        json!({ "state": state, "id": session.id, "title": session.title, "dir": shown(&to), "written": written, "kept": kept, "failed": failed }),
+        json!({ "state": state, "id": session.id, "title": session.title, "dir": shown(&to), "written": written, "kept": kept, "failed": failed,
+        "missed": missed }),
     )
 }
 

@@ -485,6 +485,44 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     })
 }
 
+/// 带到别处的（carry.rs）：只有选过的；模型的 id 各台不一样，给接口地址和模型名
+pub fn chosen(id: &str) -> Value {
+    let chosen = &read()["settings"][id.to_lowercase()];
+    let mut out = json!({});
+    for (name, key) in PREFS.iter().filter(|(_, key)| chosen[key].is_string()) {
+        out[name] = chosen[key].clone();
+    }
+    if let Some(engine) = out["engine"].as_str().map(str::to_string) {
+        let known = models(true)["models"].as_array().into_iter().flatten().find(|model| model["id"] == engine.as_str()).cloned();
+        out["engine"] =
+            known.map_or(Value::Null, |model| json!({ "title": model["title"], "model": model["model"], "baseURL": model["baseURL"] }));
+    }
+    out
+}
+
+/// 别处带来的：这里没选过的才照它。「都不问」不带（换了一台，那台的东西没答应过）；这里没有的模型用默认的。返回没照做的
+pub fn adopt(id: &str, given: &Value) -> Result<Value, String> {
+    let had = read()["settings"][id.to_lowercase()].clone();
+    let (mut new, mut missed) = (json!({}), json!({}));
+    for (name, _) in PREFS.iter().filter(|(_, key)| !had[key].is_string()) {
+        let value = &given[name];
+        match *name {
+            "mode" if value == "full" => missed["mode"] = value.clone(),
+            "engine" if value.is_object() => {
+                let all = models(true);
+                let same = |model: &&Value| model["model"] == value["model"] && model["baseURL"] == value["baseURL"];
+                match all["models"].as_array().into_iter().flatten().find(same) {
+                    Some(model) => new["engine"] = model["id"].clone(),
+                    None => missed["engine"] = value["title"].clone(),
+                }
+            }
+            _ => new[name] = value.clone(),
+        }
+    }
+    set_prefs(id, &new)?;
+    Ok(missed)
+}
+
 /// 置顶的会话（小写 id），和网关、Friday 是同一份
 pub fn pinned() -> Vec<String> {
     read()["pinned"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_lowercase)).collect()

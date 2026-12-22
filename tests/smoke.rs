@@ -443,7 +443,28 @@ fn carries_a_conversation_to_another_place() {
     let take = |extra: &[&str], input: &[u8]| edith(&there, &[&["--take", dest.to_str().unwrap()], extra].concat(), input);
     let look = || json(take(&["--list"], &give(&["--list"], "")));
 
+    // 这段选过的；改过的文件：改了 a.rs、新建 b.txt、删了 c.txt
+    let index = |home: &Path| {
+        let project = std::fs::read_dir(home.join(".edith/projects")).unwrap().flatten().next().unwrap().path();
+        project.join("changes").join(id).join("index.json")
+    };
+    let slash = |path: &str| path.replace('\\', "/");
+    let config = |engine: &str| {
+        serde_json::json!({ "engines": [{ "id": "x", "title": "别的", "model": "m", "baseURL": "http://127.0.0.1:9/别的" },
+            { "id": engine, "title": "模型一", "model": "m", "baseURL": "http://127.0.0.1:9/v1/" }] })
+    };
+    put(&here.join(".edith/config.json"), &config("e-here").to_string());
+    put(&there.join(".edith/config.json"), &config("e-there").to_string());
+    let settings = serde_json::json!({ "settings": { id: { "permissionMode": "full", "thinking": "high", "engineID": "e-here", "teamMode": "ultra" } } });
+    put(&here.join(".edith/friday.json"), &settings.to_string());
+    let files = serde_json::json!([{ "path": slash(&file), "existed": true, "blob": 1 }, { "path": slash(&root) + "/b.txt", "existed": false },
+        { "path": slash(&root) + "/c.txt", "existed": true, "blob": 2 }, { "path": "/别处/d.txt", "existed": false }]);
+    put(&index(&here), &serde_json::json!({ "next": 3, "files": files }).to_string());
+    put(&index(&here).with_file_name("blobs").join("1"), "零");
+    put(&index(&here).with_file_name("blobs").join("2"), "删掉的");
+
     let found = look();
+    assert_eq!(found["need"].as_array().unwrap().iter().filter(|one| one["what"] == "changes").count(), 2);
     assert_eq!(
         (&found["state"], &found["exists"], &found["count"]["fresh"], &found["count"]["attached"]),
         (&"new".into(), &false.into(), &2.into(), &2.into())
@@ -457,12 +478,30 @@ fn carries_a_conversation_to_another_place() {
     // 挑了的才带
     let done = json(take(&[], &give(&["--pick"], r#"["project:src/a.rs", "uploads:u-1/图 1.png"]"#)));
     assert_eq!((&done["state"], &done["failed"]), (&"new".into(), &serde_json::json!([])));
+    // 模型按接口地址和名字对上那边的；「都不问」不带，说一声
+    assert_eq!(done["missed"], serde_json::json!({ "mode": "full" }));
+    let read = |path: std::path::PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let chosen = read(there.join(".edith/friday.json"))["settings"][id].clone();
+    assert_eq!(chosen, serde_json::json!({ "engineID": "e-there", "teamMode": "ultra", "thinking": "high" }));
+    // 记录只记对得上的：b.txt 上回断的时候已经到了；没挑原文的两条先不记
+    let noted = read(index(&there))["files"].clone();
+    assert!(noted.as_array().unwrap().len() == 1 && noted[0]["path"].as_str().unwrap().ends_with("/b.txt"), "{noted}");
     json(take(&[], &give(&[], "")));
     assert_eq!(std::fs::read_to_string(dest.join("b.txt")).unwrap(), "二");
     assert_eq!(std::fs::read_to_string(there.join(".edith/uploads/u-1/图 1.png")).unwrap(), "图");
     assert!(!dest.join("node_modules").exists() && !there.join(".edith/uploads/u-2").exists());
     let found = look();
     assert_eq!((&found["state"], &found["need"]), (&"same".into(), &serde_json::json!([])));
+    // 文件都到了：记录也记上，路径是那边的，原文跟着
+    let noted = read(index(&there));
+    let of =
+        |name: &str| noted["files"].as_array().unwrap().iter().find(|one| one["path"].as_str().unwrap().ends_with(name)).unwrap().clone();
+    assert_eq!((noted["files"].as_array().unwrap().len(), &of("/b.txt")["existed"]), (3, &false.into()));
+    assert!(of("/src/a.rs")["path"].as_str().unwrap().starts_with(&slash(&real(&dest))));
+    let original = |name: &str| std::fs::read_to_string(index(&there).with_file_name("blobs").join(of(name)["blob"].to_string())).unwrap();
+    assert_eq!((original("/src/a.rs"), original("/c.txt")), ("零".to_string(), "删掉的".to_string()));
+    let kept: Vec<_> = std::fs::read_dir(index(&there).parent().unwrap().parent().unwrap()).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "收着的临时目录没删");
 
     // 里面的路径换成了那边的；子 Agent 的记录也在
     let talks = |home: &Path| {
