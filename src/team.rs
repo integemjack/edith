@@ -127,7 +127,7 @@ struct Agent {
     /// 调过几次工具、现在在做什么（{kind: generating / tool / queued, title}）
     steps: AtomicUsize,
     activity: Mutex<Value>,
-    /// 给界面看的运行记录：[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]
+    /// 给界面看的运行记录：[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]，都带 at（Unix 毫秒）、ms（多久）
     transcript: Mutex<Vec<Value>>,
 }
 
@@ -435,6 +435,8 @@ fn publish(agent: &Agent) {
 
 /// 它干活时的一步：记进运行记录、推 agent.event；开始 / 用完一个工具时状态也推一下
 fn record(agent: &Agent, event: &Event) {
+    let now = mind::now_ms();
+    let lasted = |piece: &Value| json!(now - piece["at"].as_i64().unwrap_or(now));
     let (kind, data) = {
         let mut transcript = agent.transcript.lock().unwrap();
         match event {
@@ -445,14 +447,15 @@ fn record(agent: &Agent, event: &Event) {
                         if let Value::String(existing) = &mut last["text"] {
                             existing.push_str(text);
                         }
+                        last["ms"] = lasted(last);
                     }
-                    _ => transcript.push(json!({ "type": kind, "text": text })),
+                    _ => transcript.push(json!({ "type": kind, "text": text, "at": now, "ms": 0 })),
                 }
                 (kind, json!({ "text": text }))
             }
             Event::Tool { id, name, arguments } => {
                 transcript
-                    .push(json!({ "type": "tool", "call": id, "name": name, "arguments": arguments, "status": "running", "result": "" }));
+                    .push(json!({ "type": "tool", "call": id, "name": name, "arguments": arguments, "status": "running", "result": "", "at": now }));
                 ("tool", json!({ "id": id, "name": name, "arguments": arguments }))
             }
             Event::Result { id, name, ok, text, lines } => {
@@ -460,6 +463,7 @@ fn record(agent: &Agent, event: &Event) {
                 if let Some(tool) = transcript.iter_mut().rev().find(|piece| piece["type"] == "tool" && piece["call"] == json!(id)) {
                     tool["status"] = json!(if *ok { "succeeded" } else { "failed" });
                     tool["result"] = json!(text);
+                    tool["ms"] = lasted(tool);
                     if let Some(lines) = &lines {
                         tool["lines"] = lines.clone();
                     }
@@ -490,19 +494,45 @@ fn record(agent: &Agent, event: &Event) {
     }
 }
 
-/// agents.list：在跑的（和这个进程里跑过的）子 Agent，带运行记录。session：只要这段会话的
+/// agents.list：在跑的（和这个进程里跑过的）子 Agent，带运行记录。session：只要这段会话的，以前的进程跑过的（存着的运行记录）也算上
 pub fn list(session: Option<&str>) -> Vec<Value> {
     let mut agents: Vec<Arc<Agent>> =
         AGENTS.lock().unwrap().values().filter(|agent| session.is_none_or(|session| agent.session == session)).cloned().collect();
     agents.sort_by(|a, b| a.started.lock().unwrap().cmp(&b.started.lock().unwrap()));
-    agents
+    let running: Vec<Value> = agents
         .iter()
         .map(|agent| {
             let mut value = meta(agent);
             value["transcript"] = Value::Array(agent.transcript.lock().unwrap().clone());
             value
         })
-        .collect()
+        .collect();
+    let mut all = session.map(|session| stored(session, &running)).unwrap_or_default();
+    all.extend(running);
+    all
+}
+
+/// 存着的运行记录里、不在 known 里的（按开始的先后）。那个进程没了还记着在跑的是没做完就断了
+fn stored(session: &str, known: &[Value]) -> Vec<Value> {
+    // 会话 id 是客户端给的：只认会话 id 的字符，不拿它拼别处的路径
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Vec::new();
+    }
+    let Ok(files) = std::fs::read_dir(home::project_dir().join("agents").join(session)) else { return Vec::new() };
+    let mut all: Vec<Value> = files
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|file| serde_json::from_str(&std::fs::read_to_string(file.path()).ok()?).ok())
+        .filter(|agent: &Value| agent["id"].is_string() && !known.iter().any(|other| other["id"] == agent["id"]))
+        .collect();
+    for agent in &mut all {
+        if ["waiting", "running"].contains(&agent["state"].as_str().unwrap_or("")) {
+            agent["state"] = json!("stopped");
+            agent["activity"] = Value::Null;
+        }
+    }
+    all.sort_by(|a, b| a["started"].as_str().cmp(&b["started"].as_str()));
+    all
 }
 
 /// 这个子 Agent 在哪段会话（权限按它看）

@@ -87,6 +87,12 @@ fn delegated_work_comes_back_for_review() {
         transcript.iter().any(|piece| piece["type"] == "text" && piece["text"].as_str().is_some_and(|text| !text.is_empty())),
         "{record}"
     );
+    assert!(transcript.iter().all(|piece| piece["at"].is_i64() && piece["ms"].is_i64()), "每一步带时间：{record}");
+    // 主智能体的每一步记在这一轮最后那条回答上（发给模型前去掉）
+    let sessions = std::fs::read_dir(common::project_dir(&home, &work).join("sessions")).unwrap();
+    let saved: String = sessions.flatten().map(|file| std::fs::read_to_string(file.path()).unwrap()).collect();
+    assert!(saved.contains("\"x_edith_steps\"") && saved.contains("\"x_edith_at\""), "{saved}");
+    assert!(!log.contains("x_edith"), "{log}");
 }
 
 #[test]

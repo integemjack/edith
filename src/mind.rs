@@ -185,7 +185,7 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn to_json(&self) -> Value {
-        json!({ "session": self.session, "turn": self.turn, "type": self.kind, "data": self.data })
+        json!({ "session": self.session, "turn": self.turn, "type": self.kind, "at": now_ms(), "data": self.data })
     }
 }
 
@@ -478,8 +478,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     // offset = 它出现时这一轮已经写了多少字，网关按它插回文字中间）；同一个 id 后来的状态盖前面的
     let externals: Mutex<Vec<Value>> = Mutex::new(Vec::new());
     let written = std::sync::atomic::AtomicUsize::new(0);
+    let began = now_ms();
+    let steps: Mutex<Vec<Value>> = Mutex::new(Vec::new());
     let mut on_event = |event: Event| {
         recorder.lock().unwrap().on(&event);
+        step(&mut steps.lock().unwrap(), &event);
         match &event {
             Event::Text(text) => {
                 written.fetch_add(text.chars().count(), Ordering::Relaxed);
@@ -569,6 +572,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut appended = std::mem::take(&mut *pending.lock().unwrap());
     if let Some(first) = appended.first_mut().filter(|first| first["role"] == "user") {
         first[crate::folds::TURN] = json!(turn_number);
+        first[AT] = json!(began);
     }
     // Claude Code 的工具活动记在这一轮最后那条回答上（x_ 开头的键存着、发给模型前去掉）
     let externals = std::mem::take(&mut *externals.lock().unwrap());
@@ -576,6 +580,16 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
     {
         answer[EXTERNAL_TOOLS] = json!(externals);
+    }
+    // 每一步什么时候做的、做了多久（界面画时间线；没做完就停下、出错的也记一笔）
+    let mut steps = std::mem::take(&mut *steps.lock().unwrap());
+    if turn.stopped || turn.error.is_some() {
+        steps.push(json!({ "type": "end", "at": now_ms(), "stopped": turn.stopped, "error": turn.error }));
+    }
+    if !steps.is_empty()
+        && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
+    {
+        answer[STEPS] = json!(steps);
     }
     session.history.extend(appended);
     let notes: Vec<String> = {
@@ -589,6 +603,40 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
 
 /// 回答那条消息上记的 Claude Code 工具活动（[{id, name, input, status, output, offset}]；网关画成只显示的工具行）
 pub const EXTERNAL_TOOLS: &str = "x_edith_tools";
+/// 一轮的第一条用户消息上记的：什么时候开始的（Unix 毫秒）
+pub const AT: &str = "x_edith_at";
+/// 一轮最后那条回答上记的每一步：[{type: text / thinking / tool / end, at, ms, call?, ok?, lines?, stopped?, error?}]
+pub const STEPS: &str = "x_edith_steps";
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// 一个事件记进这一轮的步骤：同一种的字接在一起算一步，工具从开始到出结果
+fn step(steps: &mut Vec<Value>, event: &Event) {
+    let now = now_ms();
+    let lasted = |step: &Value| json!(now - step["at"].as_i64().unwrap_or(now));
+    match event {
+        Event::Text(_) | Event::Thinking(_) => {
+            let kind = if matches!(event, Event::Text(_)) { "text" } else { "thinking" };
+            match steps.last_mut() {
+                Some(last) if last["type"] == kind => last["ms"] = lasted(last),
+                _ => steps.push(json!({ "type": kind, "at": now, "ms": 0 })),
+            }
+        }
+        Event::Tool { id, .. } => steps.push(json!({ "type": "tool", "call": id, "at": now })),
+        Event::Result { id, ok, lines, .. } => {
+            if let Some(tool) = steps.iter_mut().rev().find(|step| step["type"] == "tool" && step["call"] == json!(id)) {
+                tool["ms"] = lasted(tool);
+                tool["ok"] = json!(ok);
+                if let Some([added, removed]) = lines {
+                    tool["lines"] = json!({ "added": added, "removed": removed });
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn event_json(event: &Event) -> (&'static str, Value) {
     match event {

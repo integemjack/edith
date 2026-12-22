@@ -43,9 +43,10 @@ EDITH 是大脑；**能力**是它的四肢：耳朵、嘴、手、聊天渠道�
 {"jsonrpc": "2.0", "id": 7, "method": "sense", "params": {"text": "明天几点开会？"}}
 {"jsonrpc": "2.0", "id": 7, "result": {"session": "…", "disposition": "started", "turn": "a1b2c3d4e5f6"}}
 {"jsonrpc": "2.0", "id": 8, "error": {"code": -32602, "message": "要给 text"}}
-{"jsonrpc": "2.0", "method": "event", "params": {"session": "…", "turn": "…", "type": "text", "data": {"text": "好"}}}
+{"jsonrpc": "2.0", "method": "event", "params": {"session": "…", "turn": "…", "type": "text", "at": 1766390400000, "data": {"text": "好"}}}
 ```
 
+- 事件的 `at`：发出的时间（Unix 毫秒，按大脑那台的钟）。
 - `id`：数字或字符串，原样带回。EDITH 发出的 `id` 是数字。
 - 回话的顺序不一定和请求的顺序一样（EDITH 同时处理多个请求；`ask` 要等一轮做完才回）。
 - 不认识的通知：忽略。不认识的请求：回 `-32601`。
@@ -239,7 +240,7 @@ EDITH                                  能力
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
-| `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的。Agent 见 §7 的 `agent` 事件 |
+| `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent） |
 | `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到）；`item` 是这一条的 id |
 | `agents.dequeue` | `{id, item}` | `{removed}`：拿掉它还没看的那条追加指示（Agent 的 `inbox` 里列着） |
@@ -432,14 +433,14 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `notice` | `{text, call?, agent?}` | 顺带说一句：重试、压了上下文、收到补充、动作进度（带 `call`）、交付检查追了提醒、子智能体开始 / 交回 / 被打回（带 `agent`：子智能体的 id） |
 | `external` | `{id, name, input, status, output?}` | 别处执行的工具的活动，只显示（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，模型流里 chunk 顶层的 `x_friday.tool`）：同一个 `id` 先 `running`，再 `success` / `failed` / `waiting`（等用户确认：用户下一句回「允许」就放行）。这一轮的都记在回答那条消息的 `x_edith_tools`（`[{id, name, input, status, output, offset}]`，`offset` = 它出现时这一轮已写了几个字） |
 | `approval` | `{call, tool, summary, agent?, waiting, approved?}` | 要批准一件事：`waiting: true` 开始等（问能批准的能力、终端），`false` 答了或没人答（`approved` 批没批；没人答不带）。看状态的（Friday 助手的状态板）用它标「等确认」 |
-| `done` | `{answer, stopped, error}` | 这一轮结束 |
+| `done` | `{answer, stopped, error}` | 这一轮结束。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
 | `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件 |
 
 **Agent**：`{id, name, role, task, session, parent, call, slot, kind, depth, state, started, finished, steps, activity, reply, inbox}`（`inbox`：它还没看的追加指示 `[{id, text}]`）——`parent` 是派它的上级子 Agent（主智能体派的是 `null`），
 `call` 是派它的那个工具调用（上级的 `delegate_task` / `run_parallel_tasks` / `run_workflow` 的调用 id），`slot` 是那一批里第几个，`kind` 是 `delegate` / `parallel` / `workflow`；
 `state` 是 `waiting`（排队等名额或打回后等着）/ `running` / `done` / `failed` / `stopped`；`activity` 是 `{kind: generating / tool / queued, title?}`（`title` 是工具名）；
-`reply` 是它最后交出的话（没做成的是原因）。状态一变 EDITH 就把它连同运行记录 `transcript`（`[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]`）
+`reply` 是它最后交出的话（没做成的是原因）。状态一变 EDITH 就把它连同运行记录 `transcript`（`[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]`，每一条都带 `at`（开始，Unix 毫秒）和 `ms`（多久；工具还没跑完时没有））
 存进 `<项目数据目录>/agents/<会话>/<id>.json`，界面重新打开时从这里读回来（打回要的上下文只在这个进程里）。
 
 想边生成边说话的语音能力订 `text` 和 `done`；界面订 `*`；只关心结果的订 `done`；要画子 Agent 的（Agent 树）再订 `agent`、`agent.event`。
