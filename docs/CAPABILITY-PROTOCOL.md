@@ -248,6 +248,7 @@ EDITH                                  能力
 | `models.list` | `{details?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）——设置页用。关掉的、现在没有能力提供的不列 |
 | `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
+| `modes.default` | `{mode?}` | `{mode}`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |

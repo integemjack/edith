@@ -826,7 +826,7 @@ impl Capability {
             "sense" => self.sense(params),
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
-            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "sessions.prefs"
+            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "sessions.prefs"
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
             | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
             | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "defs.list"
@@ -843,6 +843,7 @@ impl Capability {
                 change(id).map_err(invalid)?;
                 Ok(json!({}))
             }
+            "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
             "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
             | "memory.add" | "memory.set" | "memory.remove" => crate::desk::settings(method, params).map_err(invalid),
             "defs.list" => Ok(crate::defs::list()),

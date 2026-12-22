@@ -260,6 +260,27 @@ pub fn set_default_model(id: &str) -> Result<(), String> {
     })
 }
 
+const MODES: [&str; 3] = ["auto", "plan", "full"];
+
+/// 会话上没选过权限的按哪个（config.json 的 defaultPermissionMode，和 Friday 设置里的「默认权限」是同一份）
+fn usual_mode(config: &Value) -> &str {
+    config["defaultPermissionMode"].as_str().filter(|mode| MODES.contains(mode)).unwrap_or("auto")
+}
+
+/// 看、改这个默认的：给了 mode 就先改
+pub fn default_mode(mode: Option<&str>) -> Result<Value, String> {
+    if let Some(mode) = mode {
+        if !MODES.contains(&mode) {
+            return Err(format!("没有「{mode}」这种权限：auto、plan、full 里选一个"));
+        }
+        configure(|config| {
+            config["defaultPermissionMode"] = json!(mode);
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "mode": usual_mode(&home::read_json(&home::dir().join("config.json")).unwrap_or_default()) }))
+}
+
 /// 关掉 / 打开一个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
 pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
     configure(|config| {
@@ -366,8 +387,7 @@ pub fn prefs(id: &str) -> Value {
         out[name] = chosen[key].clone();
     }
     if out["mode"].is_null() {
-        out["mode"] =
-            json!(config["defaultPermissionMode"].as_str().filter(|mode| ["auto", "plan", "full"].contains(mode)).unwrap_or("auto"));
+        out["mode"] = json!(usual_mode(&config));
     }
     let team = out["team"].as_str().or(value["teamMode"].as_str()).unwrap_or("");
     out["team"] = json!(if ["ultra", "workflow"].contains(&team) { "workflow" } else { "default" });
@@ -598,6 +618,16 @@ mod tests {
         assert!(
             set_default_model("没有").is_err() && save_model(&json!({ "id": other, "baseURL": "https://y.com", "model": "m" })).is_err()
         );
+        // 默认权限：没选过的会话跟着变，选过的不动
+        let (a, b) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        set_prefs(&b, &json!({ "mode": "auto" })).unwrap();
+        assert_eq!((default_mode(None).unwrap()["mode"].clone(), prefs(&a)["mode"].clone()), (json!("auto"), json!("auto")));
+        assert_eq!(default_mode(Some("plan")).unwrap()["mode"], "plan");
+        assert_eq!(
+            (prefs(&a)["mode"].clone(), prefs(&b)["mode"].clone(), config()["mine"].clone()),
+            (json!("plan"), json!("auto"), json!(1))
+        );
+        assert!(default_mode(Some("随便")).is_err() && prefs(&a)["mode"] == "plan");
         let _ = std::fs::remove_dir_all(&home);
     }
 
