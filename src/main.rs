@@ -190,6 +190,10 @@ fn main() {
         println!("edith {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if let Err(message) = home::settle() {
+        eprintln!("edith：{message}");
+        std::process::exit(1);
+    }
     if let Some(done) = pack::command(&arguments) {
         return exit_on(done);
     }

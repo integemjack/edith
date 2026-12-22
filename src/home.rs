@@ -29,6 +29,41 @@ pub fn dir() -> PathBuf {
     }
 }
 
+/// 起来时：edith-friday 正在搬数据（默认位置有 storage.moving，写着它的进程号），等它搬完再开始——现在写进去的搬不走；
+/// 搬过的地方找不到了（外置盘没插）说清楚，不在那里另建一份空的
+pub fn settle() -> Result<(), String> {
+    if std::env::var_os("EDITH_HOME").is_some_and(|dir| !dir.is_empty()) {
+        return Ok(());
+    }
+    let marker = user_home().join(".edith").join("storage.moving");
+    let moving = || read_json(&marker).and_then(|value| value["pid"].as_i64()).is_some_and(running);
+    if moving() {
+        eprintln!("（正在搬数据，等它搬完…）");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+        while moving() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    let root = dir();
+    if root != user_home().join(".edith") && !root.is_dir() {
+        return Err(format!("数据放在 {}，现在找不到它（盘没接上？）", root.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn running(pid: i64) -> bool {
+    pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn running(pid: i64) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+}
+
 static WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
 static STDIN_TERMINAL: OnceLock<bool> = OnceLock::new();
 

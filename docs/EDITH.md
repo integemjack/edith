@@ -220,7 +220,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 `supportsVision` 没确认过时在线模型先当能看，见[模型、记忆、设置](#模型记忆设置)的「能不能看图」），
 环境变量 `EDITH_BASE_URL` / `EDITH_API_KEY` / `EDITH_MODEL` 盖掉同名的；几个模型、密钥库见[模型、记忆、设置](#模型记忆设置)。
 
-全局 `~/.edith`（`EDITH_HOME` 换地方）：
+全局 `~/.edith`（`EDITH_HOME` 换地方；设置里换过位置的在 `~/.edith/storage.json` 写着，正在搬时等它搬完，盘没接上时说清楚、不另建一份）：
 
 | 文件 | 内容 |
 |---|---|

@@ -237,6 +237,32 @@ fn a_model_refusing_images_gets_them_stripped_and_is_remembered() {
     assert_eq!(tool["content"], "这是图片文件。当前模型看不了图：要理解内容请调用 analyze_image。");
 }
 
+/// 数据换过地方（~/.edith/storage.json，edith-friday 搬的）：正在搬就等它搬完；搬去的地方找不到了说清楚，不另建一份空的
+#[test]
+fn waits_for_the_move_and_says_when_the_disk_is_gone() {
+    let (home, _) = scratch("moved");
+    let dir = home.join(".edith");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith"));
+        command.args(["instances"]).env_remove("EDITH_HOME").env("HOME", &home).env("USERPROFILE", &home).current_dir(&home);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    // 搬的那个进程还在（拿这个测试自己顶）：等着；标记没了就接着干
+    std::fs::write(dir.join("storage.moving"), json!({ "pid": std::process::id() }).to_string()).unwrap();
+    let mut waiting = list();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(waiting.try_wait().unwrap().is_none(), "该等它搬完");
+    std::fs::remove_file(dir.join("storage.moving")).unwrap();
+    assert!(waiting.wait_with_output().unwrap().status.success());
+
+    let gone = home.join("没插的盘");
+    std::fs::write(dir.join("storage.json"), json!({ "root": gone }).to_string()).unwrap();
+    let out = list().wait_with_output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("没插的盘"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!gone.exists());
+}
+
 /// 把一台的配置带到另一台（pack.rs）：已经有的不盖，密钥只在真带的时候出来
 #[test]
 fn settings_can_be_carried_over() {
