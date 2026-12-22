@@ -13,7 +13,7 @@ use crate::home;
 use crate::sessions::{self, Session};
 
 /// config.json 顶层那个模型的 id（同网关）
-const TOP: &str = "edith";
+pub const TOP: &str = "edith";
 /// 上传一块最多多大（同网关的 file.upload）
 const CHUNK: usize = 1 << 20;
 
@@ -223,6 +223,16 @@ pub fn save_model(params: &Value) -> Result<String, String> {
         store_secret(&name, &key)?;
     }
     Ok(id)
+}
+
+/// 只换密钥（pack.rs）：用同一把的模型一起换
+pub fn change_key(id: &str, key: &str) -> Result<(), String> {
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let engine = if id == TOP { Some(&config) } else { config["engines"].as_array().into_iter().flatten().find(|entry| entry["id"] == id) };
+    let mut engine = engine.ok_or("这个模型已经不在了")?.clone();
+    engine["id"] = json!(id);
+    engine["apiKey"] = json!(key);
+    save_model(&engine).map(|_| ())
 }
 
 /// 从另一台带来的（pack.rs）：`{engine, key, default}`。有同一个模型、只是没密钥的补上密钥；这台还没有默认的，那台默认的就当默认

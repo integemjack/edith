@@ -266,7 +266,7 @@ EDITH                                  能力
 | `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent` 或 `command`；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
 | `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
 | `import.list` | `{}` | 这台上 Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`。只看不动；MCP 服务的环境变量、请求头不给出来 |
-| `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs） |
+| `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的模型要点名才换） |
 | `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |
 | `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
 | `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |

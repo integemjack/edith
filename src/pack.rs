@@ -1,5 +1,5 @@
 //! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、通用的记忆、MCP 服务、技能、「/」命令、子智能体，
-//! 只带自己的（项目里的跟着仓库走），那台已经有的不盖。桌面端先用 `--list` 看那台缺什么：
+//! 只带自己的（项目里的跟着仓库走），那台已经有的不盖（两边密钥不一样的模型：`--list` 列成 `key`，`--pick` 点了名才换）。桌面端先用 `--list` 看那台缺什么：
 //! `edith --pack --list | ssh 主机 edith --unpack --list`，挑好了把 id 从标准输入给 `edith --pack --pick`。
 //!
 //! 包是一份 JSON：`{items: [{id, kind, name, text, data}], failed}`；`--list` 的没有 data——密钥只在真带的时候出来。
@@ -75,6 +75,11 @@ fn model_key(url: &str, model: &str) -> String {
     format!("model|{}|{}", url.trim().trim_end_matches('/').to_lowercase(), model.trim().to_lowercase())
 }
 
+/// 密钥的指纹：两边比是不是同一把，看不出密钥是什么
+fn mark(item: &Value, secret: &str) -> String {
+    hash(&format!("{}|{secret}", key(item)))
+}
+
 // MARK: 打包
 
 /// 只在这台上有用的地址：本地能力带来的、开在本机的服务
@@ -102,6 +107,9 @@ impl Packing<'_> {
             return;
         }
         item["id"] = json!(id);
+        if self.wanted.is_some() {
+            item["picked"] = json!(true);
+        }
         if !self.list {
             match data() {
                 Ok(data) => item["data"] = data,
@@ -133,7 +141,10 @@ impl Packing<'_> {
             }
             let title = Some(text(&engine, "title")).filter(|title| !title.is_empty()).unwrap_or(&model);
             let host = url.split('/').nth(2).unwrap_or("");
-            let item = json!({ "kind": "model", "name": title, "text": format!("{model} · {host}"), "url": url, "model": model, "locked": !key.is_empty() });
+            let mut item = json!({ "kind": "model", "name": title, "text": format!("{model} · {host}"), "url": url, "model": model, "locked": !key.is_empty() });
+            if !key.is_empty() {
+                item["mark"] = json!(mark(&item, &key));
+            }
             self.add(item, || Ok(json!({ "engine": engine, "key": key, "default": default })));
         }
     }
@@ -245,8 +256,6 @@ fn have() -> HashSet<String> {
     // 归档了的也算有：忘掉的不再带回来
     let mut have: HashSet<String> =
         memory::book().load().iter().map(|item| memory_key(text(item, "text"), text(item, "project"))).collect();
-    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
-    have.insert(model_key(text(&config, "baseURL"), text(&config, "model")));
     let known = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
     have.extend(known["mcpServers"].as_object().into_iter().flatten().map(|(name, _)| key(&json!({ "kind": "mcp", "name": name }))));
     for (root, source) in skills::roots() {
@@ -265,18 +274,53 @@ fn have() -> HashSet<String> {
     have
 }
 
-/// 有这个模型没有；有、但没有能用的密钥的算缺（带过来补上）
-fn has_model(item: &Value) -> bool {
-    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
-    let all = config["engines"].as_array().into_iter().flatten();
-    all.filter(|engine| model_key(text(engine, "baseURL"), text(engine, "model")) == key(item))
-        .any(|engine| item["locked"] != true || home::secret(text(engine, "apiKeySecret")).is_some())
+/// 这台的这个模型
+#[derive(PartialEq)]
+enum Here {
+    /// 没有；或者有、但没有能用的密钥（带过来补上）
+    Missing,
+    Same,
+    /// 密钥不一样：这台的 id
+    Changed(String),
 }
 
-fn items(bundle: &Value) -> Result<Vec<&Value>, String> {
+fn here(item: &Value) -> Here {
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let same = |engine: &&Value| model_key(text(engine, "baseURL"), text(engine, "model")) == key(item);
+    let engines = config["engines"].as_array().into_iter().flatten().filter(same);
+    let mut all: Vec<(&str, String)> =
+        engines.map(|engine| (text(engine, "id"), home::secret(text(engine, "apiKeySecret").trim()).unwrap_or_default())).collect();
+    if same(&&config) {
+        all.push((desk::TOP, text(&config, "apiKey").to_string()));
+    }
+    // 旧的那头没给指纹：有就行
+    let fits = |(id, secret): &(&str, String)| {
+        item["locked"] != true
+            || if secret.is_empty() { *id == desk::TOP } else { item["mark"].is_null() || item["mark"] == mark(item, secret).as_str() }
+    };
+    if all.iter().any(fits) {
+        return Here::Same;
+    }
+    all.iter().find(|(_, secret)| !secret.is_empty()).map_or(Here::Missing, |(id, _)| Here::Changed(id.to_string()))
+}
+
+/// 包里有、这台没有的；密钥不一样的模型另算一类 `key`
+fn items(bundle: &Value) -> Result<Vec<Value>, String> {
     let all = bundle["items"].as_array().ok_or("这不是 edith --pack 打的包")?;
     let have = have();
-    Ok(all.iter().filter(|item| !have.contains(&key(item)) && !(item["kind"] == "model" && has_model(item))).collect())
+    let pick = |item: &Value| {
+        let mut item = item.clone();
+        if item["kind"] != "model" {
+            return (!have.contains(&key(&item))).then_some(item);
+        }
+        let state = here(&item);
+        if let Here::Changed(id) = &state {
+            item["kind"] = json!("key");
+            item["here"] = json!(id);
+        }
+        (state != Here::Same).then_some(item)
+    };
+    Ok(all.iter().filter_map(pick).collect())
 }
 
 /// 包里有、这台没有的
@@ -326,6 +370,7 @@ fn put(item: &Value) -> Result<(), String> {
     let (name, data) = (text(item, "name"), &item["data"]);
     match text(item, "kind") {
         "model" => desk::adopt_model(data),
+        "key" => desk::change_key(text(item, "here"), text(data, "key")),
         "mcp" => mcp::save(name, data.clone(), Layer::Global),
         "skill" => put_skill(name, data),
         kind @ ("command" | "agent") => {
@@ -338,10 +383,12 @@ fn put(item: &Value) -> Result<(), String> {
 
 /// 放进来：各几个，没成的为什么
 fn unpack(bundle: &Value) -> Result<Value, String> {
-    let mut counts = HashMap::from(["model", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
+    let mut counts = HashMap::from(["model", "key", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
     let mut failed: Vec<String> = bundle["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut memories = Vec::new();
-    for item in items(bundle)? {
+    // 换密钥要点了名：整包带过来的不动这台的
+    let items = items(bundle)?;
+    for item in items.iter().filter(|item| item["kind"] != "key" || item["picked"] == true) {
         if item["kind"] == "memory" {
             let kind = text(&item["data"], "kind");
             memories.push((text(item, "text").to_string(), kind, String::new(), "sync".to_string(), item["data"]["pinned"] == true));

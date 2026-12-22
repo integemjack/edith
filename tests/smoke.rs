@@ -296,7 +296,10 @@ fn settings_can_be_carried_over() {
     let bundle = edith(&here, &["--pack", "--pick"], &serde_json::json!(picked).to_string());
     assert!(!bundle.contains("key-c"));
     let done = json(&edith(&there, &["--unpack"], &bundle));
-    assert_eq!(done, serde_json::json!({ "model": 2, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] }));
+    assert_eq!(
+        done,
+        serde_json::json!({ "model": 2, "key": 0, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
+    );
     let (config, secrets) = (read("config.json"), read("secrets.json"));
     assert_eq!((&config["defaultEngine"], &config["engines"][0]["apiKeySecret"]), (&serde_json::json!("E1"), &serde_json::json!("K_B")));
     assert_eq!(secrets[config["engines"][1]["apiKeySecret"].as_str().unwrap()], "key-a");
@@ -307,4 +310,28 @@ fn settings_can_be_carried_over() {
     assert_eq!(std::fs::read_to_string(there.join("commands/git/ship.md")).unwrap(), "那台自己的");
     let left = json(&edith(&there, &["--unpack", "--list"], &edith(&here, &["--pack", "--list"], "")))["items"].clone();
     assert_eq!((left.as_array().unwrap().len(), &left[0]["name"]), (1, &serde_json::json!("look")));
+
+    // 这台换了密钥：列出来，整包带的不换，点了名才换
+    put(&here, "secrets.json", r#"{"K_A": "key-new", "K_B": "key-b"}"#);
+    let listed = edith(&here, &["--pack", "--list"], "");
+    assert!(!listed.contains("key-"), "{listed}");
+    let missing = json(&edith(&there, &["--unpack", "--list"], &listed))["items"].clone();
+    assert_eq!(
+        (&missing[0]["kind"], &missing[0]["name"], &missing[1]["kind"]),
+        (&"key".into(), &"m1".into(), &"agent".into()),
+        "{missing}"
+    );
+    let count = |done: String| json(&done)["key"].clone();
+    assert_eq!(count(edith(&there, &["--unpack"], &edith(&here, &["--pack"], ""))), 0);
+    assert_eq!(read("secrets.json"), secrets);
+    let bundle = edith(&here, &["--pack", "--pick"], &serde_json::json!([missing[0]["id"]]).to_string());
+    assert_eq!(count(edith(&there, &["--unpack"], &bundle)), 1);
+    let now = read("secrets.json");
+    assert_eq!(now[config["engines"][1]["apiKeySecret"].as_str().unwrap()], "key-new");
+    assert_eq!((&now["K_A"], read("config.json")), (&secrets["K_A"], config));
+    assert_eq!(json(&edith(&there, &["--unpack", "--list"], &edith(&here, &["--pack", "--list"], "")))["items"], serde_json::json!([]));
+    // 写在 config.json 顶层的也一样
+    put(&there, "config.json", r#"{"baseURL": "https://api.a.com/v1", "model": "m1", "apiKey": "old"}"#);
+    assert_eq!(count(edith(&there, &["--unpack"], &bundle)), 1);
+    assert_eq!(read("config.json")["apiKey"], "key-new");
 }
