@@ -313,7 +313,8 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
 #[test]
 fn stdio_says_why_the_brain_did_not_start() {
     let (work, home) = scratch("stdio-fail");
-    let output = command(&home, 1, &work, &["attach", "--stdio"]).env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL").output().unwrap();
+    std::fs::write(home.join("config.json"), "{坏的").unwrap();
+    let output = command(&home, 1, &work, &["attach", "--stdio"]).output().unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success() && said.contains("起来就退了") && output.stdout.is_empty(), "{}", text(&output));
     let missing = edith(&home, 1, &work, &["attach", "--stdio", "没有这个目录"]);

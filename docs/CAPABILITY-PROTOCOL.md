@@ -240,12 +240,17 @@ EDITH                                  能力
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
-| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?}` | 这段会话上选的 `{mode, thinking, engine, team}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。只给全权的连接（下面几个 `sessions.*`、`models.list`、`files.put` 也是） |
+| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?}` | 这段会话上选的 `{mode, thinking, engine, team}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
-| `models.list` | 无 | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥。关掉的、现在没有能力提供的不列 |
+| `models.list` | `{details?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`fixed`（环境变量定的、能力提供的，这里改不了）——设置页用。关掉的、现在没有能力提供的不列 |
+| `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |
+| `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
+| `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
+| `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
+| `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |
 | `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent） |
 | `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到）；`item` 是这一条的 id |

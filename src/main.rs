@@ -386,7 +386,6 @@ fn read_approvals() {
 
 /// 起这个目录的大脑：接能力、开本机接入
 fn prepare() -> Result<(), String> {
-    home::Model::load()?;
     brain::setup_prompts();
     install_interrupt();
     instance::serve()?;
@@ -398,7 +397,14 @@ fn prepare() -> Result<(), String> {
 
 /// edith run：一直开着，干活的事都由能力交来（这个目录的主会话是焦点）
 fn run(options: Options) -> Result<(), String> {
-    home::Model::load()?;
+    // --idle：没配模型也起来——界面连上来才好配（没配好时交来的那一轮自己会说）；配置写坏了的界面也改不了，直说
+    let config = home::dir().join("config.json");
+    if options.idle && config.exists() && home::read_json(&config).is_none() {
+        return Err(format!("{} 读不懂（不是 JSON）", config.display()));
+    }
+    if !options.idle {
+        home::Model::load()?;
+    }
     // 先定好焦点会话再起能力：能力一连上就可能交话（没指明会话的交给焦点）。
     // --idle：不开会话、没有焦点（edith-friday 这类按会话交话的入口起的大脑，不然每起一次多一个空会话）
     let session = if options.idle {

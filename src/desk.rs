@@ -48,8 +48,9 @@ fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
 
 // MARK: - 模型
 
-/// 能选的模型：`{default, models: [{id, title, model, vision, levels}]}`。不带地址和密钥；关掉的、现在没有能力提供的（Friday 的本地模型）不列
-pub fn models() -> Value {
+/// 能选的模型：`{default, models: [{id, title, model, vision, levels}]}`。关掉的、现在没有能力提供的（Friday 的本地模型）不列。
+/// details（设置页用）：多带 `baseURL`、`key`（有没有密钥，值不出这台）、`fixed`（环境变量定的、能力提供的，这里改不了）
+pub fn models(details: bool) -> Value {
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_else(|| json!({}));
     let variable = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
     let mut list = Vec::new();
@@ -82,7 +83,20 @@ pub fn models() -> Value {
             // 大脑认得的档位才列（brain::Prefs）
             let levels: Vec<&str> = levels.into_iter().filter(|level| crate::brain::THINKING.contains(level)).collect();
             let title = if engine.title.is_empty() { &engine.model } else { &engine.title };
-            json!({ "id": engine.id, "title": title, "model": engine.model, "vision": engine.supports_vision, "levels": levels })
+            let mut entry =
+                json!({ "id": engine.id, "title": title, "model": engine.model, "vision": engine.supports_vision, "levels": levels });
+            if details {
+                let secret = engine.api_key_secret.trim();
+                let own = engine.id == TOP;
+                entry["baseURL"] = json!(engine.base_url);
+                entry["key"] = json!(if own {
+                    variable("EDITH_API_KEY").is_some() || !config["apiKey"].as_str().unwrap_or("").is_empty()
+                } else {
+                    home::secret(secret).is_some()
+                });
+                entry["fixed"] = json!((own && variable("EDITH_MODEL").is_some()) || !engine.base_url.starts_with("http"));
+            }
+            entry
         })
         .collect();
     let known = |id: &str| models.iter().any(|model| model["id"] == id);
@@ -92,6 +106,192 @@ pub fn models() -> Value {
         None => config["defaultEngine"].as_str().filter(|id| known(id)).unwrap_or(if known(TOP) { TOP } else { "" }).to_string(),
     };
     json!({ "default": default, "models": models })
+}
+
+/// 接口地址：去掉两头的空白、末尾的 / 和多贴的 /chat/completions
+fn endpoint(text: &str) -> Result<String, String> {
+    let url = text.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches('/');
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    if rest.is_none_or(|rest| rest.is_empty() || rest.contains(char::is_whitespace)) {
+        return Err("接口地址要以 http:// 或 https:// 开头，如 https://api.deepseek.com/v1".into());
+    }
+    Ok(url.to_string())
+}
+
+/// 密钥在密钥库里叫什么：界面说了用界面说的（和 Friday 同名就共用一把），没说按主机起
+fn secret_name(url: &str, wanted: &str) -> String {
+    let wanted = wanted.trim();
+    if !wanted.is_empty() && wanted.len() <= 64 && wanted.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return wanted.to_string();
+    }
+    let host = url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    let host: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{host}_API_KEY")
+}
+
+fn store_secret(name: &str, value: &str) -> Result<(), String> {
+    let path = home::secrets_path();
+    if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
+        return Err(format!("{} 读不懂，没有改", path.display()));
+    }
+    let mut all = home::read_json(&path).unwrap_or_else(|| json!({}));
+    all[name] = json!(value);
+    home::write_json(&path, &all)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 改 config.json：读不懂的不动（同 friday.json）
+fn configure(change: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap();
+    let path = home::dir().join("config.json");
+    if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
+        return Err(format!("{} 读不懂，没有改", path.display()));
+    }
+    let mut config = home::read_json(&path).unwrap_or_else(|| json!({}));
+    change(&mut config)?;
+    home::write_json(&path, &config)
+}
+
+fn engine_mut<'a>(config: &'a mut Value, id: &str) -> Option<&'a mut Value> {
+    config["engines"].as_array_mut()?.iter_mut().find(|entry| entry["id"] == id)
+}
+
+/// 加一个、改一个模型：`{id?, title?, baseURL, model, apiKey?, secret?}`，回它的 id。没给 apiKey 就用存着的。下一轮起生效
+pub fn save_model(params: &Value) -> Result<String, String> {
+    let text = |key: &str| params[key].as_str().unwrap_or("").trim().to_string();
+    let url = endpoint(&text("baseURL"))?;
+    let (model, title, key) = (text("model"), text("title"), text("apiKey"));
+    if model.is_empty() {
+        return Err("还没填模型名".into());
+    }
+    let given = text("id");
+    let id = if given.is_empty() { uuid::Uuid::new_v4().to_string().to_uppercase() } else { given.clone() };
+    let mut secret = None;
+    configure(|config| {
+        if id == TOP {
+            config["baseURL"] = json!(url);
+            config["model"] = json!(model);
+            if !key.is_empty() {
+                config["apiKey"] = json!(key);
+            }
+            return Ok(());
+        }
+        let others: Vec<(String, String)> = config["engines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["id"] != id.as_str())
+            .filter_map(|entry| Some((entry["apiKeySecret"].as_str()?.to_string(), entry["baseURL"].as_str()?.to_string())))
+            .collect();
+        if !given.is_empty() && engine_mut(config, &id).is_none() {
+            return Err("这个模型已经不在了".into());
+        }
+        if given.is_empty() {
+            if !config["engines"].is_array() {
+                config["engines"] = json!([]);
+            }
+            config["engines"].as_array_mut().unwrap().push(json!({ "id": id, "supportsTools": true }));
+        }
+        let entry = engine_mut(config, &id).unwrap();
+        let moved = entry["baseURL"].as_str().is_none_or(|old| old.trim_end_matches('/') != url);
+        if moved || entry["model"] != model.as_str() {
+            // 换了模型：以前确认过的能不能看图、思考怎么开都不算数，重新认
+            for key in ["visionChecked", "supportsVision", "thinking", "effortLevels", "sendsEnableThinking"] {
+                entry.as_object_mut().unwrap().remove(key);
+            }
+        }
+        entry["baseURL"] = json!(url);
+        entry["model"] = json!(model);
+        entry["title"] = json!(if title.is_empty() { &model } else { &title });
+        let had = entry["apiKeySecret"].as_str().filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("none")).map(str::to_string);
+        let mut name = had.filter(|_| !moved).unwrap_or_else(|| secret_name(&url, params["secret"].as_str().unwrap_or("")));
+        // 同一个名字已经给别的服务用着、这次又给了新的：另起一个名字，不把别人的换掉
+        let host = |url: &str| url.split('/').nth(2).unwrap_or("").to_string();
+        if !key.is_empty() && others.iter().any(|(other, at)| *other == name && host(at) != host(&url)) {
+            name = format!("{}_{}", name, &id.replace('-', "_")[..8]);
+        }
+        entry["apiKeySecret"] = json!(if key.is_empty() && home::secret(&name).is_none() { "none" } else { name.as_str() });
+        if !key.is_empty() {
+            secret = Some(name);
+        }
+        Ok(())
+    })?;
+    if let Some(name) = secret {
+        store_secret(&name, &key)?;
+    }
+    Ok(id)
+}
+
+/// 删一个（密钥留着：别的模型、Friday 可能还在用）
+pub fn remove_model(id: &str) -> Result<(), String> {
+    configure(|config| {
+        if id == TOP {
+            for key in ["baseURL", "model", "apiKey"] {
+                config.as_object_mut().unwrap().remove(key);
+            }
+        } else if let Some(all) = config["engines"].as_array_mut() {
+            all.retain(|entry| entry["id"] != id);
+        }
+        if config["defaultEngine"] == id {
+            config.as_object_mut().unwrap().remove("defaultEngine");
+        }
+        Ok(())
+    })
+}
+
+/// 新对话默认用哪个
+pub fn set_default_model(id: &str) -> Result<(), String> {
+    configure(|config| {
+        if id == TOP {
+            config.as_object_mut().unwrap().remove("defaultEngine");
+        } else if engine_mut(config, id).is_some() {
+            config["defaultEngine"] = json!(id);
+        } else {
+            return Err("没有这个模型".into());
+        }
+        Ok(())
+    })
+}
+
+/// 这个接口报的模型名（GET /models）：`{baseURL, apiKey?, secret?, id?}`，没给密钥就用存着的。只有这个 id 的接口地址没改才用它的密钥
+/// （不把存着的密钥发给别的地址）
+pub fn offered_models(params: &Value) -> Result<Vec<String>, String> {
+    let url = endpoint(params["baseURL"].as_str().unwrap_or(""))?;
+    let mut key = params["apiKey"].as_str().unwrap_or("").trim().to_string();
+    if key.is_empty() {
+        let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+        let same = |entry: &Value| entry["baseURL"].as_str().is_some_and(|old| old.trim_end_matches('/') == url);
+        let engines = config["engines"].as_array().into_iter().flatten();
+        key = engines.filter(|entry| same(entry)).find_map(|entry| home::secret(entry["apiKeySecret"].as_str()?)).unwrap_or_default();
+        if key.is_empty() && same(&config) {
+            key = config["apiKey"].as_str().unwrap_or("").to_string();
+        }
+    }
+    let mut request =
+        crate::http::agent().get(format!("{url}/models")).config().timeout_global(Some(std::time::Duration::from_secs(20))).build();
+    if !key.is_empty() && key != "none" {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    let mut response = request.call().map_err(|error| format!("连不上：{error}"))?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().map_err(|error| format!("读不完：{error}"))?;
+    match status {
+        200..300 => {}
+        401 | 403 => return Err(format!("密钥不对，或者没有权限（HTTP {status}）")),
+        404 => return Err("这个接口不报模型列表：直接填模型名".into()),
+        _ => return Err(format!("HTTP {status}：{}", body.chars().take(200).collect::<String>())),
+    }
+    let answer: Value = serde_json::from_str(&body).map_err(|_| "回的不是 JSON：接口地址可能少了 /v1".to_string())?;
+    let mut names: Vec<String> =
+        answer["data"].as_array().into_iter().flatten().filter_map(|model| model["id"].as_str()).map(str::to_string).collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() { Err("这个接口没报出模型：直接填模型名".into()) } else { Ok(names) }
 }
 
 // MARK: - 会话上选的
@@ -264,9 +464,67 @@ pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String,
     Ok(file.to_string_lossy().into_owned())
 }
 
+/// 读一块文件（界面显示对话里的图用）：`{size, data（base64）}`，一块最多 1 MB
+pub fn get_file(path: &str, offset: u64) -> Result<Value, String> {
+    use base64::Engine;
+    use std::io::Read;
+    let failed = |error: std::io::Error| format!("读不了 {path}：{error}");
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if !metadata.is_file() {
+        return Err(format!("{path} 不是文件"));
+    }
+    file.seek(std::io::SeekFrom::Start(offset)).map_err(failed)?;
+    let mut data = Vec::new();
+    file.take(CHUNK as u64).read_to_end(&mut data).map_err(failed)?;
+    Ok(json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_are_added_changed_and_removed() {
+        let _home = home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        let config = || home::read_json(&home.join("config.json")).unwrap();
+        assert_eq!(models(true)["models"], json!([]));
+        assert!(save_model(&json!({ "baseURL": "api.x.com", "model": "m" })).is_err());
+        let id = save_model(&json!({ "baseURL": " https://api.x.com/v1/chat/completions ", "model": "m1", "apiKey": "k1" })).unwrap();
+        let listed = models(true);
+        let first = &listed["models"][0];
+        assert_eq!(
+            (first["baseURL"].as_str(), first["title"].as_str(), first["key"].as_bool()),
+            (Some("https://api.x.com/v1"), Some("m1"), Some(true))
+        );
+        assert!(!listed.to_string().contains("k1"), "密钥不出这台");
+        assert_eq!(home::secret("API_X_COM_API_KEY").as_deref(), Some("k1"));
+        // 同名密钥给了别的主机：另起名字
+        let other =
+            save_model(&json!({ "baseURL": "https://y.com/v1", "model": "m2", "apiKey": "k2", "secret": "API_X_COM_API_KEY" })).unwrap();
+        assert_eq!(home::secret("API_X_COM_API_KEY").as_deref(), Some("k1"));
+        // 换模型：确认过的不算数；没给密钥的留着
+        configure(|config| {
+            engine_mut(config, &id).unwrap()["visionChecked"] = json!("https://api.x.com/v1|m1");
+            config["mine"] = json!(1);
+            Ok(())
+        })
+        .unwrap();
+        save_model(&json!({ "id": id, "baseURL": "https://api.x.com/v1", "model": "m3", "title": "三" })).unwrap();
+        assert_eq!((config()["engines"][0]["visionChecked"].clone(), config()["mine"].clone()), (Value::Null, json!(1)));
+        assert_eq!(models(true)["models"][0]["key"], true);
+        set_default_model(&other).unwrap();
+        assert_eq!(models(false)["default"], other.as_str());
+        remove_model(&other).unwrap();
+        assert_eq!((models(false)["models"].as_array().unwrap().len(), config()["defaultEngine"].clone()), (1, Value::Null));
+        assert!(
+            set_default_model("没有").is_err() && save_model(&json!({ "id": other, "baseURL": "https://y.com", "model": "m" })).is_err()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": text })
@@ -340,7 +598,7 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let listed = models();
+        let listed = models(false);
         let ids: Vec<_> = listed["models"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect();
         assert_eq!((ids, listed["default"].as_str()), (vec!["edith", "E1"], Some("E1")));
         assert_eq!(listed["models"][1]["levels"], json!(["off", "medium"]));

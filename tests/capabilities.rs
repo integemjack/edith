@@ -867,8 +867,14 @@ struct Desk {
 
 impl Desk {
     fn attach(home: &Path, port: u16, work: &Path) -> Desk {
+        Desk::attach_with(home, port, work, |_| {})
+    }
+
+    fn attach_with(home: &Path, port: u16, work: &Path, change: impl FnOnce(&mut std::process::Command)) -> Desk {
         use std::io::{BufRead, BufReader};
-        let mut child = command(home, port, work, &["--stdio", "--linger", "2", "attach", work.to_str().unwrap()])
+        let mut command = command(home, port, work, &["--stdio", "--linger", "2", "attach", work.to_str().unwrap()]);
+        change(&mut command);
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -930,6 +936,35 @@ impl Desk {
         };
         event["params"]["data"].clone()
     }
+}
+
+#[test]
+fn a_fresh_machine_is_set_up_from_the_desktop() {
+    // 什么模型都没配：大脑照样起来，发话说缺模型；从界面配好就能用
+    let (work, home) = scratch("fresh");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL").env_remove("EDITH_API_KEY");
+    });
+    assert_eq!(desk.ask("models.list", json!({})).unwrap(), json!({ "default": "", "models": [] }));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e70";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let failed = match desk.ask("sense", json!({ "text": "在吗", "kind": "user", "session": id })) {
+        Ok(_) => desk.until("说没有模型", |message| message["params"]["type"] == "done")["params"]["data"]["error"].to_string(),
+        Err(error) => error.to_string(),
+    };
+    assert!(failed.contains("模型"), "{failed}");
+    let base = format!("http://127.0.0.1:{}/v1", model.port);
+    assert!(desk.ask("models.offered", json!({ "baseURL": base })).unwrap_err().to_string().contains("直接填模型名"));
+    let saved = desk.ask("models.save", json!({ "baseURL": base, "model": "fake", "apiKey": "k" })).unwrap();
+    desk.ask("models.default", json!({ "id": saved["id"] })).unwrap();
+    let done = desk.say(id, "只聊天");
+    assert!(done["error"].is_null() && !done["answer"].as_str().unwrap().is_empty(), "{done}");
+    assert_eq!(desk.ask("sessions.rename", json!({ "id": id, "title": " 新 名字\n" })).unwrap()["title"], "新 名字");
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["title"], "新 名字");
+    std::fs::write(work.join("a.bin"), [1u8, 2, 3]).unwrap();
+    let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
+    assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
 }
 
 #[test]

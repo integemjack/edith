@@ -821,12 +821,42 @@ impl Capability {
             "sense" => self.sense(params),
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
-            "models.list" | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "files.put"
+            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "sessions.prefs"
+            | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "files.put" | "files.get"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
             }
-            "models.list" => Ok(crate::desk::models()),
+            "models.list" => Ok(crate::desk::models(params["details"].as_bool().unwrap_or(false))),
+            "models.save" => Ok(json!({ "id": crate::desk::save_model(params).map_err(invalid)? })),
+            "models.remove" | "models.default" => {
+                let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
+                let change = if method == "models.remove" { crate::desk::remove_model } else { crate::desk::set_default_model };
+                change(id).map_err(invalid)?;
+                Ok(json!({}))
+            }
+            "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
+            "sessions.rename" => {
+                let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
+                let title =
+                    params["title"].as_str().map(|title| title.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                let title: String = title.chars().take(200).collect();
+                if title.is_empty() {
+                    return Err(invalid("名字不能是空的"));
+                }
+                let mut session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
+                // 在干的那一轮存档时会把标题写回它手里的
+                if mind::working(&session.id).is_some() {
+                    return Err((protocol::INVALID_REQUEST, "这段会话在干活：做完再改名".into()));
+                }
+                session.title = title.clone();
+                session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                Ok(json!({ "title": title }))
+            }
+            "files.get" => {
+                let path = params["path"].as_str().ok_or_else(|| invalid("要给 path"))?;
+                crate::desk::get_file(path, params["offset"].as_u64().unwrap_or(0)).map_err(invalid)
+            }
             "files.put" => {
                 let text = |key: &str| params[key].as_str().unwrap_or("");
                 let offset = params["offset"].as_u64().unwrap_or(0);
