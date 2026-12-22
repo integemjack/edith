@@ -139,11 +139,7 @@ fn store_secret(name: &str, value: &str) -> Result<(), String> {
     let mut all = home::read_json(&path).unwrap_or_else(|| json!({}));
     all[name] = json!(value);
     home::write_json(&path, &all)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    home::only_mine(&path);
     Ok(())
 }
 
@@ -332,6 +328,8 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
             book.change(need("id")?, words, params["pinned"].as_bool()).map(done)
         }
         "memory.remove" => book.remove(need("id")?).map(done),
+        "import.list" => Ok(crate::import::list()),
+        "import.take" => crate::import::take(params),
         other => Err(format!("没有这个方法：{other}")),
     }
 }

@@ -146,6 +146,15 @@ pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     friday_core::writer::write_now(path, text.as_bytes()).map_err(|error| format!("写不了 {}：{error}", path.display()))
 }
 
+/// 改成只有自己能读（里面有密钥的）
+pub fn only_mine(_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// 大脑用的模型（OpenAI 兼容接口）
 #[derive(Debug, Clone)]
 pub struct Model {

@@ -1158,6 +1158,65 @@ fn tools_and_memories_are_managed_from_the_desktop() {
 }
 
 #[test]
+fn other_tools_can_be_imported() {
+    let (work, home) = scratch("import");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let theirs = home.join("theirs");
+    let put = |path: &str, text: &str| {
+        let path = theirs.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put(".claude/CLAUDE.md", "# 提交\n- 用中文\n- 不加署名\n");
+    put(
+        ".claude.json",
+        r#"{"projects": {"/w/a.b": {"mcpServers": {"db": {"command": "npx", "args": ["db"], "env": {"DB_KEY": "k-9"}}}}}}"#,
+    );
+    put(".claude/projects/-w-a-b/memory/MEMORY.md", "- 目录");
+    put(".claude/projects/-w-a-b/memory/x.md", &format!("---\ndescription: 端口是 8080\ntype: project\n---\n{}", "长".repeat(300)));
+    put(".claude/projects/-elsewhere/memory/y.md", "---\ntype: project\n---\n不知道是哪个项目的");
+    put(".codex/config.toml", "[mcp_servers.docs]\nurl = \"https://d.com/mcp?key=s3\"\n");
+    put(".codex/skills/release/SKILL.md", "---\nname: release\ndescription: 发版\n---\n照着做");
+    put(".codex/skills/release/scripts/a.sh", "echo a");
+    put(".hermes/memories/USER.md", "叫 Jack\n§\n用 Mac");
+
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME"] {
+            command.env_remove(name);
+        }
+        command.env("HOME", &theirs).env("USERPROFILE", &theirs).env("LOCALAPPDATA", theirs.join("none"));
+        #[cfg(windows)]
+        command.env("HERMES_HOME", theirs.join(".hermes"));
+    });
+    let found = desk.ask("import.list", json!({})).unwrap()["items"].clone();
+    let found = found.as_array().unwrap();
+    let of = |from: &str, kind: &str| found.iter().filter(|item| item["from"] == from && item["kind"] == kind).count();
+    assert_eq!((of("Claude Code", "memory"), of("Claude Code", "mcp")), (3, 1), "{found:#?}");
+    assert_eq!((of("Codex", "mcp"), of("Codex", "skill"), of("Hermes", "memory"), found.len()), (1, 1, 2, 8));
+    // 密钥不给出来
+    let all = json!(found).to_string();
+    assert!(!all.contains("k-9") && !all.contains("s3"), "{all}");
+
+    let ids: Vec<&Value> = found.iter().filter(|item| item["text"] != "用 Mac").map(|item| &item["id"]).collect();
+    let done = desk.ask("import.take", json!({ "ids": ids })).unwrap();
+    assert_eq!(done, json!({ "memory": 4, "mcp": 2, "skill": 1, "failed": [] }));
+    let left = desk.ask("import.list", json!({})).unwrap()["items"].clone();
+    assert_eq!((left.as_array().unwrap().len(), &left[0]["text"]), (1, &json!("用 Mac")));
+    let memories = desk.ask("memory.list", json!({ "query": "8080" })).unwrap();
+    let one = &memories["items"][0];
+    assert_eq!((&one["project"], &one["kind"], &one["source"]), (&json!("/w/a.b"), &json!("fact"), &json!("import:Claude Code")));
+    assert!(one["text"].as_str().unwrap().starts_with("端口是 8080（全文："));
+    assert!(home.join("skills/release/scripts/a.sh").is_file());
+    let servers: Value = serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(servers["mcpServers"]["db"]["env"]["DB_KEY"], "k-9");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(home.join("mcp.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[test]
 fn a_running_sub_agent_can_be_told_more() {
     let (work, home) = scratch("tell");
     let model = fake_model(&home.join("requests.jsonl"));

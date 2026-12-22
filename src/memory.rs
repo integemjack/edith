@@ -1,7 +1,7 @@
 //! 记忆库（同 Friday 的 MEMORY.md，精简）：`~/.edith/memory.json`，用户说过要记住的偏好、事实、决定、纠正。
 //! 模型用 save_memory 当场记、search_memory 按关键词查；常驻的每轮放进系统提示。Friday 客户端的 设置 › 记忆 经网关直接改这份文件。
 //! 一条：`{id（m + 4 位十六进制）, kind, text, project（空 = 到哪都适用，不然是工作目录）, pinned, source（said = 模型照用户的话记的；
-//! user = 用户在设置里写的）, state（active / archived）, uses, created_at, updated_at, last_used_at?, archived_at?, archive_reason?}`。
+//! user = 用户在设置里写的；import:<哪个工具> = 从那里拷来的）, state（active / archived）, uses, created_at, updated_at, last_used_at?, archived_at?, archive_reason?}`。
 //! 几个大脑、网关都写它：每次改先读回最新的再改，写临时文件再换名。
 
 use std::path::{Path, PathBuf};
@@ -131,6 +131,19 @@ impl Book {
         };
         self.store(&items)?;
         Ok(item)
+    }
+
+    /// 一次记好几条（import.rs：别的工具里的，查过重了）：(正文, kind, project, source)
+    pub fn add_all(&self, all: Vec<(String, &str, String, String)>) -> Result<(), String> {
+        let _guard = LOCK.lock().unwrap();
+        let (mut items, stamp) = (self.load(), now());
+        for (text, kind, project, source) in all {
+            items.push(json!({
+                "id": new_id(&items), "kind": kind, "text": text, "project": project, "pinned": false, "source": source,
+                "state": "active", "uses": 0, "created_at": stamp, "updated_at": stamp,
+            }));
+        }
+        self.store(&items)
     }
 
     /// 按关键词找（search_memory）：每个关键词对上一次算一分，分高的、新的在前；scope 不是 all 时只看这个项目的和通用的，一条没有再找全部项目

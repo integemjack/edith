@@ -28,6 +28,8 @@ sha2 = "0.10"
 base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 ureq = "3"
+# 只读 Codex 的 config.toml（import.rs）
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

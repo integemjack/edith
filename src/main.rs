@@ -20,6 +20,7 @@ mod folds;
 mod history;
 mod home;
 mod http;
+mod import;
 mod instance;
 mod mcp;
 mod mcp_auth;

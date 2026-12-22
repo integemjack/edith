@@ -261,6 +261,10 @@ fn write(layer: Layer, key: &str, config: Option<Value>) -> Result<(), String> {
     };
     let was_trusted = crate::trust::trusted();
     home::write_json(&path, &file)?;
+    // 全局的那份常带着密钥（env、请求头）
+    if layer == Layer::Global {
+        home::only_mine(&path);
+    }
     crate::trust::after_own_write(was_trusted);
     Ok(())
 }
