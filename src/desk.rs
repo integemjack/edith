@@ -88,6 +88,8 @@ pub fn models(details: bool) -> Value {
             if details {
                 let secret = engine.api_key_secret.trim();
                 let own = engine.id == TOP;
+                // 只报叫什么名字（问额度用），密钥不出这台
+                entry["secret"] = json!(secret);
                 entry["baseURL"] = json!(engine.base_url);
                 entry["key"] = json!(if own {
                     variable("EDITH_API_KEY").is_some() || !config["apiKey"].as_str().unwrap_or("").is_empty()
@@ -573,6 +575,7 @@ mod tests {
             (Some("https://api.x.com/v1"), Some("m1"), Some(true))
         );
         assert!(!listed.to_string().contains("k1"), "密钥不出这台");
+        assert_eq!(first["secret"], "API_X_COM_API_KEY");
         assert_eq!(home::secret("API_X_COM_API_KEY").as_deref(), Some("k1"));
         // 同名密钥给了别的主机：另起名字
         let other =
