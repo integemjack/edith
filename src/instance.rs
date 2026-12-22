@@ -43,7 +43,7 @@ pub fn serve() -> Result<(), String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     *SERVING.lock().unwrap() = Some((address, token.clone()));
     refresh();
-    // 登记被别人当成没了的清掉（正换着读不到、机器太忙没连上）：还在跑就补回去，不然谁也找不到这个大脑
+    // 登记被别人清掉（旧版本的大脑一次没连上就清）：还在跑就补回去，不然谁也找不到这个大脑
     std::thread::spawn(|| {
         while access().is_some() {
             if !registry_path().exists() {
@@ -168,6 +168,19 @@ fn alive(entry: &Value) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
 }
 
+/// 登记的那个进程没了
+#[cfg(unix)]
+fn gone(entry: &Value) -> bool {
+    let Some(pid) = entry["pid"].as_i64().filter(|pid| *pid > 0) else { return true };
+    unsafe { libc::kill(pid as i32, 0) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+}
+
+/// 登记的那个进程没了：再连一次还连不上
+#[cfg(not(unix))]
+fn gone(entry: &Value) -> bool {
+    !alive(entry)
+}
+
 /// 在 workspace 这个目录跑着的大脑（新起的在前）
 pub fn running_in(workspace: &std::path::Path) -> Vec<Value> {
     let wanted = workspace.to_string_lossy();
@@ -184,11 +197,13 @@ pub fn list() -> Vec<Value> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
+        // 一时读不到、忙得没连上的不删：删了活着的，补回来之前别人会在同一个目录再起一个大脑
         match home::read_json(&path) {
             Some(value) if alive(&value) => running.push(value),
-            _ => {
+            Some(value) if gone(&value) => {
                 let _ = std::fs::remove_file(&path);
             }
+            _ => {}
         }
     }
     running.sort_by(|a, b| a["workspace"].as_str().cmp(&b["workspace"].as_str()));

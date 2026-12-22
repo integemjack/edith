@@ -303,6 +303,14 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
     // 只看事件的界面不进系统提示（不然一开一关前缀缓存就作废）
     let requests = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
     assert!(requests.contains("只聊天") && !requests.contains("desktop"), "{requests}");
+    // 登记着但一时连不上的：不删；进程没了的：删
+    let kept = home.join("instances/kept-1.json");
+    let gone = home.join("instances/gone-1.json");
+    std::fs::write(&kept, json!({ "pid": std::process::id(), "workspace": "/x", "address": "127.0.0.1:9" }).to_string()).unwrap();
+    std::fs::write(&gone, json!({ "pid": 0, "workspace": "/x", "address": "127.0.0.1:9" }).to_string()).unwrap();
+    assert!(command(&home, model.port, &work, &["instances"]).output().unwrap().status.success());
+    assert!((kept.exists() || cfg!(windows)) && !gone.exists());
+    let _ = std::fs::remove_file(&kept);
     // 之后再打开还是接它
     let mut third = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     third.shake();
