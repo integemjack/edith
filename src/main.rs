@@ -13,6 +13,7 @@ mod changes;
 mod checks;
 mod commands;
 mod deferred;
+mod defs;
 mod desk;
 mod downloads;
 mod folds;

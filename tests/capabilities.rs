@@ -1046,7 +1046,11 @@ fn slash_commands_and_files_from_the_desktop() {
     desk.until("做完", done);
     let sent = std::fs::read_to_string(&log).unwrap();
     let last = sent.lines().last().unwrap();
-    assert!(last.contains("fake-small") && last.contains("甲乙") && last.contains("先用 run_shell 运行 `touch 不该有`"), "没展开对：{}", last.split("用户用了命令").last().unwrap());
+    assert!(
+        last.contains("fake-small") && last.contains("甲乙") && last.contains("先用 run_shell 运行 `touch 不该有`"),
+        "没展开对：{}",
+        last.split("用户用了命令").last().unwrap()
+    );
     assert!(last.contains("跑到了") && !last.contains("没做："), "放开了的不用批准");
     assert!(!work.join("不该有").exists());
     // 没说 commands 的（Friday 的网关自己展开）：原样
@@ -1138,6 +1142,13 @@ fn tools_and_memories_are_managed_from_the_desktop() {
     let list = desk.ask("memory.list", json!({ "query": "署名" })).unwrap();
     assert_eq!((list["total"].as_u64(), &list["items"][0]["pinned"], &list["items"][0]["source"]), (Some(1), &json!(true), &json!("user")));
     desk.ask("memory.remove", json!({ "id": kept["id"] })).unwrap();
+    // 子智能体、命令：存好了打「/」就有
+    desk.ask("defs.save", json!({ "kind": "command", "name": "看看", "body": "看 $1" })).unwrap();
+    let typed = desk.ask("commands.list", json!({})).unwrap();
+    assert!(typed.as_array().unwrap().iter().any(|c| c["name"] == "看看" && c["kind"] == "command"));
+    assert_eq!(desk.ask("defs.list", json!({})).unwrap()["commands"][0]["source"], "我的");
+    desk.ask("defs.remove", json!({ "kind": "command", "name": "看看" })).unwrap();
+    assert!(desk.ask("defs.get", json!({ "kind": "command", "name": "看看" })).is_err());
     assert_eq!(desk.ask("memory.list", json!({})).unwrap()["total"], 0);
 }
 

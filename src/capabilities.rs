@@ -829,7 +829,8 @@ impl Capability {
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "sessions.prefs"
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
             | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
-            | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove"
+            | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "defs.list"
+            | "defs.get" | "defs.save" | "defs.remove"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -844,6 +845,10 @@ impl Capability {
             }
             "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
             | "memory.add" | "memory.set" | "memory.remove" => crate::desk::settings(method, params).map_err(invalid),
+            "defs.list" => Ok(crate::defs::list()),
+            "defs.get" => crate::defs::get(params).map_err(invalid),
+            "defs.save" => crate::defs::save(params).map(|_| json!({})).map_err(invalid),
+            "defs.remove" => crate::defs::remove(params).map(|_| json!({})).map_err(invalid),
             "sessions.search" => Ok(Value::Array(sessions::search(params["query"].as_str().unwrap_or("")))),
             "commands.list" => Ok(crate::commands::list()),
             "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),

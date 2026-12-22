@@ -16,13 +16,13 @@ use crate::home;
 use crate::skills::{self, field, split_header};
 use crate::tools::slash_path;
 
-struct Command {
+pub struct Command {
     /// 子文件夹是命名空间：git/发版.md → git:发版
-    name: String,
-    file: PathBuf,
+    pub name: String,
+    pub file: PathBuf,
     /// 从哪来（给人看的）
-    source: &'static str,
-    description: String,
+    pub source: &'static str,
+    pub description: String,
     hint: String,
 }
 
@@ -43,7 +43,7 @@ fn roots() -> Vec<(PathBuf, &'static str)> {
     roots
 }
 
-fn commands() -> Vec<Command> {
+pub fn commands() -> Vec<Command> {
     let mut all: Vec<Command> = Vec::new();
     for (root, source) in roots() {
         for (relative, file) in crate::subagents::markdown_files(&root) {
