@@ -1149,7 +1149,8 @@ fn a_running_sub_agent_can_be_told_more() {
     let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e92";
     desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
     desk.ask("sense", json!({ "text": "派活测试，慢一点", "session": id })).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Windows arm64 的打包机上 PowerShell 头一次启动就要十几秒：和 until 一样给足
+    let deadline = Instant::now() + Duration::from_secs(90);
     let agents = |desk: &mut Desk| desk.ask("agents.list", json!({ "session": id })).unwrap();
     let agent = loop {
         let now = agents(&mut desk);
