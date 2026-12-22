@@ -383,3 +383,157 @@ fn settings_can_be_carried_over() {
     assert_eq!(count(edith(&there, &["--unpack"], &bundle)), 1);
     assert_eq!(read("config.json")["apiKey"], "key-new");
 }
+
+#[test]
+fn carries_a_conversation_to_another_place() {
+    use std::io::Write;
+    use std::time::Duration;
+    let (here, there) = scratch("carry");
+    let put = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let edith = |home: &Path, args: &[&str], input: &[u8]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith"));
+        command.args(args).env("EDITH_HOME", home.join(".edith")).current_dir(home).env("HOME", home).env("USERPROFILE", home);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        child.wait_with_output().unwrap()
+    };
+    let json = |out: std::process::Output| {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let real = |path: &Path| {
+        let path = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
+        path.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(path)
+    };
+    let (work, dest) = (here.join("站点"), there.join("放这/站点"));
+    put(&work.join("src/a.rs"), "一");
+    put(&work.join("b.txt"), "二");
+    put(&work.join("node_modules/x.js"), "不带");
+    put(&here.join(".edith/uploads/u-1/图 1.png"), "图");
+    put(&here.join(".edith/uploads/u-2/没提到.png"), "x");
+    let id = "0b1d2c3e-0000-4000-8000-000000000001";
+    // 会话文件放在哪，让 edith 自己说：先带一段到这个目录
+    let (root, data) = (real(&work), real(&here.join(".edith")));
+    let image = Path::new(&data).join("uploads").join("u-1").join("图 1.png").to_string_lossy().into_owned();
+    let file = Path::new(&root).join("src").join("a.rs").to_string_lossy().into_owned();
+    // 贴的是桌面上的：不在数据目录里也要带
+    put(&here.join("桌面/截图 (1).png"), "桌面的图");
+    let loose = Path::new(&real(&here)).join("桌面").join("截图 (1).png").to_string_lossy().into_owned();
+    let user = |text: &str| serde_json::json!({ "role": "user", "content": text });
+    let first = vec![
+        user(&format!("看 {image}\n\n（附件，在这台机器上：{image}、{loose}）\n\n（发出时间：今天）")),
+        serde_json::json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c", "type": "function",
+            "function": { "name": "read_file", "arguments": serde_json::json!({ "path": file }).to_string() } }] }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "c", "content": "一" }),
+    ];
+    let seed = |home: &Path, dir: &Path, history: &[serde_json::Value]| {
+        let head = serde_json::json!({ "id": id, "title": "站点的事", "created": "2026-12-23T00:00:00+08:00", "cwd": "/x", "root": "/x",
+            "history": history, "folds": {}, "agents": [{ "id": "a1", "name": "小工", "state": "done", "task": "查" }], "files": [], "stores": [] });
+        json(edith(home, &["--take", dir.to_str().unwrap()], format!("{head}\n{{\"end\":true}}\n").as_bytes()))
+    };
+    assert_eq!(seed(&here, &work, &first)["state"], "new");
+    let give = |extra: &[&str], input: &str| {
+        let out = edith(&here, &[&["--give", work.to_str().unwrap(), id], extra].concat(), input.as_bytes());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let take = |extra: &[&str], input: &[u8]| edith(&there, &[&["--take", dest.to_str().unwrap()], extra].concat(), input);
+    let look = || json(take(&["--list"], &give(&["--list"], "")));
+
+    let found = look();
+    assert_eq!(
+        (&found["state"], &found["exists"], &found["count"]["fresh"], &found["count"]["attached"]),
+        (&"new".into(), &false.into(), &2.into(), &2.into())
+    );
+    assert!(!dest.exists());
+    // 半路断了：到了的文件留着，会话不放
+    let whole = give(&[], "");
+    let cut = take(&[], &whole[..whole.len() - 14]);
+    assert!(!cut.status.success() && String::from_utf8_lossy(&cut.stderr).contains("没有收全"), "{}", text(&cut));
+    assert_eq!(look()["state"], "new");
+    // 挑了的才带
+    let done = json(take(&[], &give(&["--pick"], r#"["project:src/a.rs", "uploads:u-1/图 1.png"]"#)));
+    assert_eq!((&done["state"], &done["failed"]), (&"new".into(), &serde_json::json!([])));
+    json(take(&[], &give(&[], "")));
+    assert_eq!(std::fs::read_to_string(dest.join("b.txt")).unwrap(), "二");
+    assert_eq!(std::fs::read_to_string(there.join(".edith/uploads/u-1/图 1.png")).unwrap(), "图");
+    assert!(!dest.join("node_modules").exists() && !there.join(".edith/uploads/u-2").exists());
+    let found = look();
+    assert_eq!((&found["state"], &found["need"]), (&"same".into(), &serde_json::json!([])));
+
+    // 里面的路径换成了那边的；子 Agent 的记录也在
+    let talks = |home: &Path| {
+        let mut all = Vec::new();
+        for project in std::fs::read_dir(home.join(".edith/projects")).unwrap().flatten() {
+            for file in std::fs::read_dir(project.path().join("sessions")).into_iter().flatten().flatten() {
+                all.push((
+                    project.path(),
+                    file.file_name().to_string_lossy().replace(".jsonl", ""),
+                    std::fs::read_to_string(file.path()).unwrap(),
+                ));
+            }
+        }
+        all
+    };
+    let (project, _, talk) = talks(&there).remove(0);
+    assert!(!talk.contains(&here.file_name().unwrap().to_string_lossy().into_owned()), "{talk}");
+    let entry: serde_json::Value = serde_json::from_str(talk.lines().find(|line| line.contains("附件")).unwrap()).unwrap();
+    let said = entry["message"]["content"].as_str().unwrap().to_string();
+    let loose = said.split_once('、').unwrap().1.split_once("）\n").unwrap().0.to_string();
+    assert_eq!(std::fs::read_to_string(loose).unwrap(), "桌面的图");
+    let moved = Path::new(&real(&dest)).join("src").join("a.rs").to_string_lossy().into_owned();
+    let calls: Vec<serde_json::Value> = talk.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let arguments = calls.iter().find_map(|line| line["message"]["tool_calls"][0]["function"]["arguments"].as_str()).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(arguments).unwrap()["path"], moved.as_str());
+    assert!(project.join("agents").join(id).join("a1.json").exists());
+
+    // 那边接着聊了，带回来：接在后面，不另起一段
+    let back = |extra: &[&str]| {
+        let out = edith(&there, &["--give", dest.to_str().unwrap(), id], b"");
+        json(edith(&here, &[&["--take", work.to_str().unwrap()], extra].concat(), &out.stdout))
+    };
+    let mut longer: Vec<serde_json::Value> =
+        calls.iter().filter(|line| line["type"] == "message").map(|line| line["message"].clone()).collect();
+    longer.push(user("那边说的"));
+    assert_eq!(seed(&there, &dest, &longer)["state"], "more");
+    // 那边改得更早的不盖这边的
+    put(&work.join("b.txt"), "这边后来改的");
+    std::fs::File::options()
+        .write(true)
+        .open(work.join("b.txt"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    let done = back(&[]);
+    assert_eq!((&done["state"], &done["kept"], &done["id"]), (&"more".into(), &1.into(), &id.into()));
+    assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "这边后来改的");
+    assert_eq!((talks(&here).len(), talks(&here)[0].2.contains("那边说的")), (1, true));
+    assert_eq!(back(&["--over"])["written"], 1);
+    assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "二");
+
+    // 内容一样、时间不一样的（两台各自 clone 的）不算改过
+    let touched = std::fs::File::options().write(true).open(dest.join("b.txt")).unwrap();
+    touched.set_modified(std::time::SystemTime::now() + Duration::from_secs(600)).unwrap();
+    assert_eq!(look()["count"]["newer"], 0);
+
+    // 两边各聊各的：另存一段，两边的都在
+    seed(&there, &dest, &[longer, vec![user("又说")]].concat());
+    let mut other = first.clone();
+    other.extend([user("那边说的"), user("这边说的")]);
+    assert_eq!(seed(&here, &work, &other)["state"], "more");
+    let done = back(&[]);
+    assert_eq!(done["state"], "apart");
+    assert_ne!(done["id"], id);
+    assert_eq!(talks(&here).len(), 2);
+    assert!(String::from_utf8_lossy(&edith(&here, &["--give", work.to_str().unwrap(), "abcd"], b"").stderr).contains("没有会话"));
+
+    // 同一台的另一个目录：不能两段一个编号；再带一次还是那段
+    let twin = here.join("另一份");
+    let again = || json(edith(&here, &["--take", twin.to_str().unwrap()], &give(&[], "")));
+    let (one, two) = (again(), again());
+    assert_eq!((&one["state"], &two["state"], &one["id"]), (&"new".into(), &"same".into(), &two["id"]));
+    assert_ne!(one["id"], id);
+}
