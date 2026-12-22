@@ -73,6 +73,8 @@ pub struct Capability {
     pub grant: Grant,
     /// 它能批准（initialize 回了 approves: true；只有全权的才问它）
     approves: bool,
+    /// 它能替用户答题（initialize 回了 asks: true；只有全权的才问它）
+    asks: bool,
     /// 只要焦点会话的事件（sessions: "focus"）
     focus_only: bool,
     /// 握手做完了（之前它发来的请求一律回 NOT_INITIALIZED）
@@ -516,6 +518,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         receives: Vec::new(),
         grant: authority.grant.clone(),
         approves: false,
+        asks: false,
         focus_only: false,
         ready: false,
         endpoints: Vec::new(),
@@ -582,6 +585,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         receives,
         grant: authority.grant,
         approves: reply.get("approves").and_then(Value::as_bool) == Some(true),
+        asks: reply.get("asks").and_then(Value::as_bool) == Some(true),
         focus_only: reply.get("sessions").and_then(Value::as_str) == Some("focus"),
         ready: true,
         endpoints: reply.get("endpoints").and_then(Value::as_array).cloned().unwrap_or_default(),
@@ -822,7 +826,8 @@ impl Capability {
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "sessions.prefs"
-            | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "files.put" | "files.get"
+            | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
+            | "files.get"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -835,6 +840,7 @@ impl Capability {
                 change(id).map_err(invalid)?;
                 Ok(json!({}))
             }
+            "sessions.search" => Ok(Value::Array(sessions::search(params["query"].as_str().unwrap_or("")))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
             "sessions.rename" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
@@ -1599,50 +1605,52 @@ pub fn can_approve(name: &str) -> bool {
     native().iter().any(|capability| capability.name == name && capability.approves && capability.full())
 }
 
-/// 请能力批准（approve 请求）。who：只问这一个（交话的那个能力）；None：问全部能批准的全权能力（几个 Friday 客户端都显示待确认），
-/// 谁先答算谁的，其余的不再等、收一条 approve.cancel（界面把待确认收掉）。没人能批、问着的都断了返回 None
-pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> Option<crate::approval::Decision> {
-    let approvers: Vec<Arc<Capability>> = native()
-        .into_iter()
-        .filter(|capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who))
-        .collect();
-    // 已经停下了就不问（ask_once 问完一遍没答案会再问一遍）：不然这一问和收掉它的 approve.cancel 抢着发，界面上留下作废的待确认
-    if approvers.is_empty() || cancel.load(Ordering::Relaxed) {
+/// 这个能力能替用户答题（声明了 asks、是全权的）
+pub fn can_answer(name: &str) -> bool {
+    native().iter().any(|capability| capability.name == name && capability.asks && capability.full())
+}
+
+/// 同一件事问几个连着的（几个客户端都显示），谁先答算谁的；其余的不再等、收一条 `<method>.cancel`（界面收掉）。
+/// elsewhere：别处先有了结果。没人能答、问着的都断了、停下了返回 None
+fn first_answer<T>(
+    asked: &[Arc<Capability>],
+    method: &'static str,
+    request: &Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    elsewhere: impl Fn() -> Option<T>,
+    parse: impl Fn(&str, Result<Value, String>) -> T,
+) -> Option<T> {
+    // 已经停下了就不问（ask_once 问完一遍没答案会再问一遍）：不然这一问和收掉它的 cancel 抢着发，界面上留下作废的
+    if asked.is_empty() || cancel.load(Ordering::Relaxed) {
         return None;
     }
     let settled = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = mpsc::channel::<(String, Result<Value, Value>)>();
-    for approver in &approvers {
-        let (approver, request, sender, settled) = (approver.clone(), request.clone(), sender.clone(), settled.clone());
+    for capability in asked {
+        let (capability, request, sender, settled) = (capability.clone(), request.clone(), sender.clone(), settled.clone());
         std::thread::spawn(move || {
-            let reply = approver.request("approve", request, Duration::from_secs(600), Some(&settled));
-            let _ = sender.send((approver.name.clone(), reply));
+            let reply = capability.request(method, request, timeout, Some(&settled));
+            let _ = sender.send((capability.name.clone(), reply));
         });
     }
     drop(sender);
     let mut outcome = None;
-    let mut waiting = approvers.len();
-    while waiting > 0 && !cancel.load(Ordering::Relaxed) {
-        // 别处替用户答了（approvals.resolve）：算它的，问着的收 approve.cancel
-        if let Some(decision) = crate::approval::take_answer(request) {
-            outcome = Some(decision);
+    while !cancel.load(Ordering::Relaxed) {
+        outcome = elsewhere();
+        if outcome.is_some() {
             break;
         }
         match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok((name, reply)) => {
-                waiting -= 1;
-                match reply {
-                    Ok(result) => {
-                        outcome = Some(crate::approval::Decision::parse(&result));
-                        break;
-                    }
-                    // 问着问着断了（Friday 客户端关了）：等别的答；都断了当没人能批，等着的会改问下一个连上来的
-                    Err(error) if error_text(&error) == GONE => {}
-                    Err(error) => {
-                        outcome = Some(crate::approval::Decision::Deny(format!("「{name}」没答上：{}", error_text(&error))));
-                        break;
-                    }
-                }
+            Ok((name, Ok(result))) => {
+                outcome = Some(parse(&name, Ok(result)));
+                break;
+            }
+            // 问着问着断了（客户端关了）：等别的答；都断了当没人能答，等着的会改问下一个连上来的
+            Ok((_, Err(error))) if error_text(&error) == GONE => {}
+            Ok((name, Err(error))) => {
+                outcome = Some(parse(&name, Err(error_text(&error))));
+                break;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1650,10 +1658,34 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
     }
     settled.store(true, Ordering::Relaxed);
     let done = json!({ "session": request["session"], "call": request["call"], "agent": request["agent"] });
-    for approver in &approvers {
-        approver.notify("approve.cancel", done.clone());
+    for capability in asked {
+        capability.notify(&format!("{method}.cancel"), done.clone());
     }
     outcome
+}
+
+/// 请能力批准（approve 请求）。who：只问这一个（交话的那个能力）；None：问全部能批准的全权能力
+pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> Option<crate::approval::Decision> {
+    use crate::approval::Decision;
+    let approvers: Vec<Arc<Capability>> = native()
+        .into_iter()
+        .filter(|capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who))
+        .collect();
+    // 别处替用户答了（approvals.resolve）：算它的
+    let elsewhere = || crate::approval::take_answer(request);
+    first_answer(&approvers, "approve", request, Duration::from_secs(600), cancel, elsewhere, |name, reply| match reply {
+        Ok(result) => Decision::parse(&result),
+        Err(error) => Decision::Deny(format!("「{name}」没答上：{error}")),
+    })
+}
+
+/// 请用户答题（question 请求）：问全部能答题的界面，回它答的（没答上的当跳过）；都断了、这时用户另外说了话返回 None
+pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
+    let asked: Vec<Arc<Capability>> = native().into_iter().filter(|capability| capability.asks && capability.full()).collect();
+    let session = request["session"].as_str().unwrap_or("");
+    let elsewhere = || mind::has_more(session).then_some(None);
+    first_answer(&asked, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default()))
+        .flatten()
 }
 
 /// 这个工具名是能力的只读动作

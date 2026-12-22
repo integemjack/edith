@@ -146,6 +146,21 @@ fn text(group: &Group, history: &[Value]) -> String {
     lines.join("\n")
 }
 
+/// 几个词（小写的）都出现时：第一个词前后的一段
+pub fn snippet(text: &str, terms: &[String], before: usize, after: usize) -> Option<String> {
+    let lower = text.to_lowercase();
+    if terms.is_empty() || !terms.iter().all(|term| lower.contains(term.as_str())) {
+        return None;
+    }
+    // 前后一段按字算（大小写换过的位置可能对不上字节：按字数找第一个词）
+    let chars: Vec<char> = text.chars().collect();
+    let at = lower.find(terms[0].as_str()).map_or(0, |at| lower[..at].chars().count());
+    let from = at.saturating_sub(before).min(chars.len());
+    let to = (at + terms[0].chars().count() + after).min(chars.len());
+    let shown = chars[from..to].iter().collect::<String>().replace('\n', " ");
+    Some(format!("{}{shown}{}", if from > 0 { "…" } else { "" }, if to < chars.len() { "…" } else { "" }))
+}
+
 /// 按关键词找（空格分开的几个词都要出现，不分大小写）：在第几轮、哪一处、前后一段
 fn search(query: &str, history: &[Value]) -> String {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -154,28 +169,12 @@ fn search(query: &str, history: &[Value]) -> String {
     let mut hits: Vec<String> = Vec::new();
     let mut total = 0;
     let mut check = |text: &str, turn: i64, label: String| {
-        let lower = text.to_lowercase();
-        if !terms.iter().all(|term| lower.contains(term.as_str())) {
-            return;
-        }
+        let Some(snippet) = snippet(text, &terms, 80, 160) else { return };
         total += 1;
         if hits.len() >= MAX_HITS {
             return;
         }
-        // 前后一段按字算（大小写换过的位置可能对不上字节：按字数找第一个词）
-        let chars: Vec<char> = text.chars().collect();
-        let lower_chars: Vec<char> = lower.chars().collect();
-        let first: Vec<char> = terms[0].chars().collect();
-        let at =
-            (0..lower_chars.len().saturating_sub(first.len() - 1)).find(|start| lower_chars[*start..].starts_with(&first)).unwrap_or(0);
-        let from = at.saturating_sub(80).min(chars.len());
-        let to = (at + first.len() + 160).min(chars.len());
-        let snippet: String = chars[from..to].iter().collect::<String>().replace('\n', " ");
-        hits.push(format!(
-            "第 {turn} 轮 · {label}：{}{snippet}{}",
-            if from > 0 { "…" } else { "" },
-            if to < chars.len() { "…" } else { "" }
-        ));
+        hits.push(format!("第 {turn} 轮 · {label}：{snippet}"));
     };
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (index, entry) in history.iter().enumerate() {

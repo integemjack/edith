@@ -127,6 +127,7 @@ EDITH                                  能力
 | `sessions` | 否 | `"all"`（默认）：所有会话的事件；`"focus"`：只要焦点会话的 |
 | `name` | 否 | 叫什么：只对主令牌的连接有用（不写是 `client`；重名的、和配置里能力重名的 EDITH 加 `-2`、`-3`……）；专用令牌、中转的名字由大脑定，这里写的不管 |
 | `approves` | 否 | `true`：它能替用户批准（[§6.5](#65-approve请求)）。只有全权的连接会被问 |
+| `asks` | 否 | `true`：它能替用户答题（[§6.5.1](#651-question请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `ask_user` |
 | `endpoints` | 否 | 它对外开的入口：`[{kind, url}]`（比如 `{"kind": "websocket", "url": "ws://127.0.0.1:52731"}`），EDITH 登记进 `instances/`，`edith instances` 列得出来 |
 | `models` | 否 | 它能给出真地址的模型网址前缀（如 `["power://"]`）：`config.json` 里 `baseURL` 是这个开头的模型，每段请求前问它 `model.endpoint`（[§6.6](#66-modelendpoint请求)）。只认全权的连接 |
 | `hooks` | 否 | 要它管的钩子时机：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`，到时候问它 `hook`（[§6.7](#67-hook请求)）。只认全权的连接 |
@@ -248,6 +249,7 @@ EDITH                                  能力
 | `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
+| `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |
@@ -381,6 +383,24 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 `session`、`call`、`agent` 对上 `approval` 事件里那一件（`agent` 主智能体的不写或 null）；`decision` 是 `allow` / `always` / `deny`
 （`reason` 只在 `deny` 时交给模型）。回话 `{"resolved": true}`：答上了，正问着的能力收 `approve.cancel`；`false`：没在等（答过了、没这件、
 客人的会话——客人的只能它自己批）。客人连接发来回 `NOT_PERMITTED`。
+
+### 6.5.1 `question`（请求）
+
+模型拿不准、用 `ask_user` 问用户时，EDITH 问全部声明了 `asks` 的全权连接，谁先答算谁的，其余的收一条 `question.cancel`（通知 `{session, call}`）：
+
+```json
+{"jsonrpc": "2.0", "id": 31, "method": "question", "params": {
+  "session": "…", "turn": "…", "call": "call_8f2…",
+  "questions": [{"question": "登录页改成哪种样式？", "multiple": false, "recommended": 0,
+                 "options": [{"label": "卡片式", "detail": "和现在的首页一致"}, {"label": "列表式", "detail": ""}]}]
+}}
+```
+
+1–3 题，每题 2–4 个选项；`recommended` 从 0 起，没有是 `null`。回话 `{"answers": ["卡片式"], "reply"?: "…"}`：`answers` 每题一条（选项名，
+多选用「、」连起来；用户自己写的原样；空 = 没选），全空是跳过；`reply` 是没点选项、直接回的一句，有它时不看 `answers`。
+
+这一轮停在这里等，最多 24 小时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」）就收掉题，按那句接着做。
+没有能答题的界面交来的话，模型拿不到这个工具（Friday 的网关没声明 `asks`，经它说的话不受影响）。
 
 ### 6.6 `model.endpoint`（请求）
 

@@ -205,6 +205,8 @@ struct State {
     tools: crate::permissions::Tools,
     /// 用户（或能力）最近交来的原话：交付检查、派给子智能体的背景按它（子智能体交回的不算）
     request: String,
+    /// 最近交话来的界面能答题（子智能体交回的那一轮照它：工具表不变）
+    asks: bool,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
 }
@@ -212,6 +214,11 @@ struct State {
 /// 这个会话里最近交来的原话（子智能体交回的不算）
 pub fn request_of(session: &str) -> String {
     SESSIONS.lock().unwrap().get(session).map(|state| state.request.clone()).unwrap_or_default()
+}
+
+/// 这一轮有没有等着塞进去的补充
+pub fn has_more(session: &str) -> bool {
+    SESSIONS.lock().unwrap().get(session).is_some_and(|state| !state.interjections.is_empty())
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -446,12 +453,21 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let change = crate::folds::fold(&session.history, &mut session.folds, echoes);
     let turn_number = crate::folds::next_turn(&session.history);
     let pending = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let asks = {
+        let mut sessions = SESSIONS.lock().unwrap();
+        let state = sessions.entry(session_id.to_string()).or_default();
+        if input.origin.kind != "agent" {
+            state.asks = crate::capabilities::can_answer(&input.origin.capability);
+        }
+        state.asks
+    };
     let context = brain::Context {
         session: session_id.to_string(),
         prefs: input.origin.prefs.clone(),
         turn: input.turn.clone(),
         tools: input.origin.tools.clone(),
         origin: input.origin.capability.clone(),
+        asks,
         cancel: Some(cancel.clone()),
         me: None,
         instructions: session.instructions.clone(),

@@ -26,6 +26,7 @@ mod migrate;
 mod mind;
 mod permissions;
 mod protocol;
+mod question;
 mod sessions;
 mod skills;
 mod subagents;

@@ -70,6 +70,8 @@ pub struct Context {
     pub tools: crate::permissions::Tools,
     /// 话是谁交来的：能力名，终端里打的是空（审批问谁看它）
     pub origin: String,
+    /// 用户现在用的界面能答题（question.rs）：给 ask_user
+    pub asks: bool,
     /// 这一轮的停下标记（派出去的子智能体跟着停）
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     /// 子智能体自己是谁（主智能体是 None）
@@ -305,6 +307,9 @@ pub fn tool_specs(context: &Context, history: &[Value]) -> Vec<Value> {
     specs.extend(crate::memory::specs().into_iter().filter(|spec| allowed.allows(&name(spec), name(spec) == crate::memory::SEARCH)));
     // 能力声明了一直给的动作（Friday 助手管会话的工具，只给助手那段会话）：不经 load_tools
     specs.extend(crate::capabilities::always_specs(allowed, &context.session));
+    if context.asks && context.me.is_none() && *allowed == crate::permissions::Tools::All {
+        specs.push(crate::question::spec());
+    }
     // v2.86 看这段会话较早的原文：同 Friday v2.92 折叠过才给（按需工具里不列，calls_with_folds 在第一处折叠补一次调用）
     specs.extend(crate::deferred::specs(context, history));
     usable(context, &mut specs);
@@ -437,6 +442,9 @@ fn dispatch(
     }
     if let Some(outcome) = crate::memory::run(name, arguments) {
         return outcome;
+    }
+    if name == crate::question::NAME {
+        return crate::question::run(call, arguments, context, cancel);
     }
     if let Some(outcome) = tools::run(name, arguments, cwd, cancel, &context.session, private_ok)
         .or_else(|| crate::team::call(name, arguments, cwd, context, call))

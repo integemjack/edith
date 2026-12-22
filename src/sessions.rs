@@ -302,6 +302,11 @@ fn first_user_text(history: &[Value]) -> String {
         .find(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
         .and_then(|entry| entry.get("content").and_then(Value::as_str))
         .unwrap_or("");
+    plain(text).replace('\n', " ")
+}
+
+/// 用户那句原来的样子：去掉给模型看的
+fn plain(text: &str) -> &str {
     // 能力交来、记下、补充的、助手替用户转达的：去掉给模型标来源的那一行（edith.input / note / interjection / relayed / confirmed；
     // 补充进来的转达有两行）
     let mut text = text;
@@ -320,7 +325,35 @@ fn first_user_text(history: &[Value]) -> String {
         }
     }
     // 随话带的附件清单不进标题
-    text.split("\n\n（附件，在这台机器上：").next().unwrap_or(text).replace('\n', " ")
+    let text = text.split("\n\n（附件，在这台机器上：").next().unwrap_or(text);
+    text.split("\n\n（发出时间：").next().unwrap_or(text)
+}
+
+/// 找内容里有这几个词的会话（主人的，新的在前，最多 50 段）：`{id, text}`，text 是最后一处的前后一段。只找用户的话和回答，不找工具结果
+pub fn search(query: &str) -> Vec<Value> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let found = |session: &Session| {
+        session.history.iter().rev().find_map(|entry| {
+            let text = crate::folds::text_of(entry);
+            let text = match entry["role"].as_str() {
+                Some("user") => plain(&text),
+                Some("assistant") => text.as_str(),
+                _ => return None,
+            };
+            crate::history::snippet(text, &terms, 8, 40)
+        })
+    };
+    let mut hits: Vec<(String, Value)> = ids()
+        .iter()
+        .filter_map(|id| Session::load(id))
+        .filter(|session| session.owner != ARCHIVED)
+        .filter_map(|session| Some((session.updated.clone(), json!({ "id": session.id, "text": found(&session)? }))))
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.into_iter().take(50).map(|hit| hit.1).collect()
 }
 
 /// 历史的一段：`from` 到 `before` 之前；没给 `from` 的取最后 `limit` 条，再往前凑到一轮的开头（一轮不拆开给）
@@ -339,8 +372,7 @@ pub fn part(history: &[Value], from: Option<usize>, before: Option<usize>, limit
     opens(true).or_else(|| opens(false)).unwrap_or(0)..end
 }
 
-/// 所有会话（新的在前），只有元数据
-pub fn list() -> Vec<Session> {
+fn ids() -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(dir())
         .into_iter()
         .flatten()
@@ -352,7 +384,12 @@ pub fn list() -> Vec<Session> {
         .collect();
     ids.sort();
     ids.dedup();
-    let mut sessions: Vec<Session> = ids
+    ids
+}
+
+/// 所有会话（新的在前），只有元数据
+pub fn list() -> Vec<Session> {
+    let mut sessions: Vec<Session> = ids()
         .iter()
         .filter_map(|id| {
             let mut session = Session::load(id)?;

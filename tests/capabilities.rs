@@ -892,7 +892,8 @@ impl Desk {
         });
         let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
-        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true });
+        let answer =
+            json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true, "asks": true });
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
         desk.until("握完手", |message| message["method"] == "initialized");
         desk
@@ -965,6 +966,45 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     std::fs::write(work.join("a.bin"), [1u8, 2, 3]).unwrap();
     let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
+}
+
+#[test]
+fn questions_are_answered_on_the_desktop() {
+    let (work, home) = scratch("ask");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    // 答不了题的（这里是命令行）不给这个工具
+    assert!(edith(&home, model.port, &work, &["只聊天"]).status.success());
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("ask_user"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e71";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let text = r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种样式","options":[{"label":"卡片","detail":"占地方"},"列表"],"recommended":2}]}"#;
+    let mut asked = |desk: &mut Desk| {
+        desk.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
+        let early = desk.events.iter().position(|message| message["method"] == "question");
+        early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until("来问", |message| message["method"] == "question"))
+    };
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let question = asked(&mut desk);
+    let first = &question["params"]["questions"][0];
+    assert_eq!((first["options"][0]["detail"].as_str(), first["recommended"].as_i64()), (Some("占地方"), Some(1)), "{question}");
+    desk.write(json!({ "jsonrpc": "2.0", "id": question["id"], "result": { "answers": ["卡片"] } }));
+    let answer = desk.until("做完", done)["params"]["data"]["answer"].to_string();
+    assert!(answer.contains("哪种样式 → 卡片"), "{answer}");
+    // 不点，另外说一句：收掉题，照那句接着做
+    asked(&mut desk);
+    desk.ask("sense", json!({ "text": "先不管样式，瀑布流", "kind": "user", "session": id, "urgency": "interject" })).unwrap();
+    let cancelled = |message: &Value| message["method"] == "question.cancel" && message["params"]["session"] == id;
+    if !desk.events.iter().any(cancelled) {
+        desk.until("收掉题", cancelled);
+    }
+    desk.until("做完", done);
+    // 按内容找会话：用户的话、回答都算，发出时间不算
+    let found = desk.ask("sessions.search", json!({ "query": "瀑布流 样式" })).unwrap();
+    assert_eq!((found.as_array().unwrap().len(), found[0]["id"].as_str()), (1, Some(id)), "{found}");
+    assert!(found[0]["text"].as_str().unwrap().contains("瀑布流"), "{found}");
+    assert_eq!(desk.ask("sessions.search", json!({ "query": "发出时间" })).unwrap(), json!([]));
 }
 
 #[test]
