@@ -32,7 +32,7 @@ static ONE: Mutex<()> = Mutex::new(());
 
 /// 密钥库（和 Friday 同一套：secrets.json 是值，secrets-meta.json 记哪些是自动收进来的、哪些说了不是密钥）。
 /// 每次现读：网关、别的目录的大脑也在写。顺手把值交给核心去认
-fn vault() -> Vault {
+pub fn vault() -> Vault {
     let vault = Vault::load(&home::dir());
     vault.publish();
     vault
@@ -59,6 +59,33 @@ pub fn take(text: &str, source: &str) -> (String, Vec<String>) {
     let (text, _) = vault.protect(text, source);
     let new = vault.names().into_iter().filter(|name| !before.contains(name)).collect();
     (text, new)
+}
+
+/// 收一个找出来的（sweep.rs），返回叫什么：库里有这个值就用原来的名字，名字被别的占了就加 _2、_3
+pub fn keep(name: &str, value: &str, source: &str) -> Result<String, String> {
+    let _one = ONE.lock().unwrap();
+    let path = home::secrets_path();
+    if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
+        return Err(format!("{} 读不懂，没有改", path.display()));
+    }
+    let mut vault = vault();
+    if let Some(name) = vault.names().into_iter().find(|name| vault.get(name) == Some(value)) {
+        return Ok(name);
+    }
+    // 说过「不是密钥」的名字对话里还写着，也算占了
+    let taken = |name: &str| vault.substitute(&reference(name)) != reference(name);
+    let free = std::iter::once(name.to_string()).chain((2..).map(|n| format!("{name}_{n}"))).find(|name| !taken(name)).unwrap();
+    vault.set(&free, value);
+    vault.publish();
+    // 记成自动收进来的：密钥列表里写着从哪来，认错了能点「不是密钥」
+    let meta = home::dir().join("secrets-meta.json");
+    let mut all = home::read_json(&meta).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !all["auto"].is_object() {
+        all["auto"] = json!({});
+    }
+    all["auto"][&free] = json!({ "source": source, "addedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true) });
+    home::write_private(&meta, &all)?;
+    Ok(free)
 }
 
 /// 用户自己给的：以前自动收进来的、说过不是密钥的同名记录作废
@@ -152,8 +179,15 @@ fn users(name: &str, config: &Value, servers: &Value, providers: &Value) -> Vec<
     found
 }
 
-/// 界面用的：secrets.list / set / remove / release
+/// 界面用的：secrets.list / set / remove / release / scan / sweep
 pub fn serve(method: &str, params: &Value) -> Result<Value, String> {
+    if method == "secrets.scan" {
+        return Ok(crate::sweep::scan());
+    }
+    if method == "secrets.sweep" {
+        let ids = params["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+        return crate::sweep::sweep(&ids.collect::<Vec<_>>());
+    }
     let read = |file: &str| home::read_json(&home::dir().join(file)).unwrap_or_default();
     if method == "secrets.list" {
         let vault = vault();

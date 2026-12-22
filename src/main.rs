@@ -38,6 +38,7 @@ mod sessions;
 mod skills;
 mod space;
 mod subagents;
+mod sweep;
 mod team;
 mod terminal;
 mod tools;

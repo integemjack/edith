@@ -835,7 +835,7 @@ impl Capability {
             | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove"
             | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove"
             | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list"
-            | "secrets.set" | "secrets.remove" | "secrets.release" | "space.list" | "space.clear"
+            | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -853,7 +853,9 @@ impl Capability {
             | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
                 crate::desk::settings(method, params).map_err(invalid)
             }
-            "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" => crate::secrets::serve(method, params).map_err(invalid),
+            "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" => {
+                crate::secrets::serve(method, params).map_err(invalid)
+            }
             "space.list" => crate::space::list().map_err(|message| (protocol::INTERNAL_ERROR, message)),
             "space.clear" => crate::space::clear(params["id"].as_str().unwrap_or("")).map_err(invalid),
             "defs.list" => Ok(crate::defs::list()),

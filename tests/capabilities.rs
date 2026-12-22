@@ -1102,6 +1102,41 @@ fn secrets_are_asked_for_and_travel_by_name() {
 }
 
 #[test]
+fn old_talks_are_swept() {
+    let (work, home) = scratch("sweep");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e74";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "先聊一句");
+    // 会自动收之前存下的那种：存档里直接有明文
+    let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let projects = std::fs::read_dir(home.join("projects")).unwrap().flatten().map(|one| one.path());
+    let file = projects.map(|one| one.join("sessions").join(format!("{id}.jsonl"))).find(|path| path.exists()).unwrap();
+    let line = json!({ "type": "message", "message": { "role": "user", "content": format!("用 {token} 推") } });
+    std::fs::write(&file, format!("{}{line}\n", std::fs::read_to_string(&file).unwrap())).unwrap();
+    let seen = desk.ask("secrets.scan", json!({})).unwrap();
+    assert!(!seen.to_string().contains(&token), "{seen}");
+    let one = &seen["found"][0];
+    assert_eq!((&one["name"], &one["sure"], &one["title"]), (&json!("GITHUB_TOKEN"), &json!(true), &json!("先聊一句")));
+    let done = desk.ask("secrets.sweep", json!({ "ids": [one["id"]] })).unwrap();
+    assert_eq!(done, json!({ "secrets": 1, "talks": 1, "busy": 0, "failed": [] }));
+    assert_eq!(desk.ask("secrets.scan", json!({})).unwrap(), json!({ "found": [] }));
+    // 接着聊：交给模型的、存下的都是名字，用的时候换得回去
+    desk.say(id, r#"调用工具 write_file 参数 {"path":"t.txt","content":"${secret:GITHUB_TOKEN}"}"#);
+    assert_eq!(std::fs::read_to_string(work.join("t.txt")).unwrap(), token);
+    let all = std::fs::read_to_string(&log).unwrap() + &std::fs::read_to_string(&file).unwrap();
+    assert!(!all.contains(&token) && all.contains("用 ${secret:GITHUB_TOKEN} 推"), "明文漏出去了");
+    let list = desk.ask("secrets.list", json!({})).unwrap();
+    assert_eq!(list["secrets"][0]["from"], "以前的对话记录");
+    // 认错了：说不是密钥，以后也不列
+    desk.ask("secrets.release", json!({ "name": "GITHUB_TOKEN" })).unwrap();
+    std::fs::write(&file, format!("{}{line}\n", std::fs::read_to_string(&file).unwrap())).unwrap();
+    assert_eq!(desk.ask("secrets.scan", json!({})).unwrap(), json!({ "found": [] }));
+}
+
+#[test]
 fn pasted_secrets_are_put_away() {
     let (work, home) = scratch("paste");
     let log = home.join("requests.jsonl");
