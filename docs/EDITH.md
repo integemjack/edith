@@ -156,7 +156,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   `engines` 里还能列几个（格式同 Friday 的 EngineConfig：`id`、`title`、`baseURL`、`model`、`apiKeySecret`、`supportsVision`、`thinking`、`extraBody`……），
   密钥按名字在 `secrets.json`（`{名字: 值}`，只有自己能读；没有看同名的环境变量）。`defaultEngine` 选默认用哪个；`sense` 带 `engine` 的那一轮用那个，
   它派的子 Agent 跟着用。智能体缺密钥时用 `request_secret` 要（界面能填的才有），之后只写 `${secret:名字}`：跑工具时换成值，
-  结果里的值换回名字；`mcp.json` 里也认这个写法。用户在对话里贴出来的还不会自动收进库（Friday 会）。Friday 的模型菜单、设置 › 服务与密钥经 edith-friday 读写的就是这几样。
+  结果里的值换回名字；`mcp.json` 里也认这个写法。用户在对话里贴出来的、工具结果里出现的也自动收进库、换成名字（以前存下的对话不回头扫）。Friday 的模型菜单、设置 › 服务与密钥经 edith-friday 读写的就是这几样。
 - **思考档位**：`sense` 带 `thinking`（off / low / medium / high / ultra）的那一轮按它开关、分档（这个模型能调的才管用）；不带照 `enableThinking`。
 - **图片**：`sense` 带 `images`（这台上的路径），模型能看图（`supportsVision`）时随这段话给它；历史里只记 `file://路径`，发请求时才读成 base64（存档不变大），
   看不了图的换成写着路径的一句话（模型能照路径调 analyze_image）。
@@ -225,7 +225,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 | 文件 | 内容 |
 |---|---|
 | `config.json` | 模型（顶层的、`engines`、`defaultEngine`）；`searxng`（可选，搜网页用自己的 SearXNG）；`permissions`（审批：mode、allow、deny、additionalDirectories）；`systemPrompt`、`disabledTools`、`defaultPermissionMode` |
-| `secrets.json` | 密钥库：`engines` 按名字引用的密钥（只有自己能读） |
+| `secrets.json` | 密钥库：`engines` 按名字引用的密钥（只有自己能读）；`secrets-meta.json` 记哪些是自动收进来的、哪些说了不是密钥 |
 | `memory.json` | 记忆库 |
 | `friday.json` | edith-friday 网关自己记的：置顶、草稿、每段会话选的档位、分出去的各支、最近一轮怎么结束的（edith.tools 的 docs/FRIDAY.md） |
 | `trust.json` | 信任了哪些目录的项目 / 本地配置（按内容哈希） |

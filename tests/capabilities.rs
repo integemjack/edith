@@ -1094,6 +1094,47 @@ fn secrets_are_asked_for_and_travel_by_name() {
 }
 
 #[test]
+fn pasted_secrets_are_put_away() {
+    let (work, home) = scratch("paste");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e73";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    // 话里贴的：收进库、告诉界面叫什么，事件、存档、交给模型的都是名字
+    let pasted = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    let said = json!({ "text": format!("只聊天，用 {pasted}"), "kind": "user", "session": id });
+    assert_eq!(desk.ask("sense", said).unwrap()["secrets"], json!(["GITHUB_TOKEN"]));
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    if !desk.events.iter().any(done) {
+        desk.until("做完", done);
+    }
+    let started = desk.events.iter().find(|message| message["params"]["type"] == "turn.started").unwrap();
+    assert_eq!(started["params"]["data"]["text"], "只聊天，用 ${secret:GITHUB_TOKEN}");
+    desk.events.clear();
+    assert!(std::fs::read_to_string(&log).unwrap().contains("## 密钥"), "没告诉模型怎么用");
+    // 工具结果里冒出来的也收；同一个还用原来的名字
+    std::fs::write(work.join("env.txt"), format!("GH={pasted}\nDB_PASSWORD=Tr0ub4dor-9x\n")).unwrap();
+    let answer = desk.say(id, r#"调用工具 read_file 参数 {"path":"env.txt"}"#)["answer"].to_string();
+    assert!(answer.contains("GH=${secret:GITHUB_TOKEN}") && answer.contains("DB_PASSWORD=${secret:DB_PASSWORD}"), "{answer}");
+    let all = std::fs::read_to_string(&log).unwrap() + &desk.ask("sessions.get", json!({ "id": id })).unwrap().to_string();
+    assert!(!all.contains(pasted) && !all.contains("Tr0ub4dor"), "明文漏出去了");
+    let list = desk.ask("secrets.list", json!({})).unwrap();
+    let from: Vec<(&str, &str)> =
+        list["secrets"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["from"].as_str().unwrap())).collect();
+    assert_eq!(from, [("DB_PASSWORD", "工具 read_file 的结果"), ("GITHUB_TOKEN", "你在对话里发的消息")]);
+    // 说了不是密钥：以后不收；写着名字的照样换得回去
+    desk.ask("secrets.release", json!({ "name": "DB_PASSWORD" })).unwrap();
+    let answer = desk.say(id, r#"调用工具 read_file 参数 {"path":"env.txt"}"#)["answer"].to_string();
+    assert!(answer.contains("DB_PASSWORD=Tr0ub4dor-9x"), "{answer}");
+    desk.say(id, r#"调用工具 write_file 参数 {"path":"out.txt","content":"${secret:DB_PASSWORD} ${secret:GITHUB_TOKEN}"}"#);
+    assert_eq!(std::fs::read_to_string(work.join("out.txt")).unwrap(), format!("Tr0ub4dor-9x {pasted}"));
+    // 自己再存一遍：不再算自动收进来的
+    desk.ask("secrets.set", json!({ "name": "GITHUB_TOKEN", "value": pasted })).unwrap();
+    assert_eq!(desk.ask("secrets.list", json!({})).unwrap(), json!({ "secrets": [{ "name": "GITHUB_TOKEN", "users": [] }] }));
+}
+
+#[test]
 fn slash_commands_and_files_from_the_desktop() {
     let (work, home) = scratch("slash");
     let log = home.join("requests.jsonl");

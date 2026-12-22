@@ -581,7 +581,7 @@ fn work(options: Options) -> Result<(), String> {
         if approves {
             read_approvals();
         }
-        mind::submit(&session.id, &task, Origin::terminal(), Urgency::Queue, None)?;
+        mind::submit(&session.id, &secrets::take(&task, secrets::SAID).0, Origin::terminal(), Urgency::Queue, None)?;
         // 干完（中途能力补充、排着的也干完）再退出
         std::thread::sleep(std::time::Duration::from_millis(50));
         mind::wait_idle(&session.id);
@@ -610,7 +610,7 @@ fn work(options: Options) -> Result<(), String> {
                 break;
             }
             let urgency = if mind::working(&session.id).is_some() { Urgency::Interject } else { Urgency::Queue };
-            match mind::submit(&session.id, line.trim(), Origin::terminal(), urgency, None) {
+            match mind::submit(&session.id, &secrets::take(line.trim(), secrets::SAID).0, Origin::terminal(), urgency, None) {
                 Ok((mind::Disposition::Interjected, _)) => eprintln!("\x1b[2m（补充进了正在做的这一轮）\x1b[0m"),
                 Ok(_) => {}
                 Err(message) => eprintln!("\x1b[31m{message}\x1b[0m"),

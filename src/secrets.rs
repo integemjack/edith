@@ -1,14 +1,16 @@
 //! 密钥只以名字流转（同 Friday 的 SecretStore）：值只在 `~/.edith/secrets.json`，模型、存档里一律是 `${secret:名字}`。
 //! - 智能体缺密钥时用 request_secret 向用户要：用户在界面里填，值直接进密钥库，模型只知道存好了；
-//! - 跑工具前名字换成值（fill），结果里出现的值再换回名字（mask）；
-//! - 界面能列出名字、存、删（secrets.*），值从不回出去。
+//! - 用户在话里贴出来的、工具结果里出现的，认出来就收进库、换成名字（take；规则在 friday-core 的 secret_guard）；
+//! - 跑工具前名字换成值（fill）；
+//! - 界面能列出名字、存、删、说「不是密钥」（secrets.*），值从不回出去。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use friday_core::secret_guard::{is_valid_name, reference, shared};
+use friday_core::secret_guard::{is_valid_name, reference};
+use friday_core::secret_store::Vault;
 use serde_json::{Map, Value, json};
 
 use crate::brain::Context;
@@ -16,6 +18,8 @@ use crate::home;
 use crate::tools::Outcome;
 
 pub const NAME: &str = "request_secret";
+/// 用户话里贴出来的，来源这么记（同 Friday）
+pub const SAID: &str = "你在对话里发的消息";
 
 pub fn spec() -> Value {
     let text = json!({ "type": "string", "description": "" });
@@ -23,52 +27,63 @@ pub fn spec() -> Value {
     friday_core::tool_defs::make_spec(NAME, "", &parameters, &Default::default(), None)
 }
 
-/// 密钥库里的（空的不算）。顺手把值交给核心去认（变了才交）
-fn all() -> HashMap<String, String> {
-    static GIVEN: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
-    let stored = home::read_json(&home::secrets_path()).unwrap_or_default();
-    let values: HashMap<String, String> = stored
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, value)| Some((name.clone(), value.as_str().filter(|value| !value.trim().is_empty())?.to_string())))
-        .collect();
-    let mut given = GIVEN.lock().unwrap();
-    if *given != values {
-        shared().update(&values, HashSet::new(), &HashMap::new());
-        given.clone_from(&values);
-    }
-    values
+/// 改密钥库的一次一个（读、改、写是一段）
+static ONE: Mutex<()> = Mutex::new(());
+
+/// 密钥库（和 Friday 同一套：secrets.json 是值，secrets-meta.json 记哪些是自动收进来的、哪些说了不是密钥）。
+/// 每次现读：网关、别的目录的大脑也在写。顺手把值交给核心去认
+fn vault() -> Vault {
+    let vault = Vault::load(&home::dir());
+    vault.publish();
+    vault
 }
 
 pub fn has(name: &str) -> bool {
-    all().contains_key(name)
+    vault().get(name).is_some_and(|value| !value.trim().is_empty())
 }
 
-/// 结果里出现的密钥换回名字（8 个字以上的才认，免得把正文里的短串换掉）
-pub fn mask(text: &str) -> String {
-    all();
-    shared().mask(text)
+/// 名字换成值；说了「不是密钥」的，名字照样换得回去
+pub fn value(name: &str) -> Option<String> {
+    Some(vault().substitute(&reference(name))).filter(|value| *value != reference(name))
+}
+
+/// 用户的话、工具的结果进来时：认出来的密钥收进库，连同库里已有的一起换成名字。返回换过的、新收了哪几个
+pub fn take(text: &str, source: &str) -> (String, Vec<String>) {
+    let _one = ONE.lock().unwrap();
+    let path = home::secrets_path();
+    if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
+        return (text.to_string(), Vec::new()); // 读不懂的不去盖它
+    }
+    let mut vault = vault();
+    let before = vault.names();
+    let (text, _) = vault.protect(text, source);
+    let new = vault.names().into_iter().filter(|name| !before.contains(name)).collect();
+    (text, new)
+}
+
+/// 用户自己给的：以前自动收进来的、说过不是密钥的同名记录作废
+fn store(name: &str, value: &str) -> Result<(), String> {
+    let _one = ONE.lock().unwrap();
+    crate::desk::store_secret(name, value)?;
+    vault().set(name, value);
+    Ok(())
 }
 
 /// 工具的参数里写的 `${secret:名字}` 换成值；库里没有的原样留着
 pub fn fill(arguments: &Map<String, Value>) -> Map<String, Value> {
-    if !Value::Object(arguments.clone()).to_string().contains("${secret:") {
+    let given = Value::Object(arguments.clone());
+    if !given.to_string().contains("${secret:") {
         return arguments.clone();
     }
-    let known = all();
-    arguments.iter().map(|(key, value)| (key.clone(), filled(value, &known))).collect()
+    match vault().substitute_json(given) {
+        Value::Object(filled) => filled,
+        _ => arguments.clone(),
+    }
 }
 
-fn filled(value: &Value, known: &HashMap<String, String>) -> Value {
-    match value {
-        Value::String(text) if text.contains("${secret:") => {
-            json!(known.iter().fold(text.clone(), |text, (name, value)| text.replace(&reference(name), value)))
-        }
-        Value::Array(items) => Value::Array(items.iter().map(|item| filled(item, known)).collect()),
-        Value::Object(object) => Value::Object(object.iter().map(|(key, value)| (key.clone(), filled(value, known))).collect()),
-        other => other.clone(),
-    }
+/// 告诉模型密钥怎么写（主智能体、子智能体的系统提示都带）
+pub fn prompt() -> String {
+    friday_core::prompts::text("edith.secrets", &Default::default(), None)
 }
 
 /// 智能体要一个密钥：有就直接说有；没有请用户填，填了存好
@@ -101,7 +116,7 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
             if value.is_empty() {
                 return done(false, format!("用户没给密钥 {name}。换不需要它的做法；做不到就在回复里说清楚缺什么，不要再要一遍。"));
             }
-            return match crate::desk::store_secret(&name, value) {
+            return match store(&name, value) {
                 Ok(()) => done(true, format!("密钥 {name} 已经存好。{how}")),
                 Err(problem) => done(false, format!("密钥没存上：{problem}")),
             };
@@ -137,21 +152,34 @@ fn users(name: &str, config: &Value, servers: &Value, providers: &Value) -> Vec<
     found
 }
 
-/// 界面用的：secrets.list / set / remove
+/// 界面用的：secrets.list / set / remove / release
 pub fn serve(method: &str, params: &Value) -> Result<Value, String> {
     let read = |file: &str| home::read_json(&home::dir().join(file)).unwrap_or_default();
     if method == "secrets.list" {
-        let mut names: Vec<String> = all().into_keys().collect();
-        names.sort();
+        let vault = vault();
         let (config, servers, providers) = (read("config.json"), read("mcp.json"), read("friday/capabilities.json"));
-        let list: Vec<Value> =
-            names.iter().map(|name| json!({ "name": name, "users": users(name, &config, &servers, &providers) })).collect();
+        let list: Vec<Value> = vault
+            .names()
+            .iter()
+            .map(|name| {
+                let mut one = json!({ "name": name, "users": users(name, &config, &servers, &providers) });
+                if let Some(auto) = vault.auto().get(name) {
+                    one["from"] = json!(auto.source);
+                    one["at"] = json!(auto.added_at.timestamp_millis());
+                }
+                one
+            })
+            .collect();
         return Ok(json!({ "secrets": list }));
     }
     let name = params["name"].as_str().unwrap_or("").trim().to_string();
     if method == "secrets.remove" {
         crate::desk::drop_secret(&name)?;
         return Ok(json!({}));
+    }
+    if method == "secrets.release" {
+        let _one = ONE.lock().unwrap();
+        return if vault().mark_not_secret(&name) { Ok(json!({})) } else { Err("没有这个密钥".into()) };
     }
     let name = name.to_uppercase();
     if !is_valid_name(&name) {
@@ -161,21 +189,13 @@ pub fn serve(method: &str, params: &Value) -> Result<Value, String> {
     if value.is_empty() {
         return Err("还没填密钥".into());
     }
-    crate::desk::store_secret(&name, value)?;
+    store(&name, value)?;
     Ok(json!({}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_go_out_and_values_come_back() {
-        let known = HashMap::from([("GH".to_string(), "ghp_12345678".to_string())]);
-        let before = json!({ "command": "curl -H 'Bearer ${secret:GH}' ${secret:NOPE}", "list": ["${secret:GH}", 1] });
-        let after = filled(&before, &known);
-        assert_eq!(after, json!({ "command": "curl -H 'Bearer ghp_12345678' ${secret:NOPE}", "list": ["ghp_12345678", 1] }));
-    }
 
     #[test]
     fn who_uses_a_secret() {

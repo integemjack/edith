@@ -835,7 +835,7 @@ impl Capability {
             | "files.get" | "files.find" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check"
             | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list"
             | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set"
-            | "secrets.remove"
+            | "secrets.remove" | "secrets.release"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -853,7 +853,7 @@ impl Capability {
             | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
                 crate::desk::settings(method, params).map_err(invalid)
             }
-            "secrets.list" | "secrets.set" | "secrets.remove" => crate::secrets::serve(method, params).map_err(invalid),
+            "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" => crate::secrets::serve(method, params).map_err(invalid),
             "defs.list" => Ok(crate::defs::list()),
             "defs.get" => crate::defs::get(params).map_err(invalid),
             "defs.save" => crate::defs::save(params).map(|_| json!({})).map_err(invalid),
@@ -1184,7 +1184,7 @@ impl Capability {
     }
 
     /// sense / ask 的共同部分：会话、急缓、文字
-    fn prepare(&self, params: &Value) -> Result<(String, String, Urgency), Failure> {
+    fn prepare(&self, params: &Value) -> Result<(String, String, Urgency, Vec<String>), Failure> {
         home::Model::load().map_err(|message| (protocol::NO_MODEL, message))?;
         let text = params
             .get("text")
@@ -1226,17 +1226,23 @@ impl Capability {
             }
             Some(id) => Session::find(id).map(|session| session.id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?,
         };
-        Ok((session, text.to_string(), urgency))
+        let (text, kept) = crate::secrets::take(text, crate::secrets::SAID);
+        Ok((session, text, urgency, kept))
     }
 
     fn sense(&self, params: &Value) -> Result<Value, Failure> {
-        let (session, text, urgency) = self.prepare(params)?;
+        let (session, text, urgency, kept) = self.prepare(params)?;
         let (disposition, turn) = mind::submit(&session, &text, self.origin(params), urgency, None).map_err(submit_failure)?;
-        Ok(json!({ "session": session, "disposition": disposition.name(), "turn": turn }))
+        let mut reply = json!({ "session": session, "disposition": disposition.name(), "turn": turn });
+        // 话里贴着密钥：收进密钥库了，告诉界面叫什么
+        if !kept.is_empty() {
+            reply["secrets"] = json!(kept);
+        }
+        Ok(reply)
     }
 
     fn ask(&self, params: &Value) -> Result<Value, Failure> {
-        let (session, text, urgency) = self.prepare(params)?;
+        let (session, text, urgency, _) = self.prepare(params)?;
         if urgency == Urgency::Note {
             return Err(invalid("ask 要等回答：urgency 不能是 note（只记下用 sense）"));
         }

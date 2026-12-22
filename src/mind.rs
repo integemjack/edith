@@ -507,7 +507,10 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
     let mut prefs = input.origin.prefs.clone();
     let expanded = if input.origin.commands && !input.interjected {
-        crate::commands::expand(&input.text, &cwd, prefs.mode.as_deref(), cancel)
+        crate::commands::expand(&input.text, &cwd, prefs.mode.as_deref(), cancel).map(|mut command| {
+            command.text = crate::secrets::take(&command.text, "命令里带的内容").0;
+            command
+        })
     } else {
         None
     };

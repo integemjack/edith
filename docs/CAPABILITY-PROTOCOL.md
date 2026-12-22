@@ -265,8 +265,9 @@ EDITH                                  能力
 | `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
 | `defs.list` / `defs.get` | `{}` / `{kind, name}` | 现成的子智能体和命令：`{agents, commands}`，每个 `{name, description, source, file, fixed}`（fixed：插件带的，只能看）；get 另有 `tools`、`hint`、`body` |
 | `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent` 或 `command`；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
-| `secrets.list` | `{}` | `{secrets: [{name, users}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务） |
+| `secrets.list` | `{}` | `{secrets: [{name, users, from?, at?}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务）；自动收进来的带 `from`（从哪来）、`at`（Unix 毫秒） |
 | `secrets.set` / `secrets.remove` | `{name, value}` / `{name}` | 存一个（同名的换掉；名字用大写字母、数字、下划线）、删一个 |
+| `secrets.release` | `{name}` | 自动收错了、不是密钥：移出去，以后不再收这个值；对话里已经写成名字的照样换得回去 |
 | `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
 | `import.list` | `{}` | 这台上 Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`。只看不动；MCP 服务的环境变量、请求头不给出来 |
 | `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的要点名才换） |
@@ -431,7 +432,8 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 ```
 
 界面把输入遮住，回话 `{"value": "…"}`，空的 = 不给。值直接进密钥库（`secrets.json`），模型只知道存好了；库里已有的不问，等着时别处给了（另一段会话、`secrets.set`）就不等了。
-模型写 `${secret:名字}`：跑工具的那一刻换成值，工具结果里出现的值（8 个字以上的）再换回名字；派给子智能体的话、`create_*` 建的脚本里留着名字。
+用户话里贴着的（`sense` / `ask` 的 `text`）、工具结果里出现的，认出来也收进库、换成名字（规则在 friday-core 的 `secret_guard`，同 Friday）；`sense` 收了新的，回话多带
+`secrets: [名字]`。模型写 `${secret:名字}`：跑工具的那一刻换成值，结果里库里有的值（8 个字以上的）换回名字；派给子智能体的话、`create_*` 建的脚本里留着名字。
 
 ### 6.6 `model.endpoint`（请求）
 

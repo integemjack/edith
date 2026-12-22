@@ -284,7 +284,11 @@ fn expand(text: &str) -> String {
     VARIABLE
         .replace_all(text, |captures: &regex::Captures| {
             let name = &captures[2];
-            let found = if captures.get(1).is_some() { crate::home::secret(name) } else { std::env::var(name).ok() };
+            let found = if captures.get(1).is_some() {
+                crate::home::secret(name).or_else(|| crate::secrets::value(name))
+            } else {
+                std::env::var(name).ok()
+            };
             found.filter(|value| !value.is_empty()).unwrap_or_else(|| captures.get(3).map_or("", |m| m.as_str()).to_string())
         })
         .into_owned()

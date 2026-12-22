@@ -233,11 +233,18 @@ pub fn instructions(cwd: &Path) -> String {
 fn on_demand(context: &Context) -> String {
     // 能派子智能体的才列现成的子智能体
     let agents = if crate::team::available(context).contains(&"delegate_task") { crate::subagents::prompt() } else { String::new() };
-    [crate::deferred::prompt(context), agents, crate::skills::prompt(), crate::memory::prompt(), crate::home::extra_prompt()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    [
+        crate::deferred::prompt(context),
+        agents,
+        crate::skills::prompt(),
+        crate::memory::prompt(),
+        crate::secrets::prompt(),
+        crate::home::extra_prompt(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 /// 给模型的工具（只给这一轮许可的）：一直给的（自带的、delegate_task、load_tools、有技能时 use_skill）+ 历史里取回过的按需工具
@@ -427,7 +434,7 @@ fn run_tool(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, 
         Err(text) => return refused(text),
     };
     ran.outcome = dispatch(call, name, &canonical, arguments, cwd, cancel, context, private_ok);
-    ran.outcome.text = crate::secrets::mask(&ran.outcome.text);
+    ran.outcome.text = crate::secrets::take(&ran.outcome.text, &format!("工具 {name} 的结果")).0;
     ran
 }
 
