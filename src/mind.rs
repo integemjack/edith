@@ -496,6 +496,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let written = std::sync::atomic::AtomicUsize::new(0);
     let began = now_ms();
     let steps: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    let stats: Mutex<Option<Value>> = Mutex::new(None);
     let mut on_event = |event: Event| {
         recorder.lock().unwrap().on(&event);
         step(&mut steps.lock().unwrap(), &event);
@@ -517,6 +518,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
                     }));
                 }
             }
+            Event::Stats(last) => *stats.lock().unwrap() = Some(last.clone()),
             _ => {}
         }
         let (kind, data) = event_json(&event);
@@ -602,10 +604,13 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if turn.stopped || turn.error.is_some() {
         steps.push(json!({ "type": "end", "at": now_ms(), "stopped": turn.stopped, "error": turn.error }));
     }
-    if !steps.is_empty()
-        && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
-    {
-        answer[STEPS] = json!(steps);
+    if let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant") {
+        if !steps.is_empty() {
+            answer[STEPS] = json!(steps);
+        }
+        if let Some(stats) = stats.lock().unwrap().take() {
+            answer[STATS] = stats;
+        }
     }
     let start = session.history.len();
     session.history.extend(appended);
@@ -624,6 +629,8 @@ pub const EXTERNAL_TOOLS: &str = "x_edith_tools";
 pub const AT: &str = "x_edith_at";
 /// 一轮最后那条回答上记的每一步：[{type: text / thinking / tool / end, at, ms, call?, ok?, lines?, stopped?, error?}]
 pub const STEPS: &str = "x_edith_steps";
+/// 同一条回答上记的最后一次请求的用量（stats 事件的内容）：重新打开会话时界面还看得到上下文用了多少
+pub const STATS: &str = "x_edith_stats";
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

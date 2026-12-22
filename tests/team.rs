@@ -91,7 +91,10 @@ fn delegated_work_comes_back_for_review() {
     // 主智能体的每一步记在这一轮最后那条回答上（发给模型前去掉）
     let sessions = std::fs::read_dir(common::project_dir(&home, &work).join("sessions")).unwrap();
     let saved: String = sessions.flatten().map(|file| std::fs::read_to_string(file.path()).unwrap()).collect();
-    assert!(saved.contains("\"x_edith_steps\"") && saved.contains("\"x_edith_at\""), "{saved}");
+    assert!(
+        ["\"x_edith_steps\"", "\"x_edith_at\"", "\"x_edith_stats\"", "\"contextParts\""].iter().all(|key| saved.contains(key)),
+        "{saved}"
+    );
     assert!(!log.contains("x_edith"), "{log}");
 }
 
