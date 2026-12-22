@@ -871,10 +871,10 @@ impl Desk {
             }
         });
         let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
-        let hello = desk.until(|message| message["method"] == "initialize");
+        let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
         let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true });
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
-        desk.until(|message| message["method"] == "initialized");
+        desk.until("握完手", |message| message["method"] == "initialized");
         desk
     }
 
@@ -883,9 +883,13 @@ impl Desk {
         self.writer.flush().unwrap();
     }
 
-    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+    /// 等到想要的那条。大脑自己起不来的时限是 30 秒：多等一会儿，好让它把原因说出来
+    fn until(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         loop {
-            let message = self.messages.recv_timeout(Duration::from_secs(30)).expect("等不到大脑的话");
+            let message = match self.messages.recv_timeout(Duration::from_secs(90)) {
+                Ok(message) => message,
+                Err(error) => panic!("等不到大脑{what}（{error}）；之前说的：{:?}", self.events),
+            };
             if wanted(&message) {
                 return message;
             }
@@ -897,7 +901,7 @@ impl Desk {
         self.next += 1;
         let id = self.next;
         self.write(request(id, method, params));
-        let answer = self.until(|message| message["id"] == id && message.get("method").is_none());
+        let answer = self.until(&format!("回 {method}"), |message| message["id"] == id && message.get("method").is_none());
         answer.get("result").cloned().ok_or_else(|| answer["error"].clone())
     }
 
@@ -908,7 +912,7 @@ impl Desk {
         let early = self.events.iter().position(done);
         let event = match early {
             Some(at) => self.events.remove(at),
-            None => self.until(done),
+            None => self.until("做完这一轮", done),
         };
         event["params"]["data"].clone()
     }
