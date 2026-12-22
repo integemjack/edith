@@ -183,11 +183,17 @@ pub struct Envelope {
     /// turn.started / text / thinking / tool / result / stats / notice / done
     pub kind: &'static str,
     pub data: Value,
+    /// 这一轮里的第几件（半路连上来的按它接上，见 LIVE）；不记着的那几种是 0
+    pub n: u64,
 }
 
 impl Envelope {
     pub fn to_json(&self) -> Value {
-        json!({ "session": self.session, "turn": self.turn, "type": self.kind, "at": now_ms(), "data": self.data })
+        let mut value = json!({ "session": self.session, "turn": self.turn, "type": self.kind, "at": now_ms(), "data": self.data });
+        if self.n > 0 {
+            value["n"] = json!(self.n);
+        }
+        value
     }
 }
 
@@ -247,8 +253,55 @@ pub fn unlisten(id: u64) {
     LISTENERS.write().unwrap().retain(|(existing, _)| *existing != id);
 }
 
+/// 正在干的一轮到现在的事件：半路连上来、半路打开的界面拿它补上前面的（sessions.get 的 live）
+struct Live {
+    turn: String,
+    n: u64,
+    events: Vec<Value>,
+}
+
+static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记下一件，回它是第几件。一块块的字合成一段（`until`：最后一块什么时候到的）
+fn remember(session: &str, turn: &str, kind: &str, data: &Value) -> u64 {
+    let mut all = LIVE.lock().unwrap();
+    if kind == "turn.started" {
+        all.insert(session.to_string(), Live { turn: turn.to_string(), n: 0, events: Vec::new() });
+    }
+    // 动作进度、子智能体的说明不留：很多，过后也没用
+    let kept = match kind {
+        "turn.started" | "input" | "text" | "thinking" | "tool" | "result" | "external" => true,
+        "notice" => data["call"].is_null() && data["agent"].is_null(),
+        _ => false,
+    };
+    let Some(live) = all.get_mut(session).filter(|live| kept && live.turn == turn) else { return 0 };
+    live.n += 1;
+    let at = now_ms();
+    if matches!(kind, "text" | "thinking")
+        && let Some(last) = live.events.last_mut().filter(|last| last["type"] == kind)
+        && let Value::String(text) = &mut last["data"]["text"]
+    {
+        text.push_str(data["text"].as_str().unwrap_or(""));
+        last["until"] = json!(at);
+    } else {
+        live.events.push(json!({ "type": kind, "at": at, "data": data }));
+    }
+    live.n
+}
+
+/// 正在干的一轮到现在的事件（轮, {n, events}）；这一轮要存进历史了就没有
+pub fn live(session: &str) -> Option<(String, Value)> {
+    LIVE.lock().unwrap().get(session).map(|live| (live.turn.clone(), json!({ "n": live.n, "events": live.events })))
+}
+
+/// 要存进历史了：先丢掉，历史和它不会同时有这一轮
+fn forget(session: &str) {
+    LIVE.lock().unwrap().remove(session);
+}
+
 pub fn emit(session: &str, turn: &str, kind: &'static str, data: Value) {
-    let envelope = Envelope { session: session.to_string(), turn: turn.to_string(), kind, data };
+    let n = remember(session, turn, kind, &data);
+    let envelope = Envelope { session: session.to_string(), turn: turn.to_string(), kind, data, n };
     // 先把收听者拿出来再调，调的时候不拿着锁（收听者里登记 / 退订也不会死锁）
     let listeners: Vec<Listener> = LISTENERS.read().unwrap().iter().map(|(_, listener)| listener.clone()).collect();
     for listener in listeners {
@@ -404,6 +457,7 @@ fn work(session_id: String, first: Input) {
         let turn = input.turn.clone();
         emit(&session_id, &turn, "turn.started", json!({ "text": input.text, "origin": input.origin.to_json() }));
         let done = run_turn(&session_id, &input, &cancel);
+        forget(&session_id);
         emit(&session_id, &turn, "done", done);
         // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的
         let mut sessions = SESSIONS.lock().unwrap();
@@ -640,6 +694,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         sessions.get_mut(session_id).map(|state| std::mem::take(&mut state.notes)).unwrap_or_default()
     };
     session.history.extend(notes.into_iter().map(|note| json!({ "role": "user", "content": note })));
+    forget(session_id);
     let saved = session.save().err();
     json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start })
 }

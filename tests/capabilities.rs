@@ -1006,10 +1006,19 @@ fn questions_are_answered_on_the_desktop() {
     let same =
         early.map(|at| other.events.remove(at)).unwrap_or_else(|| other.until("也来问", |message| message["method"] == "question"));
     assert_eq!(same["params"], question["params"]);
+    // 半路来的补得上前面：说的那句、正在等的那次调用；没要就不带
+    let got = other.ask("sessions.get", json!({ "id": id, "live": true })).unwrap();
+    let kinds: Vec<&str> = got["live"]["events"].as_array().unwrap().iter().filter_map(|event| event["type"].as_str()).collect();
+    assert_eq!((kinds.first(), kinds.last()), (Some(&"turn.started"), Some(&"tool")), "{got}");
+    assert_eq!((&got["live"]["turn"], got["live"]["n"].as_u64()), (&got["working"], Some(kinds.len() as u64)), "{got}");
+    assert_eq!(got["live"]["events"][0]["data"]["text"], text);
+    assert!(other.ask("sessions.get", json!({ "id": id })).unwrap().get("live").is_none());
     other.write(json!({ "jsonrpc": "2.0", "id": same["id"], "result": { "answers": ["卡片"] } }));
     desk.until("第一个收掉", |message| message["method"] == "question.cancel" && message["params"]["session"] == id);
     let answer = desk.until("做完", done)["params"]["data"]["answer"].to_string();
     assert!(answer.contains("哪种样式 → 卡片"), "{answer}");
+    let got = other.ask("sessions.get", json!({ "id": id, "live": true })).unwrap();
+    assert!(got.get("live").is_none(), "做完了还带着：{got}");
     drop(other);
     // 不点，另外说一句：收掉题，照那句接着做
     asked(&mut desk);

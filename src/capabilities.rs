@@ -1005,9 +1005,27 @@ impl Capability {
             }
             "sessions.get" => {
                 let id = params.get("id").and_then(Value::as_str).ok_or_else(|| invalid("要给 id"))?;
-                let session =
-                    Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
+                let find =
+                    || Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")));
+                let mut session = find()?;
+                // 正在干的那一轮到现在的：读历史的前后是同一轮，才不会两边都有、两边都没有
+                let mut live = None;
+                if params["live"] == true {
+                    let turn = |live: &Option<(String, Value)>| live.as_ref().map(|live| live.0.clone());
+                    for _ in 0..5 {
+                        let before = mind::live(&session.id);
+                        session = find()?;
+                        live = mind::live(&session.id);
+                        if turn(&before) == turn(&live) {
+                            break;
+                        }
+                    }
+                }
                 let mut value = session.to_json();
+                if let Some((turn, mut events)) = live {
+                    events["turn"] = json!(turn);
+                    value["live"] = events;
+                }
                 // 只要一段（长会话先看最近的，往上翻再要）：带上从第几条开始、一共几条
                 let number = |key: &str| params.get(key).and_then(Value::as_u64).map(|number| number as usize);
                 let (from, before, limit) = (number("from"), number("before"), number("limit"));

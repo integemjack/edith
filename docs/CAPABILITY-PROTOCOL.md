@@ -233,7 +233,7 @@ EDITH                                  能力
 |---|---|---|
 | `sessions.list` | 无 | `[{id, title, cwd, created, updated, working, turn?, queue?}]`，新的在前；在干活的带 `turn: {id, text}`（哪一轮、交来的原话，后连上来的界面据此接着显示），排着的带 `queue: [{turn, text}]` |
 | `sessions.create` | `{cwd?, focus?, id?, instructions?, owner?}` | 新会话 `{id, title, cwd, created, updated, owner?}`；`cwd` 默认焦点会话的工作目录（没有焦点用大脑的工作目录）；`focus: true` 顺便设成焦点；`id`：用这个 UUID（客户端先定好 id 再建，比如 Friday 的网关），这个 id 已经有了就回那段会话。全权的连接还能给：`instructions`——这段会话专用的系统提示，接在主智能体的后面（子智能体不带；存在会话里；这个 id 已经有了、给的又和存着的不一样时换成新的，下一轮起用它——Friday 助手的人设改了这样跟上）；`owner`——「#」开头的名下（如 `#assistant`），Friday 的会话列表不列（同分出去的另一支 `#branch`） |
-| `sessions.get` | `{id, from?, before?, limit?}` | 会话全文：上面的字段 + `history`（OpenAI 格式的历史）+ `working`（在干的那一轮的 id 或 `null`）+ `focus`。给了后三个里的任何一个就只回历史的一段，多回 `from`（从第几条开始）、`total`（一共几条）：`before` 之前的最后 `limit` 条，往前凑到一轮的开头（一轮不拆开，所以可能多给）；给了 `from` 就从那条起，不凑 |
+| `sessions.get` | `{id, from?, before?, limit?, live?}` | 会话全文：上面的字段 + `history`（OpenAI 格式的历史）+ `working`（在干的那一轮的 id 或 `null`）+ `focus`。给了后三个里的任何一个就只回历史的一段，多回 `from`（从第几条开始）、`total`（一共几条）：`before` 之前的最后 `limit` 条，往前凑到一轮的开头（一轮不拆开，所以可能多给）；给了 `from` 就从那条起，不凑。`live: true`：正在干着的话多回 `live: {turn, n, events}`——这一轮到现在的事件（`{type, at, data}`，连着的 `text` / `thinking` 合成一段、`until` 是最后一块到的时候），半路打开的界面照事件的顺序过一遍就补上了；之后来的事件带着 `n`，小于等于这里的 `n` 的已经在里面 |
 | `sessions.focus` | `{id}` | `{focus}`：设焦点 |
 | `sessions.stop` | `{id?}` | `{stopping}`：停下正在干的一轮（排着的也不干了）；不给 `id` 是焦点会话 |
 | `sessions.remove` | `{id}` | `{removed}`：删掉一段会话（在干活的先停下）：存档、读过的文件、会话改动的基线、子 Agent 的运行记录一起删 |
