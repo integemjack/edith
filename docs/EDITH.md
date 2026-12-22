@@ -208,7 +208,7 @@ edith sessions                          列出这个目录的会话
 edith instances                         列出这台机器上在跑的大脑、它们的能力和入口地址
 edith capabilities [add | remove]       管能力（默认本地那层；--project 项目那层、--global 全局那层）
 edith mcp [add | add-url | remove]      管 MCP 服务（同上）
-edith tools [install | remove]          共用的工具（edith.tools）
+edith tools [install | remove | run]    共用的工具（edith.tools）
 edith friday [install | uninstall | status]   装成这台的 Friday 服务端（edith-friday 网关放进 ~/.friday-server/bin，Friday 客户端连这台就是 EDITH）
 ```
 

@@ -78,6 +78,7 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
   edith tools                      列出 edith.tools 里的工具（装了哪个版本、有没有新的）
   edith tools install <工具>       下载、装上（edith-websocket、edith-connect……；能力要用时也会自己下）
   edith tools remove <工具>        去掉
+  edith tools run <工具> [参数…]   跑装好的（和 edith 放在一起的也算），没装就说没装
   edith friday install [--force]   让 Friday 客户端连这台时用 EDITH（装 edith-friday 当 ~/.friday-server/bin/friday-server；uninstall 换回去）
 
 选项：
@@ -182,6 +183,12 @@ fn main() {
     if matches!(arguments.first().map(String::as_str), Some("-V" | "--version")) {
         println!("edith {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    // 后面的都是那个工具的参数，不归 parse
+    if let [tools, run, name, rest @ ..] = &arguments[..]
+        && (tools.as_str(), run.as_str()) == ("tools", "run")
+    {
+        return exit_on(downloads::run(name, rest));
     }
     let mut options = match parse(&arguments) {
         Ok(options) => options,
@@ -777,7 +784,7 @@ fn tools_command(arguments: &[String]) -> Result<(), String> {
                 Err(format!("没装 {}", arguments[1]))
             }
         }
-        _ => Err("用法：edith tools [install <工具>… | remove <工具>]".into()),
+        _ => Err("用法：edith tools [install <工具>… | remove <工具> | run <工具> 参数…]".into()),
     }
 }
 

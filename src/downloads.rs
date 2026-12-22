@@ -75,6 +75,30 @@ pub fn find_in_path(command: &str) -> Option<PathBuf> {
     std::env::split_paths(&paths).find_map(|dir| names.iter().map(|name| dir.join(name)).find(|path| path.is_file()))
 }
 
+/// 装着的工具：和 edith 放在一起的（Friday 客户端装的）→ 装好的 → PATH 里的
+fn find(name: &str) -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.canonicalize().unwrap_or(exe).parent()?.join(executable(name))));
+    beside.into_iter().chain([installed_path(name)]).find(|path| path.is_file()).or_else(|| find_in_path(name))
+}
+
+/// edith tools run：接着跑它（标准输入输出、退出码都是它的），它起大脑用的就是这个 edith
+pub fn run(name: &str, arguments: &[String]) -> Result<(), String> {
+    let program = find(name).ok_or_else(|| format!("没装 {name}：edith tools install {name}"))?;
+    let mut command = std::process::Command::new(&program);
+    command.args(arguments);
+    if let Ok(exe) = std::env::current_exe() {
+        command.env("EDITH_BIN", exe);
+    }
+    #[cfg(unix)]
+    let failed = std::os::unix::process::CommandExt::exec(&mut command);
+    #[cfg(not(unix))]
+    let failed = match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    };
+    Err(format!("跑不了 {}：{failed}", program.display()))
+}
+
 /// 一个工具程序的完整路径：装好的、PATH 里的；都没有、edith.tools 里有就下载（同 resolve，但一定回能直接打开的路径）
 pub fn locate(command: &str) -> Result<PathBuf, String> {
     let tool = installed_path(command);

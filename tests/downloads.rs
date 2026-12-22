@@ -71,6 +71,11 @@ fn installs_checks_and_resolves_tools() {
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("edith "), "装上的程序跑不起来");
     let listed = with_index(&home, model.port, &work, &index, &["tools"]);
     assert!(String::from_utf8_lossy(&listed.stdout).contains("fake-tool  装了 v9.9.9"), "{}", text(&listed));
+    // 跑它：参数原样过去；没装的说没装
+    let ran = with_index(&home, model.port, &work, &index, &["tools", "run", "fake-tool", "--version"]);
+    assert!(String::from_utf8_lossy(&ran.stdout).starts_with("edith "), "{}", text(&ran));
+    let missing = with_index(&home, model.port, &work, &index, &["tools", "run", "nope", "--attach"]);
+    assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("没装 nope"), "{}", text(&missing));
     // 校验不对：不装
     let bad = fake_index(&home.join("bad"), true);
     let refused = with_index(&home, model.port, &work, &bad, &["tools", "install", "fake-tool"]);
