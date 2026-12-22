@@ -258,6 +258,48 @@ pub fn set_default_model(id: &str) -> Result<(), String> {
     })
 }
 
+/// 关掉 / 打开一个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
+pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
+    configure(|config| {
+        let mut off: Vec<Value> = config["disabledTools"].as_array().cloned().unwrap_or_default();
+        off.retain(|item| item != name);
+        if !on {
+            off.push(json!(name));
+        }
+        config["disabledTools"] = json!(off);
+        Ok(())
+    })
+}
+
+/// 记忆页一次最多给几条
+const MEMORIES: usize = 200;
+
+/// 设置页的工具、记忆：`tools.switch`、`mcp.*`、`memory.*`
+pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
+    let text = |key: &str| params[key].as_str().map(str::trim).unwrap_or("");
+    let need = |key: &str| Some(text(key)).filter(|value| !value.is_empty()).ok_or(format!("要给 {key}"));
+    let book = crate::memory::book();
+    let done = |_: ()| json!({});
+    match method {
+        "tools.switch" => switch_tool(need("name")?, params["on"] == true).map(done),
+        "mcp.add" => crate::mcp::add(text("name"), need("what")?).map(|names| json!({ "names": names })),
+        "mcp.switch" => crate::mcp::switch(need("name")?, params["on"] == true).map(done),
+        "mcp.remove" => crate::mcp::forget(need("name")?).map(done),
+        "mcp.check" => crate::mcp::check(need("name")?).map(|tools| json!({ "tools": tools })),
+        "memory.list" => {
+            let (items, total) = book.list(text("query"), MEMORIES);
+            Ok(json!({ "items": items, "total": total }))
+        }
+        "memory.add" => book.save(need("text")?, "preference", "", None, "user"),
+        "memory.set" => {
+            let words = params["text"].as_str().map(str::trim).filter(|words| !words.is_empty());
+            book.change(need("id")?, words, params["pinned"].as_bool()).map(done)
+        }
+        "memory.remove" => book.remove(need("id")?).map(done),
+        other => Err(format!("没有这个方法：{other}")),
+    }
+}
+
 /// 这个接口报的模型名（GET /models）：`{baseURL, apiKey?, secret?, id?}`，没给密钥就用存着的。只有这个 id 的接口地址没改才用它的密钥
 /// （不把存着的密钥发给别的地址）
 pub fn offered_models(params: &Value) -> Result<Vec<String>, String> {

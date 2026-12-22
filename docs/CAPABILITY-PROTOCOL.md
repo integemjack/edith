@@ -253,6 +253,12 @@ EDITH                                  能力
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |
+| `tools.switch` | `{name, on}` | 关掉 / 打开一个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |
+| `mcp.add` | `{name?, what}` | `{names}`：加 MCP 服务，记进全局的 `mcp.json`。`what` 认三种：启动它的命令（前面可以带 `KEY=值`）、网址、粘贴的 JSON（整段 `mcpServers` 或其中一项）。没给名字就照包名、网址起。不在这里连 |
+| `mcp.switch` / `mcp.remove` | `{name, on}` / `{name}` | 关掉 / 打开、删掉：改写着它的那层；项目的 `.mcp.json` 的开关记在本地那层 |
+| `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因 |
+| `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
+| `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
 | `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |
 | `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的。只给全权的连接 |
 | `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |

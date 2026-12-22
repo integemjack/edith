@@ -1065,6 +1065,98 @@ fn slash_commands_and_files_from_the_desktop() {
 }
 
 #[test]
+fn tools_and_memories_are_managed_from_the_desktop() {
+    let (work, home) = scratch("settings");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let servers = |desk: &mut Desk| desk.ask("tools.list", json!({})).unwrap()["mcp"]["servers"].clone();
+    let limb = fake("limb.py");
+    let command = format!("TOKEN=a=b {} \"{}\"", python(), limb.display());
+    // 三种写法；名字没给就照包名、网址起
+    assert_eq!(desk.ask("mcp.add", json!({ "name": "fake", "what": command })).unwrap()["names"], json!(["fake"]));
+    assert_eq!(desk.ask("mcp.add", json!({ "what": "https://mcp.example.com/mcp" })).unwrap()["names"], json!(["example"]));
+    assert_eq!(
+        desk.ask("mcp.add", json!({ "what": "npx -y @modelcontextprotocol/server-files@latest /tmp" })).unwrap()["names"],
+        json!(["files"])
+    );
+    let pasted = r#"{ "mcpServers": { "one": { "command": "a" }, "two": { "url": "http://127.0.0.1:1/" } } }"#;
+    assert_eq!(desk.ask("mcp.add", json!({ "what": pasted })).unwrap()["names"], json!(["one", "two"]));
+    assert_eq!(desk.ask("mcp.add", json!({ "what": r#""three": { "command": "c" }, "# })).unwrap()["names"], json!(["three"]));
+    for bad in ["{}", "{", r#"{"a": 1}"#, "K=v"] {
+        assert!(desk.ask("mcp.add", json!({ "name": "x", "what": bad })).is_err(), "{bad}");
+    }
+    assert!(desk.ask("mcp.add", json!({ "name": "fake", "what": "b" })).is_err(), "同名的不能悄悄盖掉");
+    let have = servers(&mut desk);
+    assert_eq!(
+        (&have["fake"]["env"]["TOKEN"], &have["files"]["args"][1]),
+        (&json!("a=b"), &json!("@modelcontextprotocol/server-files@latest"))
+    );
+    assert!(desk.ask("mcp.check", json!({ "name": "fake" })).unwrap()["tools"].as_u64().unwrap() > 0);
+    assert!(desk.ask("mcp.check", json!({ "name": "two" })).is_err());
+    desk.ask("mcp.switch", json!({ "name": "fake", "on": false })).unwrap();
+    assert_eq!(servers(&mut desk)["fake"]["disabled"], true);
+    assert!(desk.ask("mcp.check", json!({ "name": "fake" })).is_err());
+    desk.ask("mcp.switch", json!({ "name": "fake", "on": true })).unwrap();
+    assert!(servers(&mut desk)["fake"]["disabled"].is_null());
+    desk.ask("mcp.remove", json!({ "name": "two" })).unwrap();
+    assert!(servers(&mut desk)["two"].is_null() && desk.ask("mcp.remove", json!({ "name": "two" })).is_err());
+
+    // 关掉的工具下一轮不给模型
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e91";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let given = |log: &Path| {
+        let last = std::fs::read_to_string(log).unwrap().lines().last().unwrap().to_string();
+        last.contains(r#""name": "write_file""#) || last.contains(r#""name":"write_file""#)
+    };
+    desk.say(id, "只聊天");
+    assert!(given(&log));
+    desk.ask("tools.switch", json!({ "name": "write_file", "on": false })).unwrap();
+    desk.say(id, "只聊天");
+    assert!(!given(&log));
+    desk.ask("tools.switch", json!({ "name": "write_file", "on": true })).unwrap();
+    assert_eq!(desk.ask("tools.list", json!({})).unwrap()["disabled"], json!([]));
+
+    let kept = desk.ask("memory.add", json!({ "text": "提交不加署名" })).unwrap();
+    desk.ask("memory.set", json!({ "id": kept["id"], "pinned": true })).unwrap();
+    let list = desk.ask("memory.list", json!({ "query": "署名" })).unwrap();
+    assert_eq!((list["total"].as_u64(), &list["items"][0]["pinned"], &list["items"][0]["source"]), (Some(1), &json!(true), &json!("user")));
+    desk.ask("memory.remove", json!({ "id": kept["id"] })).unwrap();
+    assert_eq!(desk.ask("memory.list", json!({})).unwrap()["total"], 0);
+}
+
+#[test]
+fn a_running_sub_agent_can_be_told_more() {
+    let (work, home) = scratch("tell");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e92";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.ask("sense", json!({ "text": "派活测试，慢一点", "session": id })).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let agents = |desk: &mut Desk| desk.ask("agents.list", json!({ "session": id })).unwrap();
+    let agent = loop {
+        let now = agents(&mut desk);
+        if now[0]["state"] == "running" {
+            break now[0]["id"].clone();
+        }
+        assert!(Instant::now() < deadline, "没派出去：{now}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(desk.ask("agents.send", json!({ "id": agent, "text": "顺便看看乙" })).unwrap()["name"], "小助手");
+    loop {
+        let now = agents(&mut desk);
+        if now[0]["reply"].as_str().unwrap_or_default().contains("看到补的话了") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "没看到补的话：{}", now[0]["reply"]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 交回了的补不了
+    assert!(desk.ask("agents.send", json!({ "id": agent, "text": "再看看" })).is_err());
+}
+
+#[test]
 fn a_quiet_connection_stays() {
     // 报令牌时的读超时是 10 秒：握完手要取消掉，不说话的界面不能被断开
     let (work, home) = scratch("quiet");

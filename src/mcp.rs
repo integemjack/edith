@@ -60,7 +60,6 @@ pub fn configs() -> BTreeMap<String, Value> {
             if name.is_empty() || !item.is_object() {
                 continue;
             }
-            item["scope"] = json!(layer.title());
             match merged.get_mut(&name) {
                 // 只写了 disabled 之类的：改前面那层的
                 Some(existing) if item.get("command").is_none() && item.get("url").is_none() => {
@@ -69,12 +68,137 @@ pub fn configs() -> BTreeMap<String, Value> {
                     }
                 }
                 _ => {
+                    item["scope"] = json!(layer.title());
                     merged.insert(name, item);
                 }
             }
         }
     }
     merged
+}
+
+// MARK: - 设置页（桌面端）
+
+/// 粘贴的配置、网址、命令行都认：认成 (名字, 配置)。没给名字、配置里也没写时照网址 / 包名起一个
+fn understand(name: &str, what: &str) -> Result<Vec<(String, Value)>, String> {
+    let what = what.trim();
+    let one = |config: Value, fallback: &str| {
+        let name = Some(name.trim()).filter(|name| !name.is_empty()).unwrap_or(fallback);
+        let clean = crate::capabilities::clean_name(name);
+        if clean.is_empty() { Err("给它起个名字（字母、数字、-、_）".to_string()) } else { Ok((clean, config)) }
+    };
+    if what.starts_with(['{', '"']) {
+        // 说明里常见的是整段 mcpServers，也有只贴里面一项的
+        let whole = if what.starts_with('"') { format!("{{{}}}", what.trim_end_matches(',')) } else { what.to_string() };
+        let mut value: Value = serde_json::from_str(&whole).map_err(|error| format!("这段 JSON 读不懂：{error}"))?;
+        for key in ["mcpServers", "servers"] {
+            if value[key].is_object() {
+                value = value[key].take();
+            }
+        }
+        let config = |value: &Value| value["command"].is_string() || value["url"].is_string();
+        if config(&value) {
+            return Ok(vec![one(value, "")?]);
+        }
+        let all: Vec<(String, Value)> = value.as_object().into_iter().flatten().map(|(key, value)| (key.clone(), value.clone())).collect();
+        if all.is_empty() || !all.iter().all(|(_, value)| config(value)) {
+            return Err("这段 JSON 里没有 MCP 服务（每个要有 command 或 url）".into());
+        }
+        return match all.len() {
+            1 => Ok(vec![one(all[0].1.clone(), &all[0].0)?]),
+            _ => Ok(all),
+        };
+    }
+    if what.starts_with("http://") || what.starts_with("https://") {
+        let host = what.split("//").nth(1).unwrap_or("").split(['/', ':', '?']).next().unwrap_or("");
+        let host = host.trim_start_matches("mcp.").trim_start_matches("www.").split('.').next().unwrap_or("");
+        return Ok(vec![one(json!({ "type": "http", "url": what }), host)?]);
+    }
+    let mut words = crate::commands::split_arguments(what);
+    let mut env = Map::new();
+    while let Some((key, value)) = words.first().and_then(|word| word.split_once('=')) {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            break;
+        }
+        env.insert(key.to_string(), json!(value));
+        words.remove(0);
+    }
+    if words.is_empty() {
+        return Err("写上启动它的命令、网址，或者贴一段配置".into());
+    }
+    // npx -y @某某/server-名字@latest → 名字
+    let package = words[1..].iter().find(|word| !word.starts_with('-')).unwrap_or(&words[0]);
+    let package = package.rsplit(['/', '\\']).next().unwrap_or("").split('@').next().unwrap_or("");
+    let fallback = package.trim_start_matches("server-").trim_start_matches("mcp-").trim_end_matches("-mcp").to_string();
+    let mut config = json!({ "command": words[0], "args": words[1..] });
+    if !env.is_empty() {
+        config["env"] = Value::Object(env);
+    }
+    Ok(vec![one(config, &fallback)?])
+}
+
+/// 加服务（记在全局那层），回加了哪几个；不在这里连
+pub fn add(name: &str, what: &str) -> Result<Vec<String>, String> {
+    let all = understand(name, what)?;
+    let have = configs();
+    if let Some((name, _)) = all.iter().find(|(name, _)| have.contains_key(&crate::capabilities::clean_name(name))) {
+        return Err(format!("已经有「{name}」了：换个名字，或者先删掉它"));
+    }
+    all.into_iter().map(|(name, config)| save(&name, config, Layer::Global).map(|_| crate::capabilities::clean_name(&name))).collect()
+}
+
+/// 写着它的那层（后面的盖前面的），名字照文件里写的
+fn defined_in(name: &str) -> Option<(Layer, String)> {
+    let layers: &[Layer] = if crate::trust::allowed() { &[Layer::Local, Layer::Project, Layer::Global] } else { &[Layer::Global] };
+    layers.iter().find_map(|&layer| {
+        let found = read_layer(layer).into_iter().find(|(key, item)| {
+            crate::capabilities::clean_name(key) == name && (item.get("command").is_some() || item.get("url").is_some())
+        });
+        found.map(|(key, _)| (layer, key))
+    })
+}
+
+/// 关掉 / 打开：改写着它的那层；项目的那份提交进了仓库，不改它，记在本地那层
+pub fn switch(name: &str, on: bool) -> Result<(), String> {
+    let (layer, key) = defined_in(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
+    let (layer, mut config) = match layer {
+        Layer::Project => (Layer::Local, json!({})),
+        layer => (layer, read_layer(layer)[&key].clone()),
+    };
+    // 项目的那份自己写着关掉时，打开也要写明
+    if on && layer != Layer::Local {
+        config.as_object_mut().unwrap().remove("disabled");
+    } else {
+        config["disabled"] = json!(!on);
+    }
+    write(layer, &key, Some(config))?;
+    // 本地那层另外记着开关：它盖着前面的，也改过来
+    if configs().get(name).is_some_and(|config| disabled(config) == on) {
+        let mut over = read_layer(Layer::Local).get(&key).cloned().unwrap_or_else(|| json!({}));
+        over["disabled"] = json!(!on);
+        write(Layer::Local, &key, Some(over))?;
+    }
+    if !on {
+        detach(name);
+    }
+    Ok(())
+}
+
+/// 删掉：写着它的那层里去掉，本地那层记的开关也去掉
+pub fn forget(name: &str) -> Result<(), String> {
+    let (layer, key) = defined_in(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
+    write(layer, &key, None)?;
+    if layer == Layer::Project && read_layer(Layer::Local).contains_key(&key) {
+        write(Layer::Local, &key, None)?;
+    }
+    detach(name);
+    Ok(())
+}
+
+/// 连上看看有几个工具
+pub fn check(name: &str) -> Result<usize, String> {
+    ensure(name)?;
+    Ok(LIMBS.read().unwrap().get(name).map_or(0, |limb| limb.tools.len()))
 }
 
 fn disabled(config: &Value) -> bool {
@@ -87,12 +211,24 @@ pub fn save(name: &str, config: Value, layer: Layer) -> Result<(), String> {
     if name.is_empty() {
         return Err("MCP 服务要有名字（字母、数字、-、_）".into());
     }
+    write(layer, &name, Some(config))
+}
+
+/// 改那一层里的一项；None 是去掉。文件读不懂时不改（免得把别的都丢了）
+fn write(layer: Layer, key: &str, config: Option<Value>) -> Result<(), String> {
     let path = layer_path(layer);
-    let mut file = home::read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
+        return Err(format!("{} 读不懂，没有改", path.display()));
+    }
+    let mut file = home::read_json(&path).unwrap_or_else(|| json!({}));
     if !file["mcpServers"].is_object() {
         file["mcpServers"] = json!({});
     }
-    file["mcpServers"][&name] = config;
+    let servers = file["mcpServers"].as_object_mut().unwrap();
+    match config {
+        Some(config) => servers.insert(key.to_string(), config),
+        None => servers.remove(key),
+    };
     let was_trusted = crate::trust::trusted();
     home::write_json(&path, &file)?;
     crate::trust::after_own_write(was_trusted);
@@ -101,14 +237,7 @@ pub fn save(name: &str, config: Value, layer: Layer) -> Result<(), String> {
 
 /// 从那一层去掉；没有返回 false
 pub fn remove(name: &str, layer: Layer) -> bool {
-    let path = layer_path(layer);
-    let Some(mut file) = home::read_json(&path) else { return false };
-    let removed = file["mcpServers"].as_object_mut().and_then(|servers| servers.remove(name)).is_some();
-    if removed {
-        let was_trusted = crate::trust::trusted();
-        let _ = home::write_json(&path, &file);
-        crate::trust::after_own_write(was_trusted);
-    }
+    let removed = read_layer(layer).contains_key(name) && write(layer, name, None).is_ok();
     detach(name);
     removed
 }
@@ -444,10 +573,39 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn expands_variables() {
         unsafe { std::env::set_var("EDITH_TEST_TOKEN", "abc") };
         assert_eq!(super::expand("Bearer ${EDITH_TEST_TOKEN}"), "Bearer abc");
         assert_eq!(super::expand("${EDITH_NOPE_X:-def}/x"), "def/x");
+    }
+
+    #[test]
+    fn project_servers_are_switched_locally() {
+        let _one = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &root) };
+        home::set_workspace(root.join("work"));
+        let project = home::workspace().join(".mcp.json");
+        home::write_json(&project, &json!({ "mcpServers": { "p": { "command": "a" } } })).unwrap();
+        crate::trust::grant().unwrap();
+        let state = || configs().get("p").map(|config| (config["scope"].as_str().unwrap().to_string(), disabled(config)));
+        switch("p", false).unwrap();
+        assert_eq!(state(), Some(("项目".into(), true)));
+        switch("p", true).unwrap();
+        assert_eq!(state(), Some(("项目".into(), false)));
+        // 提交进仓库的那份没动
+        assert_eq!(home::read_json(&project).unwrap()["mcpServers"]["p"], json!({ "command": "a" }));
+        forget("p").unwrap();
+        assert_eq!((state(), read_layer(Layer::Local).len()), (None, 0));
+        // 全局的被本地那层关着：打开要真的打开
+        save("g", json!({ "command": "a" }), Layer::Global).unwrap();
+        save("g", json!({ "disabled": true }), Layer::Local).unwrap();
+        switch("g", true).unwrap();
+        assert!(!disabled(&configs()["g"]));
     }
 }

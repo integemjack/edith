@@ -112,7 +112,7 @@ pub fn expand(text: &str) -> Option<String> {
 }
 
 /// 按空白拆参数，认单双引号
-fn split_arguments(arguments: &str) -> Vec<String> {
+pub fn split_arguments(arguments: &str) -> Vec<String> {
     let (mut parts, mut current, mut quote) = (Vec::new(), None::<String>, None::<char>);
     for c in arguments.chars() {
         match quote {

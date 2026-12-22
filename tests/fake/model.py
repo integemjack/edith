@@ -163,7 +163,13 @@ class Handler(BaseHTTPRequestHandler):
             return chunk({"role": "assistant", "content": text}, "stop")
         if "你是 EDITH 派出的临时子 Agent" in system:
             # 子智能体：打回的改好；工作流的第二步把前一步的结果带上；别的照格式交回
-            if "上级验收没通过" in last_user:
+            if "派活测试，慢一点" in first_user and "sleep" not in everything:
+                # 先干一会儿，好在这时候给它补一句
+                events.append(call("run_shell", {"command": "sleep 2"}))
+            elif "派活测试，慢一点" in first_user:
+                told = "看到补的话了" if "顺便看看乙" in everything else "没人补话"
+                events.append(say(f"结论：{told}\n依据：无\n改动：无\n未完成与风险：无"))
+            elif "上级验收没通过" in last_user:
                 events.append(say("结论：按意见改好了\n依据：无\n改动：无\n未完成与风险：无"))
             elif "第二步" in last_user:
                 upstream = "拿到了前一步的结果" if "前面步骤交来的结果" in last_user and "第一步做完" in last_user else "没拿到前一步的结果"

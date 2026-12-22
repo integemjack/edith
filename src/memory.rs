@@ -160,6 +160,42 @@ impl Book {
         (found, false)
     }
 
+    /// 设置页的列表：每个词都有的，新的在前，最多 limit 条；回 (这些, 一共几条)
+    pub fn list(&self, query: &str, limit: usize) -> (Vec<Value>, usize) {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let hit = |item: &Value| words.iter().all(|word| text(item, "text").to_lowercase().contains(word.as_str()));
+        let mut items: Vec<Value> = self.load().into_iter().filter(active).filter(hit).collect();
+        items.sort_by(|a, b| text(b, "updated_at").cmp(text(a, "updated_at")));
+        let total = items.len();
+        items.truncate(limit);
+        (items, total)
+    }
+
+    /// 改一条（同 Friday 的 设置 › 记忆）：用户改过字的算用户写的，用过几次重新数
+    pub fn change(&self, id: &str, words: Option<&str>, pinned: Option<bool>) -> Result<(), String> {
+        self.edit(id, |items, index| {
+            let item = &mut items[index];
+            if let Some(words) = words {
+                (item["text"], item["source"], item["uses"], item["updated_at"]) = (json!(words), json!("user"), json!(0), json!(now()));
+            }
+            if let Some(pinned) = pinned {
+                item["pinned"] = json!(pinned);
+            }
+        })
+    }
+
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        self.edit(id, |items, index| drop(items.remove(index)))
+    }
+
+    fn edit(&self, id: &str, change: impl FnOnce(&mut Vec<Value>, usize)) -> Result<(), String> {
+        let _guard = LOCK.lock().unwrap();
+        let mut items = self.load();
+        let index = items.iter().position(|item| text(item, "id") == id).ok_or(format!("没有编号 {id} 的记忆"))?;
+        change(&mut items, index);
+        self.store(&items)
+    }
+
     /// 用过了：uses + 1、记下时间（模型查到的）
     fn note_used(&self, ids: &[String]) {
         if ids.is_empty() {
@@ -277,6 +313,16 @@ mod tests {
         book.save("提交用 integemjack 身份，不加署名", "preference", "", Some(&id), "said").unwrap();
         assert_eq!(book.load().len(), 2);
         assert!(book.save("x", "fact", "", Some("m0000"), "said").is_err());
+        // 设置页的：每个词都要有，改字、设常驻、删
+        assert_eq!(
+            (book.list("提交 署名", 9).1, book.list("提交 cargo", 9).1, book.list("", 1)),
+            (1, 0, (vec![book.list("", 9).0[0].clone()], 2))
+        );
+        book.change(&id, Some("提交不加署名"), Some(true)).unwrap();
+        let item = book.list("提交", 9).0.remove(0);
+        assert_eq!((text(&item, "text"), text(&item, "source"), item["pinned"].as_bool()), ("提交不加署名", "user", Some(true)));
+        book.remove(&id).unwrap();
+        assert_eq!((book.list("", 9).1, book.remove(&id).is_err()), (1, true));
         let _ = std::fs::remove_dir_all(&home);
     }
 }
