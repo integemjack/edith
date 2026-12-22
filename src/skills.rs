@@ -21,7 +21,7 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub file: PathBuf,
-    /// 从哪来（项目 / EDITH / Claude Code / Friday）
+    /// 从哪来（项目 / EDITH / 插件 / Claude Code / Friday）
     pub source: &'static str,
 }
 
@@ -124,12 +124,18 @@ fn parse(file: &Path, source: &'static str) -> Option<Skill> {
 /// 现在有的技能（同名的只留先找到的）
 pub fn list() -> Vec<Skill> {
     let mut skills: Vec<Skill> = Vec::new();
+    // 插件带的由网关放进 ~/.edith/skills，它记着放了哪几个
+    let links = home::read_json(&home::dir().join("skills").join(".friday-plugins.json")).unwrap_or_default();
+    let of_plugin = |folder: &Path| {
+        links["links"].as_array().into_iter().flatten().any(|link| folder.file_name().is_some_and(|name| *link == *name.to_string_lossy()))
+    };
     for (root, source) in roots() {
         let Ok(entries) = std::fs::read_dir(&root) else { continue };
         let mut folders: Vec<PathBuf> =
             entries.flatten().map(|entry| entry.path()).filter(|path| path.join("SKILL.md").is_file()).collect();
         folders.sort();
         for folder in folders {
+            let source = if source == "EDITH" && of_plugin(&folder) { "插件" } else { source };
             if let Some(skill) = parse(&folder.join("SKILL.md"), source)
                 && !skills.iter().any(|existing| existing.name == skill.name)
             {

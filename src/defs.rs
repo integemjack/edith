@@ -1,4 +1,5 @@
-//! 设置 › 智能体：看、加、改、删现成的子智能体和「/」命令（都是一个 .md 一个，格式见 subagents.rs、commands.rs）。
+//! 设置 › 智能体：看、加、改、删现成的子智能体和「/」命令（都是一个 .md 一个，格式见 subagents.rs、commands.rs）；
+//! 设置 › 扩展：加、改、删技能（一个文件夹一个，改的是里面的 SKILL.md，删是挪走整个文件夹；只动 `~/.edith/skills` 里自己的）。
 //! 改的时候只动给了的几项，头里别的（model、allowed-tools、注释）原样留着；新加的放在 `~/.edith` 下面；删掉是挪进 `~/.edith/trash`。
 //! Friday 插件带的只能看。
 
@@ -8,12 +9,13 @@ use serde_json::{Value, json};
 
 use crate::home;
 use crate::skills::{field, split_header};
-use crate::{commands, subagents};
+use crate::{commands, skills, subagents};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Agent,
     Command,
+    Skill,
 }
 
 struct Def {
@@ -29,7 +31,8 @@ impl Kind {
         match params["kind"].as_str() {
             Some("agent") => Ok(Kind::Agent),
             Some("command") => Ok(Kind::Command),
-            _ => Err("kind 要是 agent 或 command".into()),
+            Some("skill") => Ok(Kind::Skill),
+            _ => Err("kind 要是 agent、command 或 skill".into()),
         }
     }
 
@@ -37,6 +40,12 @@ impl Kind {
         if self == Kind::Command {
             let all = commands::commands().into_iter();
             return all.map(|c| Def { name: c.name, description: c.description, source: c.source, file: c.file, fixed: false }).collect();
+        }
+        if self == Kind::Skill {
+            let all = skills::list().into_iter();
+            return all
+                .map(|s| Def { name: s.name, description: s.description, source: s.source, file: s.file, fixed: s.source != "EDITH" })
+                .collect();
         }
         let title = |source: &str| match source {
             "project" => "项目",
@@ -56,12 +65,12 @@ impl Kind {
     /// 能改的
     fn mine(self, name: &str) -> Result<Def, String> {
         let def = self.find(name)?;
-        if def.fixed { Err(format!("「{name}」是插件带的，改不了")) } else { Ok(def) }
+        if def.fixed { Err(format!("「{name}」是{}的，到那边去改", def.source)) } else { Ok(def) }
     }
 
     /// 起的名字行不行
     fn check(self, name: &str) -> Result<(), String> {
-        let bad = |c: char| c.is_whitespace() || c.is_control() || "/\\<>\"|?*".contains(c) || (self == Kind::Agent && c == ':');
+        let bad = |c: char| c.is_whitespace() || c.is_control() || "/\\<>\"|?*".contains(c) || (self != Kind::Command && c == ':');
         if name.is_empty() {
             return Err("要起个名字".into());
         }
@@ -140,10 +149,15 @@ pub fn save(params: &Value) -> Result<(), String> {
         }
     }
     if body.is_empty() {
-        return Err(if kind == Kind::Agent { "写上它是谁、怎么做事" } else { "写上打了这个命令要它做什么" }.into());
+        return Err(match kind {
+            Kind::Agent => "写上它是谁、怎么做事",
+            Kind::Command => "写上打了这个命令要它做什么",
+            Kind::Skill => "写上怎么做：步骤、要注意的",
+        }
+        .into());
     }
-    if kind == Kind::Agent && text("description").is_empty() {
-        return Err("写上什么时候派它：模型靠这句决定".into());
+    if kind != Kind::Command && text("description").is_empty() {
+        return Err(format!("写上什么时候{}：模型靠这句决定", if kind == Kind::Agent { "派它" } else { "用" }));
     }
 
     let now = match &old {
@@ -159,7 +173,7 @@ pub fn save(params: &Value) -> Result<(), String> {
             header = put(&header, key, value);
         }
     };
-    if kind == Kind::Agent && renamed {
+    if kind != Kind::Command && renamed {
         change("name", name);
     }
     for (key, given) in [("description", "description"), ("tools", "tools"), ("argument-hint", "hint")] {
@@ -176,6 +190,7 @@ pub fn save(params: &Value) -> Result<(), String> {
             named(old.file.ancestors().nth(old.name.split(':').count()).unwrap_or(Path::new("")))
         }
         Some(old) => old.file.clone(),
+        None if kind == Kind::Skill => home::dir().join("skills").join(name).join("SKILL.md"),
         None => named(&home::dir().join(if kind == Kind::Agent { "agents" } else { "commands" })),
     };
     if old.as_ref().is_none_or(|old| old.file != file) && file.exists() && !old.as_ref().is_some_and(|old| same_file(&old.file, &file)) {
@@ -196,10 +211,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub fn remove(params: &Value) -> Result<(), String> {
-    let def = Kind::of(params)?.mine(params["name"].as_str().unwrap_or(""))?;
+    let kind = Kind::of(params)?;
+    let def = kind.mine(params["name"].as_str().unwrap_or(""))?;
     let trash = home::dir().join("trash");
     std::fs::create_dir_all(&trash).map_err(|error| error.to_string())?;
-    let target = trash.join(format!("{}-{}.md", def.name.replace(':', "-"), chrono::Local::now().format("%Y%m%d%H%M%S%3f")));
+    let target = trash.join(format!("{}-{}", def.name.replace([':', '/', '\\'], "-"), chrono::Local::now().format("%Y%m%d%H%M%S%3f")));
+    if kind == Kind::Skill {
+        return std::fs::rename(def.file.parent().unwrap_or(&def.file), &target).map_err(|error| format!("删不了：{error}"));
+    }
+    let target = target.with_added_extension("md");
     // 项目可能在另一块盘上：挪不过去就抄一份再删
     std::fs::rename(&def.file, &target)
         .or_else(|_| std::fs::copy(&def.file, &target).and_then(|_| std::fs::remove_file(&def.file)))
@@ -260,6 +280,28 @@ mod tests {
         remove(&json!({ "kind": "agent", "name": "Reviewer" })).unwrap();
         assert!(!have(Kind::Agent, "Reviewer") && std::fs::read_dir(root.join("trash")).unwrap().count() == 1);
         assert!(remove(&json!({ "kind": "agent", "name": "Reviewer" })).is_err());
+
+        // 技能：一个文件夹；带的脚本、头里别的留着，删是整个挪走。插件带的不让动
+        told(json!({ "kind": "skill", "name": "发版", "description": "要发新版本时", "body": "先跑测试" })).unwrap();
+        let file = root.join("skills/发版/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "---\nname: 发版\ndescription: 要发新版本时\n---\n\n先跑测试\n");
+        std::fs::write(root.join("skills/发版/run.sh"), "echo").unwrap();
+        std::fs::write(&file, "---\nname: 发版\nallowed-tools: Bash\ndescription: 要发新版本时\n---\n\n先跑测试\n").unwrap();
+        told(json!({ "kind": "skill", "old": "发版", "name": "发布", "description": "要发新版本时", "body": "先跑测试再发" })).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "---\nname: 发布\nallowed-tools: Bash\ndescription: 要发新版本时\n---\n\n先跑测试再发\n"
+        );
+        assert!(told(json!({ "kind": "skill", "name": "x", "body": "没写什么时候用" })).is_err());
+        std::fs::create_dir_all(root.join("skills/p-带来的")).unwrap();
+        std::fs::write(root.join("skills/p-带来的/SKILL.md"), "---\nname: 带来的\ndescription: x\n---\n\nx\n").unwrap();
+        std::fs::write(root.join("skills/.friday-plugins.json"), r#"{"links":["p-带来的"]}"#).unwrap();
+        assert!(remove(&json!({ "kind": "skill", "name": "带来的" })).unwrap_err().contains("插件"));
+        remove(&json!({ "kind": "skill", "name": "发布" })).unwrap();
+        assert!(!root.join("skills/发版").exists() && have(Kind::Skill, "带来的"));
+        let kept = std::fs::read_dir(root.join("trash")).unwrap().flatten().find(|entry| entry.path().is_dir()).unwrap();
+        assert!(kept.path().join("run.sh").is_file());
+
         unsafe { std::env::remove_var("EDITH_HOME") };
         let _ = std::fs::remove_dir_all(&root);
     }

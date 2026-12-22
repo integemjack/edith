@@ -267,7 +267,7 @@ EDITH                                  能力
 | `mcp.login.finish` | `{state, code}` | `{names}`：拿跳回来的两样换令牌，回能用上的服务。令牌记在 `~/.edith/mcp-auth.json`，快到期、被拒时大脑自己续 |
 | `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
 | `defs.list` / `defs.get` | `{}` / `{kind, name}` | 现成的子智能体和命令：`{agents, commands}`，每个 `{name, description, source, file, fixed}`（fixed：插件带的，只能看）；get 另有 `tools`、`hint`、`body` |
-| `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent` 或 `command`；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
+| `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent`、`command` 或 `skill`（技能列在 `tools.list` 里；一个文件夹一个，改的是 SKILL.md，只动 `~/.edith/skills` 里自己的，插件、Claude Code、Friday 带的不让动，删是挪走整个文件夹）；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
 | `secrets.list` | `{}` | `{secrets: [{name, users, from?, at?}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务）；自动收进来的带 `from`（从哪来）、`at`（Unix 毫秒） |
 | `secrets.set` / `secrets.remove` | `{name, value}` / `{name}` | 存一个（同名的换掉；名字用大写字母、数字、下划线）、删一个 |
 | `secrets.release` | `{name}` | 自动收错了、不是密钥：移出去，以后不再收这个值；对话里已经写成名字的照样换得回去 |
