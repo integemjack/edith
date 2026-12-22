@@ -42,10 +42,19 @@ def log(message):
             f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
+replies = set()
+answered = threading.Condition()
+
+
 def script():
     for step in json.loads(os.environ.get("CAP_SCRIPT", "[]")):
         time.sleep(step.get("delay", 0))
-        send(step["send"])
+        message = step["send"]
+        send(message)
+        # EDITH 同时处理多个请求：会话建好了才能往里发，等它回话（机器慢时光隔 0.1 秒不够）
+        if message.get("method") == "sessions.create" and "id" in message:
+            with answered:
+                answered.wait_for(lambda: message["id"] in replies, timeout=20)
 
 
 def relay(name):
@@ -72,6 +81,10 @@ for line in reader:
     message = json.loads(line)
     log(message)
     method = message.get("method")
+    if method is None:
+        with answered:
+            replies.add(message.get("id"))
+            answered.notify_all()
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": message["id"], "result": {
             "protocolVersion": "1",

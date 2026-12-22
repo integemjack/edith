@@ -575,7 +575,7 @@ fn always_actions_are_given_to_their_sessions() {
         .replace(r#""CAP_RECEIVES""#, &format!(r#""CAP_ACTION_SESSIONS":"{mine}","CAP_ACTION_ALWAYS":"1","CAP_RECEIVES""#));
     std::fs::write(home.join("capabilities.json"), config).unwrap();
     let _edith = run(&home, model.port, &work);
-    assert!(wait_until(30, || response(&received(&home), 4).is_some()), "{:?}", received(&home));
+    assert!(wait_until(30, || [3, 4].iter().all(|id| response(&received(&home), *id).is_some())), "{:?}", received(&home));
     let requests: Vec<Value> =
         std::fs::read_to_string(home.join("requests.jsonl")).unwrap().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     let tools = |request: &Value| -> Vec<String> {
@@ -980,7 +980,7 @@ fn questions_are_answered_on_the_desktop() {
     let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e71";
     desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
     let text = r#"调用工具 ask_user 参数 {"questions":[{"question":"哪种样式","options":[{"label":"卡片","detail":"占地方"},"列表"],"recommended":2}]}"#;
-    let mut asked = |desk: &mut Desk| {
+    let asked = |desk: &mut Desk| {
         desk.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
         let early = desk.events.iter().position(|message| message["method"] == "question");
         early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until("来问", |message| message["method"] == "question"))
