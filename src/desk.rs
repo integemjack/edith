@@ -225,6 +225,52 @@ pub fn save_model(params: &Value) -> Result<String, String> {
     Ok(id)
 }
 
+/// 从另一台带来的（pack.rs）：`{engine, key, default}`。有同一个模型、只是没密钥的补上密钥；这台还没有默认的，那台默认的就当默认
+pub fn adopt_model(data: &Value) -> Result<(), String> {
+    let (mut engine, key) = (data["engine"].clone(), data["key"].as_str().unwrap_or(""));
+    let part = |value: &Value, key: &str| value[key].as_str().unwrap_or("").trim().trim_end_matches('/').to_lowercase();
+    let (url, model) = (endpoint(engine["baseURL"].as_str().unwrap_or(""))?, part(&engine, "model"));
+    if model.is_empty() {
+        return Err("包里没写是哪个模型".into());
+    }
+    let mut secret = String::new();
+    configure(|config| {
+        if !config["engines"].is_array() {
+            config["engines"] = json!([]);
+        }
+        let blank = config["defaultEngine"].as_str().unwrap_or("").is_empty() && config["model"].as_str().unwrap_or("").is_empty();
+        let all = config["engines"].as_array_mut().unwrap();
+        let at = all.iter().position(|entry| part(entry, "baseURL") == part(&engine, "baseURL") && part(entry, "model") == model);
+        let given = engine["id"].as_str().filter(|id| !id.is_empty() && *id != TOP && !all.iter().any(|entry| entry["id"] == *id));
+        let id = given.map_or_else(|| uuid::Uuid::new_v4().to_string().to_uppercase(), str::to_string);
+        // 同名的密钥这台已经有、值不一样：另起一个名字，不把原来的换掉
+        let mut name = secret_name(&url, engine["apiKeySecret"].as_str().filter(|name| !name.eq_ignore_ascii_case("none")).unwrap_or(""));
+        if home::secret(&name).is_some_and(|old| old != key) {
+            name = format!("{name}_{}", id.replace('-', "_").chars().take(8).collect::<String>());
+        }
+        let name = if key.is_empty() { "none".to_string() } else { name };
+        if !key.is_empty() {
+            secret.clone_from(&name);
+        }
+        match at {
+            Some(at) => all[at]["apiKeySecret"] = json!(name),
+            None => {
+                engine["id"] = json!(id);
+                engine["apiKeySecret"] = json!(name);
+                if engine["title"].as_str().unwrap_or("").is_empty() {
+                    engine["title"] = engine["model"].clone();
+                }
+                all.push(engine.clone());
+                if blank && data["default"] == true {
+                    config["defaultEngine"] = json!(id);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if secret.is_empty() { Ok(()) } else { store_secret(&secret, key) }
+}
+
 /// 删一个（密钥留着：别的模型、Friday 可能还在用）
 pub fn remove_model(id: &str) -> Result<(), String> {
     configure(|config| {

@@ -134,12 +134,12 @@ impl Book {
     }
 
     /// 一次记好几条（import.rs：别的工具里的，查过重了）：(正文, kind, project, source)
-    pub fn add_all(&self, all: Vec<(String, &str, String, String)>) -> Result<(), String> {
+    pub fn add_all(&self, all: Vec<(String, &str, String, String, bool)>) -> Result<(), String> {
         let _guard = LOCK.lock().unwrap();
         let (mut items, stamp) = (self.load(), now());
-        for (text, kind, project, source) in all {
+        for (text, kind, project, source, pinned) in all {
             items.push(json!({
-                "id": new_id(&items), "kind": kind, "text": text, "project": project, "pinned": false, "source": source,
+                "id": new_id(&items), "kind": kind, "text": text, "project": project, "pinned": pinned, "source": source,
                 "state": "active", "uses": 0, "created_at": stamp, "updated_at": stamp,
             }));
         }

@@ -3,6 +3,7 @@
 mod common;
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use common::{edith, fake, fake_model, python, scratch, text};
 use serde_json::{Value, json};
@@ -234,4 +235,76 @@ fn a_model_refusing_images_gets_them_stripped_and_is_remembered() {
     let messages = again[1]["messages"].as_array().unwrap();
     let tool = messages.iter().rev().find(|message| message["role"] == "tool").unwrap();
     assert_eq!(tool["content"], "这是图片文件。当前模型看不了图：要理解内容请调用 analyze_image。");
+}
+
+/// 把一台的配置带到另一台（pack.rs）：已经有的不盖，密钥只在真带的时候出来
+#[test]
+fn settings_can_be_carried_over() {
+    use std::io::Write;
+    let (here, there) = scratch("pack");
+    let put = |home: &Path, path: &str, text: &str| {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let edith = |home: &Path, args: &[&str], input: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith"));
+        command.args(args).env("EDITH_HOME", home).env("CLAUDE_CONFIG_DIR", home.join("none")).current_dir(home);
+        command.env("HOME", home).env("USERPROFILE", home).env("APPDATA", home.join("none")).env_remove("XDG_DATA_HOME");
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}：{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let read = |file: &str| json(&std::fs::read_to_string(there.join(file)).unwrap());
+
+    put(
+        &here,
+        "config.json",
+        r#"{"defaultEngine": "E1", "engines": [{"id": "E1", "baseURL": "https://api.a.com/v1", "model": "m1", "apiKeySecret": "K_A"},
+            {"id": "E2", "baseURL": "https://api.b.com/v1/", "model": "m2", "apiKeySecret": "K_B"},
+            {"id": "E3", "baseURL": "http://127.0.0.1:1/v1", "model": "这台上的"}]}"#,
+    );
+    put(&here, "secrets.json", r#"{"K_A": "key-a", "K_B": "key-b", "别的": "key-c"}"#);
+    put(
+        &here,
+        "memory.json",
+        r#"{"items": [{"id": "1", "kind": "preference", "text": "用中文", "project": "", "pinned": true, "state": "active"},
+            {"id": "2", "kind": "fact", "text": "项目里的", "project": "/w", "state": "active"},
+            {"id": "3", "kind": "fact", "text": "忘了的", "project": "", "state": "archived"}]}"#,
+    );
+    put(&here, "mcp.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["docs"], "env": {"T": "tok-1"}}}}"#);
+    put(&here, "skills/draw/SKILL.md", "---\ndescription: 画图\n---\n画");
+    put(&here, "skills/draw/scripts/a.sh", "echo a");
+    put(&here, "commands/git/ship.md", "发 $1");
+    put(&here, "agents/look.md", "看");
+    // 那台：有同一个模型但没密钥、有同名的别的密钥、有同名的命令
+    put(&there, "config.json", r#"{"engines": [{"id": "X", "baseURL": "https://api.b.com/v1", "model": "m2", "apiKeySecret": "none"}]}"#);
+    put(&there, "secrets.json", r#"{"K_A": "那台自己的"}"#);
+    put(&there, "commands/git/ship.md", "那台自己的");
+
+    let listed = edith(&here, &["--pack", "--list"], "");
+    assert!(!listed.contains("key-") && !listed.contains("tok-"), "{listed}");
+    let missing = json(&edith(&there, &["--unpack", "--list"], &listed))["items"].clone();
+    let kinds: Vec<&str> = missing.as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["model", "model", "memory", "mcp", "skill", "agent"], "{missing}");
+
+    // 挑了的才带
+    let picked: Vec<_> = missing.as_array().unwrap().iter().filter(|item| item["kind"] != "agent").map(|item| &item["id"]).collect();
+    let bundle = edith(&here, &["--pack", "--pick"], &serde_json::json!(picked).to_string());
+    assert!(!bundle.contains("key-c"));
+    let done = json(&edith(&there, &["--unpack"], &bundle));
+    assert_eq!(done, serde_json::json!({ "model": 2, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] }));
+    let (config, secrets) = (read("config.json"), read("secrets.json"));
+    assert_eq!((&config["defaultEngine"], &config["engines"][0]["apiKeySecret"]), (&serde_json::json!("E1"), &serde_json::json!("K_B")));
+    assert_eq!(secrets[config["engines"][1]["apiKeySecret"].as_str().unwrap()], "key-a");
+    assert_eq!((&secrets["K_A"], &secrets["K_B"]), (&serde_json::json!("那台自己的"), &serde_json::json!("key-b")));
+    assert_eq!(read("memory.json")["items"][0]["pinned"], true);
+    assert_eq!(read("mcp.json")["mcpServers"]["docs"]["env"]["T"], "tok-1");
+    assert_eq!(std::fs::read_to_string(there.join("skills/draw/scripts/a.sh")).unwrap(), "echo a");
+    assert_eq!(std::fs::read_to_string(there.join("commands/git/ship.md")).unwrap(), "那台自己的");
+    let left = json(&edith(&there, &["--unpack", "--list"], &edith(&here, &["--pack", "--list"], "")))["items"].clone();
+    assert_eq!((left.as_array().unwrap().len(), &left[0]["name"]), (1, &serde_json::json!("look")));
 }

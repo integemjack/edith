@@ -1,0 +1,389 @@
+//! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、通用的记忆、MCP 服务、技能、「/」命令、子智能体，
+//! 只带自己的（项目里的跟着仓库走），那台已经有的不盖。桌面端先用 `--list` 看那台缺什么：
+//! `edith --pack --list | ssh 主机 edith --unpack --list`，挑好了把 id 从标准输入给 `edith --pack --pick`。
+//!
+//! 包是一份 JSON：`{items: [{id, kind, name, text, data}], failed}`；`--list` 的没有 data——密钥只在真带的时候出来。
+//! 写成以 -- 开头的选项：旧的 edith 会说不认识，不会当成一句话去干活。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{IsTerminal, Read};
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use sha2::Digest;
+
+use crate::capabilities::Layer;
+use crate::import::{command_line, file_name, memory_key, without_secrets};
+use crate::skills::{field, split_header};
+use crate::{desk, home, mcp, memory, skills, subagents};
+
+/// 一个技能最多这么多文件、这么多字节
+const FILES: usize = 2000;
+const BYTES: u64 = 10 << 20;
+
+/// `edith --pack …` / `edith --unpack …`；不是这两个的回 None
+pub fn command(arguments: &[String]) -> Option<Result<(), String>> {
+    let (first, rest) = arguments.split_first()?;
+    let has = |option: &str| rest.iter().any(|argument| argument == option);
+    let list = has("--list");
+    let done = match first.as_str() {
+        "--pack" => {
+            if !list && std::io::stdout().is_terminal() {
+                return Some(Err("包里有密钥，不往屏幕上打：edith --pack | ssh 主机 edith --unpack".into()));
+            }
+            let picked = if has("--pick") { read_input().map(Some) } else { Ok(None) };
+            picked.map(|picked| {
+                let wanted: Option<HashSet<String>> =
+                    picked.map(|ids| ids.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect());
+                pack(list, wanted.as_ref())
+            })
+        }
+        "--unpack" => read_input().and_then(|bundle| if list { missing(&bundle) } else { unpack(&bundle) }),
+        _ => return None,
+    };
+    Some(done.map(|value| println!("{value}")))
+}
+
+fn read_input() -> Result<Value, String> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).map_err(|error| format!("读不了标准输入：{error}"))?;
+    serde_json::from_str(&text).map_err(|_| "标准输入里没有收到东西（要接在 edith --pack 后面）".into())
+}
+
+fn hash(key: &str) -> String {
+    sha2::Sha256::digest(key).iter().take(10).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+/// 同一样东西的认法
+fn key(item: &Value) -> String {
+    let name = text(item, "name");
+    match text(item, "kind") {
+        "memory" => memory_key(text(item, "text"), ""),
+        "model" => model_key(text(item, "url"), text(item, "model")),
+        "mcp" => format!("mcp|{}", crate::capabilities::clean_name(name).to_lowercase()),
+        kind => format!("{kind}|{}", name.to_lowercase()),
+    }
+}
+
+fn model_key(url: &str, model: &str) -> String {
+    format!("model|{}|{}", url.trim().trim_end_matches('/').to_lowercase(), model.trim().to_lowercase())
+}
+
+// MARK: 打包
+
+/// 只在这台上有用的地址：本地能力带来的、开在本机的服务
+fn elsewhere(url: &str) -> bool {
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).map(|rest| rest.split('/').next().unwrap_or(""));
+    host.is_some_and(|host| {
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        !name.is_empty() && name != "localhost" && !name.starts_with("127.") && name != "[::1]" && name != "0.0.0.0"
+    })
+}
+
+struct Packing<'a> {
+    list: bool,
+    wanted: Option<&'a HashSet<String>>,
+    items: Vec<Value>,
+    seen: HashSet<String>,
+    failed: Vec<String>,
+}
+
+impl Packing<'_> {
+    /// 要的才去取 data
+    fn add(&mut self, mut item: Value, data: impl FnOnce() -> Result<Value, String>) {
+        let id = hash(&key(&item));
+        if !self.seen.insert(id.clone()) || self.wanted.is_some_and(|wanted| !wanted.contains(&id)) {
+            return;
+        }
+        item["id"] = json!(id);
+        if !self.list {
+            match data() {
+                Ok(data) => item["data"] = data,
+                Err(error) => return self.failed.push(format!("{}：{error}", text(&item, "name"))),
+            }
+        }
+        self.items.push(item);
+    }
+
+    fn models(&mut self) {
+        let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+        let default = text(&config, "defaultEngine");
+        let mut top = json!({ "baseURL": config["baseURL"], "model": config["model"], "supportsTools": true });
+        for part in ["supportsVision", "visionChecked", "thinking"] {
+            if !config[part].is_null() {
+                top[part] = config[part].clone();
+            }
+        }
+        let top = (top, text(&config, "apiKey").to_string(), default.is_empty());
+        let engines = config["engines"].as_array().into_iter().flatten().filter(|engine| engine["disabled"] != true);
+        let engines = engines.map(|engine| {
+            let key = home::secret(text(engine, "apiKeySecret")).unwrap_or_default();
+            (engine.clone(), key, engine["id"] == default)
+        });
+        for (engine, key, default) in std::iter::once(top).chain(engines) {
+            let (url, model) = (text(&engine, "baseURL").to_string(), text(&engine, "model").to_string());
+            if model.is_empty() || !elsewhere(&url) {
+                continue;
+            }
+            let title = Some(text(&engine, "title")).filter(|title| !title.is_empty()).unwrap_or(&model);
+            let host = url.split('/').nth(2).unwrap_or("");
+            let item = json!({ "kind": "model", "name": title, "text": format!("{model} · {host}"), "url": url, "model": model, "locked": !key.is_empty() });
+            self.add(item, || Ok(json!({ "engine": engine, "key": key, "default": default })));
+        }
+    }
+
+    fn memories(&mut self) {
+        for item in memory::book().load() {
+            if text(&item, "state") == "active" && text(&item, "project").is_empty() {
+                let one = json!({ "kind": "memory", "name": "", "text": item["text"] });
+                self.add(one, || Ok(json!({ "kind": item["kind"], "pinned": item["pinned"] == true })));
+            }
+        }
+    }
+
+    fn servers(&mut self) {
+        let config = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
+        for (name, server) in config["mcpServers"].as_object().into_iter().flatten() {
+            let line = match server["url"].as_str() {
+                Some(url) => url.split('?').next().unwrap_or("").to_string(),
+                None => without_secrets(&command_line(server)),
+            };
+            if !line.is_empty() {
+                self.add(json!({ "kind": "mcp", "name": name, "text": line }), || Ok(server.clone()));
+            }
+        }
+    }
+
+    fn skills(&mut self) {
+        for (root, source) in skills::roots() {
+            if source == "项目" {
+                continue;
+            }
+            for folder in crate::import::children(&root) {
+                let Ok(about) = std::fs::read_to_string(folder.join("SKILL.md")) else { continue };
+                let about = field(&split_header(&about).0, "description").unwrap_or_default();
+                let one = json!({ "kind": "skill", "name": file_name(&folder), "text": about });
+                self.add(one, || {
+                    let mut files = Vec::new();
+                    read_folder(&folder, "", 0, &mut BYTES.clone(), &mut files).map(|_| json!(files))
+                });
+            }
+        }
+    }
+
+    /// 命令、子智能体：一个 .md 一个
+    fn defs(&mut self, kind: &str, roots: Vec<(PathBuf, &'static str)>) {
+        for (root, source) in roots {
+            if ["项目", "project"].contains(&source) {
+                continue;
+            }
+            for (name, file) in subagents::markdown_files(&root) {
+                let Ok(body) = std::fs::read_to_string(&file) else { continue };
+                let about = field(&split_header(&body).0, "description").unwrap_or_default();
+                // 插件带的（链过来的文件夹）跟着插件走
+                let first = name.split('/').next().unwrap_or("");
+                if name.contains('/') && root.join(first).is_symlink() {
+                    continue;
+                }
+                self.add(json!({ "kind": kind, "name": name, "text": about }), || Ok(json!(body)));
+            }
+        }
+    }
+}
+
+/// 文件夹里的每个文件：`{path, data, run（能不能跑）}`
+fn read_folder(dir: &Path, prefix: &str, depth: usize, left: &mut u64, files: &mut Vec<Value>) -> Result<(), String> {
+    if depth > 12 {
+        return Err("文件夹套得太深，没带".into());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|error| format!("读不了 {}：{error}", dir.display()))?.flatten() {
+        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+        if [".git", ".DS_Store", "node_modules", "__pycache__", ".venv"].contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(about) = std::fs::metadata(&path) else { continue };
+        let relative = format!("{prefix}{name}");
+        if about.is_dir() {
+            read_folder(&path, &format!("{relative}/"), depth + 1, left, files)?;
+        } else if about.is_file() {
+            if files.len() >= FILES || *left < about.len() {
+                return Err("太大了，没带".into());
+            }
+            *left -= about.len();
+            let data = std::fs::read(&path).map_err(|error| format!("读不了 {}：{error}", path.display()))?;
+            #[cfg(unix)]
+            let run = std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o111 != 0;
+            #[cfg(not(unix))]
+            let run = false;
+            files.push(json!({ "path": relative, "data": STANDARD.encode(data), "run": run }));
+        }
+    }
+    Ok(())
+}
+
+fn pack(list: bool, wanted: Option<&HashSet<String>>) -> Value {
+    let mut packing = Packing { list, wanted, items: Vec::new(), seen: HashSet::new(), failed: Vec::new() };
+    packing.models();
+    packing.memories();
+    packing.servers();
+    packing.skills();
+    packing.defs("command", crate::commands::roots());
+    packing.defs("agent", subagents::roots());
+    json!({ "items": packing.items, "failed": packing.failed })
+}
+
+// MARK: 放好
+
+/// 这台已经有的
+fn have() -> HashSet<String> {
+    // 归档了的也算有：忘掉的不再带回来
+    let mut have: HashSet<String> =
+        memory::book().load().iter().map(|item| memory_key(text(item, "text"), text(item, "project"))).collect();
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    have.insert(model_key(text(&config, "baseURL"), text(&config, "model")));
+    let known = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
+    have.extend(known["mcpServers"].as_object().into_iter().flatten().map(|(name, _)| key(&json!({ "kind": "mcp", "name": name }))));
+    for (root, source) in skills::roots() {
+        if source != "项目" {
+            let folders = crate::import::children(&root).into_iter().filter(|folder| folder.join("SKILL.md").is_file());
+            have.extend(folders.map(|folder| format!("skill|{}", file_name(&folder).to_lowercase())));
+        }
+    }
+    for (kind, roots) in [("command", crate::commands::roots()), ("agent", subagents::roots())] {
+        for (root, source) in roots {
+            if !["项目", "project"].contains(&source) {
+                have.extend(subagents::markdown_files(&root).into_iter().map(|(name, _)| format!("{kind}|{}", name.to_lowercase())));
+            }
+        }
+    }
+    have
+}
+
+/// 有这个模型没有；有、但没有能用的密钥的算缺（带过来补上）
+fn has_model(item: &Value) -> bool {
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let all = config["engines"].as_array().into_iter().flatten();
+    all.filter(|engine| model_key(text(engine, "baseURL"), text(engine, "model")) == key(item))
+        .any(|engine| item["locked"] != true || home::secret(text(engine, "apiKeySecret")).is_some())
+}
+
+fn items(bundle: &Value) -> Result<Vec<&Value>, String> {
+    let all = bundle["items"].as_array().ok_or("这不是 edith --pack 打的包")?;
+    let have = have();
+    Ok(all.iter().filter(|item| !have.contains(&key(item)) && !(item["kind"] == "model" && has_model(item))).collect())
+}
+
+/// 包里有、这台没有的
+fn missing(bundle: &Value) -> Result<Value, String> {
+    Ok(json!({ "items": items(bundle)?, "failed": bundle["failed"] }))
+}
+
+/// 名字、文件里的路径都拼进 ~/.edith 下面：不能跑到外面去
+fn inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = Path::new(relative);
+    let plain = path.components().all(|part| matches!(part, Component::Normal(_)));
+    if relative.is_empty() || !plain || relative.contains(['\\', ':', '\0']) {
+        return Err(format!("名字不对：{relative}"));
+    }
+    Ok(root.join(path))
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let bad = |error: std::io::Error| format!("写不了 {}：{error}", path.display());
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(bad)?;
+    std::fs::write(path, bytes).map_err(bad)
+}
+
+/// 先放到旁边再换名，放到一半不会被当成技能
+fn put_skill(name: &str, files: &Value) -> Result<(), String> {
+    let to = inside(&home::dir().join("skills"), name)?;
+    let half = to.with_file_name(format!(".{}-{}", file_name(&to), std::process::id()));
+    let all = || {
+        for file in files.as_array().ok_or("包里没有它的文件")? {
+            let path = inside(&half, text(file, "path"))?;
+            write(&path, &STANDARD.decode(text(file, "data")).map_err(|_| "文件坏了")?)?;
+            #[cfg(unix)]
+            if file["run"] == true {
+                let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+            }
+        }
+        std::fs::rename(&half, &to).map_err(|error| format!("放不进 {}：{error}", to.display()))
+    };
+    let done = all();
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&half);
+    }
+    done
+}
+
+fn put(item: &Value) -> Result<(), String> {
+    let (name, data) = (text(item, "name"), &item["data"]);
+    match text(item, "kind") {
+        "model" => desk::adopt_model(data),
+        "mcp" => mcp::save(name, data.clone(), Layer::Global),
+        "skill" => put_skill(name, data),
+        kind @ ("command" | "agent") => {
+            let path = inside(&home::dir().join(format!("{kind}s")), &format!("{name}.md"))?;
+            write(&path, data.as_str().ok_or("包里没有它的内容")?.as_bytes())
+        }
+        other => Err(format!("不认识这一类：{other}")),
+    }
+}
+
+/// 放进来：各几个，没成的为什么
+fn unpack(bundle: &Value) -> Result<Value, String> {
+    let mut counts = HashMap::from(["model", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
+    let mut failed: Vec<String> = bundle["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let mut memories = Vec::new();
+    for item in items(bundle)? {
+        if item["kind"] == "memory" {
+            let kind = text(&item["data"], "kind");
+            memories.push((text(item, "text").to_string(), kind, String::new(), "sync".to_string(), item["data"]["pinned"] == true));
+            continue;
+        }
+        match put(item) {
+            Ok(()) => *counts.get_mut(text(item, "kind")).unwrap() += 1,
+            Err(error) => failed.push(format!("{}：{error}", text(item, "name"))),
+        }
+    }
+    if !memories.is_empty() {
+        let count = memories.len();
+        match memory::book().add_all(memories) {
+            Ok(()) => *counts.get_mut("memory").unwrap() = count,
+            Err(error) => failed.push(format!("记忆：{error}")),
+        }
+    }
+    let mut out = json!(counts);
+    out["failed"] = json!(failed);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_what_only_works_here() {
+        for url in ["https://api.x.com/v1", "http://192.168.1.2:8080/v1", "https://localhost.example.com/v1"] {
+            assert!(elsewhere(url), "{url}");
+        }
+        for url in ["http://127.0.0.1:18555/v1", "http://localhost/v1", "http://[::1]:80/v1", "power://llm", ""] {
+            assert!(!elsewhere(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn stays_inside() {
+        let root = Path::new("/r");
+        assert_eq!(inside(root, "a/b.md").unwrap(), Path::new("/r/a/b.md"));
+        for bad in ["", "../a", "a/../../b", "/etc/x", "C:\\x", "a\\b", "."] {
+            assert!(inside(root, bad).is_err(), "{bad}");
+        }
+    }
+}

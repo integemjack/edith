@@ -61,7 +61,7 @@ impl Item {
     }
 }
 
-fn memory_key(text: &str, project: &str) -> String {
+pub fn memory_key(text: &str, project: &str) -> String {
     let letters: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
     format!("memory|{letters}|{project}")
 }
@@ -71,7 +71,7 @@ fn read(path: &Path) -> String {
 }
 
 /// 文件夹里的东西，按名字排；点开头的不要
-fn children(dir: &Path) -> Vec<PathBuf> {
+pub fn children(dir: &Path) -> Vec<PathBuf> {
     let hidden = |path: &PathBuf| path.file_name().is_none_or(|name| name.to_string_lossy().starts_with('.'));
     let mut all: Vec<PathBuf> =
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|p| !hidden(p)).collect();
@@ -79,12 +79,12 @@ fn children(dir: &Path) -> Vec<PathBuf> {
     all
 }
 
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// 认出来的密钥不带过来
-fn without_secrets(text: &str) -> String {
+pub fn without_secrets(text: &str) -> String {
     let mut found = friday_core::secret_guard::shared().detect(text, false);
     found.sort_by_key(|one| std::cmp::Reverse(one.start));
     let mut text = text.to_string();
@@ -278,7 +278,7 @@ fn server(value: &Value) -> Option<Value> {
     (some("command") || some("url")).then_some(Value::Object(config))
 }
 
-fn command_line(config: &Value) -> String {
+pub fn command_line(config: &Value) -> String {
     let args = config["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
     config["command"].as_str().into_iter().chain(args).collect::<Vec<_>>().join(" ")
 }
@@ -340,7 +340,7 @@ pub fn take(params: &Value) -> Result<Value, String> {
         let kind = item.kind();
         let done = match item.what {
             What::Memory { kind, project } => {
-                memories.push((item.text, kind, project, format!("import:{}", item.from)));
+                memories.push((item.text, kind, project, format!("import:{}", item.from), false));
                 continue;
             }
             What::Server(config) => crate::mcp::save(&item.name, config, Layer::Global),

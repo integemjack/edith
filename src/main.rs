@@ -28,6 +28,7 @@ mod memory;
 mod merge;
 mod migrate;
 mod mind;
+mod pack;
 mod permissions;
 mod protocol;
 mod question;
@@ -81,6 +82,7 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
   edith tools install <工具>       下载、装上（edith-websocket、edith-connect……；能力要用时也会自己下）
   edith tools remove <工具>        去掉
   edith tools run <工具> [参数…]   跑装好的（和 edith 放在一起的也算），没装就说没装
+  edith --pack | ssh <主机> edith --unpack   把这台的模型和密钥、记忆、MCP 服务、技能、命令、子智能体带到那台（已经有的不盖；--list 只看缺什么）
   edith friday install [--force]   让 Friday 客户端连这台时用 EDITH（装 edith-friday 当 ~/.friday-server/bin/friday-server；uninstall 换回去）
 
 选项：
@@ -185,6 +187,9 @@ fn main() {
     if matches!(arguments.first().map(String::as_str), Some("-V" | "--version")) {
         println!("edith {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if let Some(done) = pack::command(&arguments) {
+        return exit_on(done);
     }
     // 后面的都是那个工具的参数，不归 parse
     if let [tools, run, name, rest @ ..] = &arguments[..]

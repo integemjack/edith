@@ -27,7 +27,7 @@ pub struct Command {
 }
 
 /// 找命令的目录（先找的同名优先，次序同 Friday 的网关）
-fn roots() -> Vec<(PathBuf, &'static str)> {
+pub fn roots() -> Vec<(PathBuf, &'static str)> {
     let mut roots = Vec::new();
     if crate::trust::allowed() {
         for name in [".edith", ".friday", ".claude"] {
