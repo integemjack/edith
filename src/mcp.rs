@@ -247,6 +247,7 @@ pub fn save(name: &str, config: Value, layer: Layer) -> Result<(), String> {
 
 /// 改那一层里的一项；None 是去掉。文件读不懂时不改（免得把别的都丢了）
 fn write(layer: Layer, key: &str, config: Option<Value>) -> Result<(), String> {
+    let _hold = home::hold();
     let path = layer_path(layer);
     if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
         return Err(format!("{} 读不懂，没有改", path.display()));

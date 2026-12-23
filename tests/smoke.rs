@@ -550,8 +550,13 @@ fn carries_a_conversation_to_another_place() {
     assert_eq!((&done["state"], &done["kept"], &done["id"]), (&"more".into(), &1.into(), &id.into()));
     assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "这边后来改的");
     assert_eq!((talks(&here).len(), talks(&here)[0].2.contains("那边说的")), (1, true));
-    assert_eq!(back(&["--over"])["written"], 1);
+    let done = back(&["--over"]);
+    assert_eq!((&done["written"], &done["replaced"]), (&1.into(), &1.into()));
     assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "二");
+    // 换掉的留了一份
+    let aside = Path::new(done["aside"].as_str().unwrap());
+    assert!(aside.starts_with(here.join(".edith/trash")), "{done}");
+    assert_eq!(std::fs::read_to_string(aside.join("b.txt")).unwrap(), "这边后来改的");
 
     // 内容一样、时间不一样的（两台各自 clone 的）不算改过
     let touched = std::fs::File::options().write(true).open(dest.join("b.txt")).unwrap();

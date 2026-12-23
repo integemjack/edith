@@ -28,7 +28,7 @@ fn read() -> Value {
 }
 
 fn update(change: impl FnOnce(&mut Value)) -> Result<(), String> {
-    let _one = WRITING.lock().unwrap();
+    let (_hold, _one) = (home::hold(), WRITING.lock().unwrap());
     let file = path();
     // 在、但读不懂（别的版本写的、坏了）：不动它，免得把别人记的清掉
     if file.exists() && home::read_json(&file).is_none_or(|value| !value.is_object()) {
@@ -132,24 +132,22 @@ fn secret_name(url: &str, wanted: &str) -> String {
 }
 
 pub fn store_secret(name: &str, value: &str) -> Result<(), String> {
+    let _hold = home::hold();
     let path = home::secrets_path();
     if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
         return Err(format!("{} 读不懂，没有改", path.display()));
     }
     let mut all = home::read_json(&path).unwrap_or_else(|| json!({}));
     all[name] = json!(value);
-    home::write_json(&path, &all)?;
-    home::only_mine(&path);
-    Ok(())
+    home::write_private(&path, &all)
 }
 
 pub fn drop_secret(name: &str) -> Result<(), String> {
+    let _hold = home::hold();
     let path = home::secrets_path();
     let mut all = home::read_json(&path).filter(Value::is_object).ok_or_else(|| format!("{} 读不懂，没有改", path.display()))?;
     all.as_object_mut().unwrap().remove(name).ok_or("没有这个密钥")?;
-    home::write_json(&path, &all)?;
-    home::only_mine(&path);
-    Ok(())
+    home::write_private(&path, &all)
 }
 
 /// 同名的密钥这台已经有、值不一样：另起一个名字，不把原来的换掉（同一把以前另起过名字的用那个）
@@ -164,7 +162,7 @@ pub fn free_name(name: String, key: &str) -> String {
 
 /// 改 config.json：读不懂的不动（同 friday.json）
 fn configure(change: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
-    let _one = WRITING.lock().unwrap();
+    let (_hold, _one) = (home::hold(), WRITING.lock().unwrap());
     let path = home::dir().join("config.json");
     if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
         return Err(format!("{} 读不懂，没有改", path.display()));

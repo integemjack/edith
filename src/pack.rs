@@ -114,6 +114,7 @@ fn service_item(entry: &Value) -> Value {
 
 /// 新加一个；有同样的、只是没密钥的补上密钥
 fn adopt_service(item: &Value) -> Result<(), String> {
+    let _hold = home::hold();
     let (mut entry, secret) = (item["data"]["entry"].clone(), text(&item["data"], "key"));
     let mut name = service_secret(&entry).ok_or("不认识这种在线服务")?;
     if services_path().exists() && home::read_json(&services_path()).is_none() {

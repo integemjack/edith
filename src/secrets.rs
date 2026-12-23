@@ -27,7 +27,7 @@ pub fn spec() -> Value {
     friday_core::tool_defs::make_spec(NAME, "", &parameters, &Default::default(), None)
 }
 
-/// 改密钥库的一次一个（读、改、写是一段）
+/// 改密钥库的一次一个（读、改、写是一段）；别的进程也在写，另外拿着 home::hold
 static ONE: Mutex<()> = Mutex::new(());
 
 /// 密钥库（和 Friday 同一套：secrets.json 是值，secrets-meta.json 记哪些是自动收进来的、哪些说了不是密钥）。
@@ -49,7 +49,7 @@ pub fn value(name: &str) -> Option<String> {
 
 /// 用户的话、工具的结果进来时：认出来的密钥收进库，连同库里已有的一起换成名字。返回换过的、新收了哪几个
 pub fn take(text: &str, source: &str) -> (String, Vec<String>) {
-    let _one = ONE.lock().unwrap();
+    let (_hold, _one) = (home::hold(), ONE.lock().unwrap());
     let path = home::secrets_path();
     if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
         return (text.to_string(), Vec::new()); // 读不懂的不去盖它
@@ -63,7 +63,7 @@ pub fn take(text: &str, source: &str) -> (String, Vec<String>) {
 
 /// 收一个找出来的（sweep.rs），返回叫什么：库里有这个值就用原来的名字，名字被别的占了就加 _2、_3
 pub fn keep(name: &str, value: &str, source: &str) -> Result<String, String> {
-    let _one = ONE.lock().unwrap();
+    let (_hold, _one) = (home::hold(), ONE.lock().unwrap());
     let path = home::secrets_path();
     if path.exists() && home::read_json(&path).is_none_or(|all| !all.is_object()) {
         return Err(format!("{} 读不懂，没有改", path.display()));
@@ -90,7 +90,7 @@ pub fn keep(name: &str, value: &str, source: &str) -> Result<String, String> {
 
 /// 用户自己给的：以前自动收进来的、说过不是密钥的同名记录作废
 fn store(name: &str, value: &str) -> Result<(), String> {
-    let _one = ONE.lock().unwrap();
+    let (_hold, _one) = (home::hold(), ONE.lock().unwrap());
     crate::desk::store_secret(name, value)?;
     vault().set(name, value);
     Ok(())
@@ -212,7 +212,7 @@ pub fn serve(method: &str, params: &Value) -> Result<Value, String> {
         return Ok(json!({}));
     }
     if method == "secrets.release" {
-        let _one = ONE.lock().unwrap();
+        let (_hold, _one) = (home::hold(), ONE.lock().unwrap());
         return if vault().mark_not_secret(&name) { Ok(json!({})) } else { Err("没有这个密钥".into()) };
     }
     let name = name.to_uppercase();

@@ -195,7 +195,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
 
 ## 用法
 
-把一段会话带到另一台接着聊：`edith --give <目录> <会话> | ssh <主机> edith --take <目录>`（carry.rs）。会话、附件、子 Agent 记录和项目文件一起，里面的路径换成那边的；会话只往后接，各聊各的另存一段；选的模型、权限（「完全」除外）和改过哪些文件的记录也带，那边有的不动；那边改得更晚的文件不动，`--over` 才换。
+把一段会话带到另一台接着聊：`edith --give <目录> <会话> | ssh <主机> edith --take <目录>`（carry.rs）。会话、附件、子 Agent 记录和项目文件一起，里面的路径换成那边的；会话只往后接，各聊各的另存一段；选的模型、权限（「完全」除外）和改过哪些文件的记录也带，那边有的不动；那边改得更晚的文件不动，`--over` 才换；换掉的旧文件留一份在那边的 `~/.edith/trash`（结果里的 `replaced`、`aside`）。
 
 ```
 edith "把 src 里的 TODO 列成清单"        在这个目录干一件事（新会话；能力中途补充的、排着的也干完再退出）
@@ -229,6 +229,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 | `config.json` | 模型（顶层的、`engines`、`defaultEngine`）；`searxng`（可选，搜网页用自己的 SearXNG）；`permissions`（审批：mode、allow、deny、additionalDirectories）；`systemPrompt`、`disabledTools`、`defaultPermissionMode` |
 | `secrets.json` | 密钥库：`engines` 按名字引用的密钥（只有自己能读）；`secrets-meta.json` 记哪些是自动收进来的、哪些说了不是密钥 |
 | `memory.json` | 记忆库 |
+| `.writing` | 锁：改上面这几份和 `friday.json`、`mcp.json` 的程序（各目录的大脑、网关）读、改、写时拿着它，不互相盖掉。这几份有读不懂的（手改漏了逗号）一律不改，说出来 |
 | `friday.json` | edith-friday 网关自己记的：置顶、草稿、每段会话选的档位、分出去的各支、最近一轮怎么结束的（edith.tools 的 docs/FRIDAY.md） |
 | `trust.json` | 信任了哪些目录的项目 / 本地配置（按内容哈希） |
 | `capabilities.json`、`mcp.json` | 全局那层的能力、MCP 服务（[协议 §8](CAPABILITY-PROTOCOL.md#8-配置capabilitiesjson)、[§9](CAPABILITY-PROTOCOL.md#9-mcp-服务)） |

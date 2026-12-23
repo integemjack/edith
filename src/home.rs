@@ -181,6 +181,49 @@ pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     friday_core::writer::write_now(path, text.as_bytes()).map_err(|error| format!("写不了 {}：{error}", path.display()))
 }
 
+/// 改几个进程都在写的文件时拿着（密钥库、模型配置、记忆、friday.json：各目录的大脑、edith-friday 网关都读回来、改、整个写回去），
+/// 不然两边同时改，后写的会把先写的盖掉。同一个线程里可以套着拿。网关用的是同一个文件：~/.edith/.writing
+pub struct Hold;
+
+thread_local! {
+    static HELD: std::cell::RefCell<(usize, Option<std::fs::File>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+pub fn hold() -> Hold {
+    HELD.with_borrow_mut(|(depth, file)| {
+        *depth += 1;
+        if *depth > 1 {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dir());
+        // 只追加打开的在 Windows 上锁不住：要带 read
+        let Ok(lock) = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dir().join(".writing")) else { return };
+        // 拿着的都是写个小文件的工夫；真有卡住的，等够了照样写，不能一起卡住
+        for _ in 0..1000 {
+            match lock.try_lock() {
+                Ok(()) => {
+                    *file = Some(lock);
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    Hold
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|(depth, file)| {
+            *depth -= 1;
+            if *depth == 0 {
+                *file = None;
+            }
+        });
+    }
+}
+
 /// 改成只有自己能读（里面有密钥的）
 pub fn only_mine(_path: &Path) {
     #[cfg(unix)]

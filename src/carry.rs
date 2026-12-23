@@ -4,6 +4,7 @@
 //! - 这段选的模型、思考档、工作方式、权限：那边没选过的才照这边的；「都不问」不带；
 //! - 改过哪些文件的记录（撤回用的原样）：那边的文件和这边现在一样的才记，对不上的撤回会改错；
 //! - 项目文件（git 仓库按 .gitignore 筛，不带 .git）：那边没有的、更旧的才写；那边改得更晚的不动，`--over` 才换；多出来的不删。
+//!   换掉的留一份在 `~/.edith/trash`：那边可能有没提交的改动。
 //!
 //! 桌面端先用 `--list` 看要带什么（`--give … --list | --take … --list`），再把要的文件从标准输入给 `--give … --pick`。
 //!
@@ -633,7 +634,8 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
     }
 
     std::fs::create_dir_all(&to).map_err(|error| format!("建不了 {}：{error}", to.display()))?;
-    let (mut written, mut kept, mut failed) = (0, 0, Vec::new());
+    let (mut written, mut kept, mut replaced, mut failed) = (0, 0, 0, Vec::new());
+    let aside = home::dir().join("trash").join(format!("{}-换掉的-{}", file_name(&to), chrono::Local::now().format("%Y%m%d%H%M%S%3f")));
     let staged = Staged(home::project_dir().join("changes").join(format!(".{}", uuid::Uuid::new_v4().simple())));
     loop {
         let file = line(&mut input).map_err(|_| format!("没有收全：带过来 {written} 个文件，会话还没放；再来一次，到了的不重传"))?;
@@ -657,7 +659,12 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
                 kept += 1;
                 Ok(false)
             }
-            Ok((_, at)) => put(&at, &mut body, &file).map(|()| true),
+            Ok((had, at)) => {
+                let old = kind == "project" && had != Have::No;
+                let put = if old { set_aside(&at, &aside.join(&path)) } else { Ok(()) }.and_then(|()| put(&at, &mut body, &file));
+                replaced += (old && put.is_ok()) as usize;
+                put.map(|()| true)
+            }
         };
         // 没写的那些也要读过去
         std::io::copy(&mut body, &mut std::io::sink()).map_err(|error| format!("读不了标准输入：{error}"))?;
@@ -710,8 +717,20 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
     }
     Ok(
         json!({ "state": state, "id": session.id, "title": session.title, "dir": shown(&to), "written": written, "kept": kept, "failed": failed,
-        "missed": missed }),
+        "missed": missed, "replaced": replaced, "aside": if replaced > 0 { shown(&aside) } else { String::new() } }),
     )
+}
+
+/// 换掉之前留一份：同一块盘上只是多挂一个名字，不占地方
+fn set_aside(at: &Path, to: &Path) -> Result<(), String> {
+    let keep = || -> std::io::Result<()> {
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        if std::fs::symlink_metadata(at)?.is_symlink() {
+            return std::fs::rename(at, to);
+        }
+        std::fs::hard_link(at, to).or_else(|_| std::fs::copy(at, to).map(|_| ()))
+    };
+    keep().map_err(|error| format!("原来的留不下来，没换：{error}"))
 }
 
 /// 写到旁边、改好时间再换上：写到一半断了，原来的还在

@@ -1680,3 +1680,26 @@ fn tools_list_for_the_settings_page() {
     assert_eq!(listing["disabled"], json!(["web_search"]));
     assert!(listing["skills"].as_array().unwrap().iter().any(|skill| skill["name"] == "demo"));
 }
+
+/// 两个目录各一个大脑，同时存密钥：都写 secrets.json，一个也不能少
+#[test]
+fn secrets_saved_at_once_are_all_kept() {
+    let (work, home) = scratch("secrets-at-once");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let desks = ["甲", "乙"].map(|name| {
+        let work = work.join(name);
+        std::fs::create_dir_all(work.join(".edith")).unwrap();
+        Desk::attach(&home, model.port, &work)
+    });
+    std::thread::scope(|scope| {
+        for (which, mut desk) in desks.into_iter().enumerate() {
+            scope.spawn(move || {
+                for n in 0..60 {
+                    desk.ask("secrets.set", json!({ "name": format!("KEY_{which}_{n}"), "value": format!("value-{which}-{n}") })).unwrap();
+                }
+            });
+        }
+    });
+    let all: Value = serde_json::from_slice(&std::fs::read(home.join("secrets.json")).unwrap()).unwrap();
+    assert_eq!(all.as_object().unwrap().len(), 120);
+}

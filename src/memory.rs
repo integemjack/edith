@@ -86,12 +86,16 @@ impl Book {
     }
 
     fn store(&self, items: &[Value]) -> Result<(), String> {
+        // 在、但读不懂：读出来是空的，写回去就全没了
+        if self.0.exists() && home::read_json(&self.0).is_none_or(|value| !value["items"].is_array()) {
+            return Err(format!("{} 读不懂，没有改", self.0.display()));
+        }
         home::write_json(&self.0, &json!({ "items": items }))
     }
 
     /// 记一条（save_memory；replaces 改掉那条）：同一句话、同一个项目的已有那条就更新它（归档了的恢复）
     pub fn save(&self, text_value: &str, kind: &str, project: &str, replaces: Option<&str>, source: &str) -> Result<Value, String> {
-        let _guard = LOCK.lock().unwrap();
+        let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
         let mut items = self.load();
         let kind = if ["preference", "fact", "decision", "correction", "experience", "habit", "routine"].contains(&kind) {
             kind
@@ -135,7 +139,7 @@ impl Book {
 
     /// 一次记好几条（import.rs：别的工具里的，查过重了）：(正文, kind, project, source)
     pub fn add_all(&self, all: Vec<(String, &str, String, String, bool)>) -> Result<(), String> {
-        let _guard = LOCK.lock().unwrap();
+        let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
         let (mut items, stamp) = (self.load(), now());
         for (text, kind, project, source, pinned) in all {
             items.push(json!({
@@ -202,7 +206,7 @@ impl Book {
     }
 
     fn edit(&self, id: &str, change: impl FnOnce(&mut Vec<Value>, usize)) -> Result<(), String> {
-        let _guard = LOCK.lock().unwrap();
+        let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
         let mut items = self.load();
         let index = items.iter().position(|item| text(item, "id") == id).ok_or(format!("没有编号 {id} 的记忆"))?;
         change(&mut items, index);
@@ -214,7 +218,7 @@ impl Book {
         if ids.is_empty() {
             return;
         }
-        let _guard = LOCK.lock().unwrap();
+        let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
         let mut items = self.load();
         let stamp = now();
         for item in items.iter_mut().filter(|item| ids.iter().any(|id| id == text(item, "id"))) {
