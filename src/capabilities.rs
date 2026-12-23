@@ -100,6 +100,8 @@ pub struct Capability {
     /// 正在做的动作：call → (会话, 轮)（进度推到那一轮）
     acting: Mutex<HashMap<String, (String, String)>>,
     listener: Mutex<Option<u64>>,
+    /// 上次给它的会话列表（会话 → 那一行）：`sessions.list` 带 `delta` 的只回变了的
+    listed: Mutex<HashMap<String, Value>>,
 }
 
 static CAPABILITIES: LazyLock<RwLock<BTreeMap<String, Arc<Capability>>>> = LazyLock::new(|| RwLock::new(BTreeMap::new()));
@@ -537,6 +539,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         asked: Mutex::new(HashSet::new()),
         acting: Mutex::new(HashMap::new()),
         listener: Mutex::new(None),
+        listed: Mutex::new(HashMap::new()),
     });
     let current: Arc<Mutex<Weak<Capability>>> = Arc::new(Mutex::new(Arc::downgrade(&shell)));
     {
@@ -605,6 +608,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         asked: Mutex::new(HashSet::new()),
         acting: Mutex::new(HashMap::new()),
         listener: Mutex::new(None),
+        listed: Mutex::new(HashMap::new()),
     });
     *current.lock().unwrap() = Arc::downgrade(&capability);
     // 事件：订了的类型、它自己 ask 的那几轮
@@ -959,31 +963,40 @@ impl Capability {
             }
             "sessions.list" => {
                 let pinned = crate::desk::pinned();
-                Ok(Value::Array(
-                    sessions::list()
-                        .iter()
-                        .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
-                        .map(|session| {
-                            let mut summary = session.summary();
-                            let current = mind::current(&session.id);
-                            summary["working"] = json!(current.is_some());
-                            // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
-                            if let Some((turn, text)) = current {
-                                summary["turn"] = json!({ "id": turn, "text": text });
-                                summary["waiting"] = json!(mind::waiting(&session.id));
-                            }
-                            let queue = mind::queue_of(&session.id);
-                            if !queue.is_empty() {
-                                summary["queue"] =
-                                    json!(queue.iter().map(|(turn, text)| json!({ "turn": turn, "text": text })).collect::<Vec<_>>());
-                            }
-                            if pinned.contains(&session.id.to_lowercase()) {
-                                summary["pinned"] = json!(true);
-                            }
-                            summary
-                        })
-                        .collect(),
-                ))
+                // 锁到回话为止：两条同时来也不会对着旧的比
+                let mut listed = self.listed.lock().unwrap();
+                let all: Vec<Value> = sessions::list()
+                    .iter()
+                    .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
+                    .map(|session| {
+                        let mut summary = session.summary();
+                        let current = mind::current(&session.id);
+                        summary["working"] = json!(current.is_some());
+                        // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
+                        if let Some((turn, text)) = current {
+                            summary["turn"] = json!({ "id": turn, "text": text });
+                            summary["waiting"] = json!(mind::waiting(&session.id));
+                        }
+                        let queue = mind::queue_of(&session.id);
+                        if !queue.is_empty() {
+                            summary["queue"] =
+                                json!(queue.iter().map(|(turn, text)| json!({ "turn": turn, "text": text })).collect::<Vec<_>>());
+                        }
+                        if pinned.contains(&session.id.to_lowercase()) {
+                            summary["pinned"] = json!(true);
+                        }
+                        summary
+                    })
+                    .collect();
+                if params["delta"] != true {
+                    return Ok(Value::Array(all));
+                }
+                let now: HashMap<String, Value> =
+                    all.iter().map(|row| (row["id"].as_str().unwrap_or("").to_string(), row.clone())).collect();
+                let had = std::mem::replace(&mut *listed, now);
+                let gone: Vec<&String> = had.keys().filter(|id| !listed.contains_key(*id)).collect();
+                let changed: Vec<&Value> = all.iter().filter(|row| row["id"].as_str().and_then(|id| had.get(id)) != Some(row)).collect();
+                Ok(json!({ "sessions": changed, "gone": gone }))
             }
             "sessions.create" => {
                 let cwd = match params.get("cwd").and_then(Value::as_str) {

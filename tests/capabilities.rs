@@ -968,8 +968,16 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     assert!(done["error"].is_null() && !done["answer"].as_str().unwrap().is_empty(), "{done}");
     assert_eq!(desk.ask("sessions.rename", json!({ "id": id, "title": " 新 名字\n" })).unwrap()["title"], "新 名字");
     assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["title"], "新 名字");
+    // 带 delta：第一次全给，之后只给变了的、没了的
+    assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap()["sessions"][0]["title"], "新 名字");
+    assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap(), json!({ "sessions": [], "gone": [] }));
     desk.ask("sessions.pin", json!({ "id": id })).unwrap();
     assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["pinned"], true);
+    assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap()["sessions"][0]["pinned"], true);
+    let short = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].clone();
+    assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap()["sessions"].as_array().unwrap().len(), 1);
+    desk.ask("sessions.remove", json!({ "id": short })).unwrap();
+    assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap(), json!({ "sessions": [], "gone": [short] }));
     desk.ask("sessions.pin", json!({ "id": id, "pinned": false })).unwrap();
     assert!(desk.ask("sessions.list", json!({})).unwrap()[0]["pinned"].is_null());
     assert!(desk.ask("sessions.pin", json!({ "id": "没有" })).is_err());
