@@ -395,7 +395,7 @@ fn mode_allows(name: &str, arguments: &Map<String, Value>, mode: Option<&str>, s
         Some("full") => true,
         Some("auto") => {
             !friday_core::approval::is_destructive(name, command, cfg!(windows))
-                && !friday_core::approval::is_system_change(name, command, path)
+                && !(home::stops("system") && friday_core::approval::is_system_change(name, command, path))
                 && !stop
         }
         _ => false,

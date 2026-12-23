@@ -154,7 +154,10 @@ pub fn main_followup(request: &str, blocks: &[MessageBlock], delegates: bool, do
         return Some(Followup {
             kind: Kind::Plan,
             notice: "交给你的像是方案而不是结果，已要求直接做完".into(),
-            prompt: delivery::main_prompt("", "", None),
+            prompt: {
+                let (stops, off) = crate::home::stop_words();
+                delivery::main_prompt(&stops, &off, None)
+            },
         });
     }
     // 只说了一句下一步就停了（这一轮派了子智能体的不算：「交给子 Agent 去做，做完汇总」是正常的收尾）
@@ -219,7 +222,8 @@ pub fn review_hint(task: &str, result: &str, blocks: &[MessageBlock]) -> Option<
     } else {
         delivery::unverified_writes(blocks, &permissions, cfg!(windows))
     };
-    delivery::review_hint(result, &unverified, still_plan, "", "", None)
+    let (stops, off) = crate::home::stop_words();
+    delivery::review_hint(result, &unverified, still_plan, &stops, &off, None)
 }
 
 /// 一段运行记录给模型看（read_agent_log）

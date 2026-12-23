@@ -241,6 +241,7 @@ fn on_demand(context: &Context) -> String {
         crate::skills::prompt(),
         crate::memory::prompt(),
         crate::secrets::prompt(),
+        crate::home::stop_words().1,
         crate::home::extra_prompt(),
     ]
     .into_iter()

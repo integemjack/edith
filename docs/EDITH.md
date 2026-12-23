@@ -226,7 +226,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 
 | 文件 | 内容 |
 |---|---|
-| `config.json` | 模型（顶层的、`engines`、`defaultEngine`）；`searxng`（可选，搜网页用自己的 SearXNG）；`permissions`（审批：mode、allow、deny、additionalDirectories）；`systemPrompt`、`disabledTools`、`defaultPermissionMode` |
+| `config.json` | 模型（顶层的、`engines`、`defaultEngine`）；`searxng`（可选，搜网页用自己的 SearXNG）；`permissions`（审批：mode、allow、deny、additionalDirectories）；`systemPrompt`、`disabledTools`、`defaultPermissionMode`；`userStopsOff`（不用停下来交给用户的几类：`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`，没写的都停） |
 | `secrets.json` | 密钥库：`engines` 按名字引用的密钥（只有自己能读）；`secrets-meta.json` 记哪些是自动收进来的、哪些说了不是密钥 |
 | `memory.json` | 记忆库 |
 | `.writing` | 锁：改上面这几份和 `friday.json`、`mcp.json` 的程序（各目录的大脑、网关）读、改、写时拿着它，不互相盖掉。这几份有读不懂的（手改漏了逗号）一律不改，说出来 |
