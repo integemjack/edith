@@ -404,6 +404,20 @@ pub fn default_mode(mode: Option<&str>) -> Result<Value, String> {
     Ok(json!({ "mode": usual_mode(&home::read_json(&home::dir().join("config.json")).unwrap_or_default()) }))
 }
 
+/// 看、改用户自己写的那段系统提示（config.json 的 systemPrompt，和 Friday 设置里的「系统提示词」是同一份）：给了 text 就先改，空的是不要了
+pub fn own_prompt(text: Option<&str>) -> Result<Value, String> {
+    if let Some(text) = text.map(str::trim) {
+        configure(|config| {
+            match text.is_empty() {
+                true => drop(config.as_object_mut().map(|all| all.remove("systemPrompt"))),
+                false => config["systemPrompt"] = json!(text),
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "text": home::extra_prompt() }))
+}
+
 /// 关掉 / 打开一个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
 pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
     configure(|config| {
@@ -916,6 +930,22 @@ mod tests {
 
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": text })
+    }
+
+    #[test]
+    fn keeps_the_owners_prompt() {
+        let _home = home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        home::write_json(&home.join("config.json"), &json!({ "model": "m" })).unwrap();
+        assert_eq!(own_prompt(None).unwrap()["text"], "");
+        assert_eq!(own_prompt(Some(" 先说结论\n")).unwrap()["text"], "先说结论");
+        assert_eq!((own_prompt(None).unwrap()["text"].as_str(), home::extra_prompt().as_str()), (Some("先说结论"), "先说结论"));
+        // 清掉就没有这一项，别的不动
+        own_prompt(Some("")).unwrap();
+        assert_eq!(home::read_json(&home.join("config.json")).unwrap(), json!({ "model": "m" }));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
