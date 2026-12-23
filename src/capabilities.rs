@@ -719,9 +719,10 @@ impl Capability {
             self.pending.lock().unwrap().remove(&id);
             return Err(json!({ "code": protocol::INTERNAL_ERROR, "message": GONE }));
         }
-        let deadline = Instant::now() + timeout;
+        let asked = Instant::now();
+        let deadline = asked + timeout;
         loop {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
+            match receiver.recv_timeout(glance(asked)) {
                 Ok(outcome) => return outcome,
                 Err(RecvTimeoutError::Disconnected) => return Err(json!({ "code": protocol::INTERNAL_ERROR, "message": GONE })),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1728,6 +1729,7 @@ fn first_answer<T>(
     let mut asked: Vec<Arc<Capability>> = Vec::new();
     let mut waiting = 0;
     let mut outcome = None;
+    let since = Instant::now();
     while !cancel.load(Ordering::Relaxed) {
         for capability in native() {
             if !can(&capability) || asked.iter().any(|one| Arc::ptr_eq(one, &capability)) {
@@ -1748,7 +1750,7 @@ fn first_answer<T>(
         if outcome.is_some() {
             break;
         }
-        match receiver.recv_timeout(Duration::from_millis(100)) {
+        match receiver.recv_timeout(glance(since)) {
             Ok((name, Ok(result))) => {
                 outcome = Some(parse(&name, Ok(result)));
                 break;
@@ -1768,6 +1770,11 @@ fn first_answer<T>(
         capability.notify(&format!("{method}.cancel"), done.clone());
     }
     outcome
+}
+
+/// 等回话时隔多久看一眼「停了没有」：刚开始 0.1 秒，等久了 0.5 秒（等人批准可能等一夜，别一直醒着）
+pub fn glance(since: Instant) -> Duration {
+    Duration::from_millis(if since.elapsed().as_secs() < 5 { 100 } else { 500 })
 }
 
 /// 请能力批准（approve 请求）。who：只问这一个（交话的那个能力）；None：问全部能批准的全权能力

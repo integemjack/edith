@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -50,8 +50,8 @@ impl Link {
     }
 }
 
-/// 接上去。task：一次干完就退的那件事（None：一句一句聊）。interrupted：Ctrl+C 的标记（main 装的处理）
-pub fn run(entry: &Value, task: Option<String>, quiet: bool, verbose: bool, interrupted: &'static AtomicBool) -> Result<(), String> {
+/// 接上去。task：一次干完就退的那件事（None：一句一句聊）
+pub fn run(entry: &Value, task: Option<String>, quiet: bool, verbose: bool) -> Result<(), String> {
     let stream = instance::connect(entry)?;
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
     let link = Arc::new(Link {
@@ -84,10 +84,8 @@ pub fn run(entry: &Value, task: Option<String>, quiet: bool, verbose: bool, inte
         let link = link.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if !interrupted.swap(false, Ordering::SeqCst) {
-                    continue;
-                }
+                crate::wait_interrupt();
+                crate::INTERRUPTED.store(false, Ordering::SeqCst);
                 if link.working.lock().unwrap().is_some() {
                     link.request("sessions.stop", json!({}));
                 } else {

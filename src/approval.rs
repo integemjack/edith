@@ -625,9 +625,10 @@ fn terminal(request: &Value, cancel: &AtomicBool) -> Option<Decision> {
     *PENDING.lock().unwrap() = Some(sender);
     eprint!("\n{}", prompt_text(request["summary"].as_str().unwrap_or("")));
     let _ = std::io::stderr().flush();
-    let deadline = Instant::now() + WAIT;
+    let asked = Instant::now();
+    let deadline = asked + WAIT;
     loop {
-        match receiver.recv_timeout(Duration::from_millis(100)) {
+        match receiver.recv_timeout(crate::capabilities::glance(asked)) {
             Ok(decision) => return Some(decision),
             Err(RecvTimeoutError::Disconnected) => return Some(Decision::Deny(String::new())),
             Err(RecvTimeoutError::Timeout) => {}

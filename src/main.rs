@@ -104,6 +104,9 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
 
 /// Ctrl+C：干活时第一次让这一轮停下，第二次（或闲着时）退出
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// 收到信号往这根管子里写一个字节，等着的线程就醒：放着不动时不用隔一会儿醒来看一眼
+#[cfg(unix)]
+static INTERRUPT_PIPE: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(-1) }; 2];
 
 #[cfg(unix)]
 fn install_interrupt() {
@@ -111,14 +114,37 @@ fn install_interrupt() {
         if INTERRUPTED.swap(true, Ordering::SeqCst) {
             unsafe { libc::_exit(130) };
         }
+        unsafe { libc::write(INTERRUPT_PIPE[1].load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1) };
     }
+    let mut pipe = [-1; 2];
     unsafe {
+        if libc::pipe(pipe.as_mut_ptr()) == 0 {
+            for (slot, end) in INTERRUPT_PIPE.iter().zip(pipe) {
+                libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC); // 别带给跑的命令
+                slot.store(end, Ordering::SeqCst);
+            }
+        }
         libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
     }
 }
 
 #[cfg(not(unix))]
 fn install_interrupt() {}
+
+/// 等到按了 Ctrl+C（标记由叫的人清）
+fn wait_interrupt() {
+    while !INTERRUPTED.load(Ordering::SeqCst) {
+        #[cfg(unix)]
+        {
+            let read = unsafe { libc::read(INTERRUPT_PIPE[0].load(Ordering::SeqCst), [0u8].as_mut_ptr().cast(), 1) };
+            if read == 1 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+        }
+        // 没有管子（开不出来；Windows 上 Ctrl+C 直接结束进程）
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
 
 /// 收拾好退出：删登记、关能力
 fn shutdown(code: i32) -> ! {
@@ -133,10 +159,7 @@ fn shutdown(code: i32) -> ! {
 fn watch_interrupt(exit_anyway: bool) {
     std::thread::spawn(move || {
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if !INTERRUPTED.load(Ordering::SeqCst) {
-                continue;
-            }
+            wait_interrupt();
             let focus = mind::focus();
             if !exit_anyway && mind::stop(&focus) {
                 mind::wait_idle(&focus);
@@ -554,7 +577,7 @@ fn attach_to(mut options: Options) -> Result<(), String> {
     let running = instance::running_in(&home::workspace());
     let entry = running.first().ok_or_else(|| format!("{} 没有在跑的大脑（edith instances 看有哪些）", home::workspace().display()))?;
     install_interrupt();
-    attach::run(entry, task, options.quiet, options.verbose, &INTERRUPTED)
+    attach::run(entry, task, options.quiet, options.verbose)
 }
 
 fn work(options: Options) -> Result<(), String> {
