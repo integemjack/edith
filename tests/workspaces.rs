@@ -372,7 +372,7 @@ fn work_sent_out_is_not_silently_lost() {
     let session = reply["result"]["session"].as_str().unwrap().to_string();
     // 第一步做完、第二步在做
     first.until(|message| message["params"]["type"] == "agent" && message["params"]["data"]["state"] == "done");
-    let out = common::project_dir(&home, &work).join("sessions").join(format!("{session}.out"));
+    let out = common::project_dir(&home, &work).join("sessions").join(format!("{session}.ledger"));
     assert!(out.exists());
     kill(&registry(&home)[0]["pid"]);
     drop(first);
@@ -402,6 +402,47 @@ fn work_sent_out_is_not_silently_lost() {
     second.send(say("只聊天", &session));
     second.until(|message| message["params"]["type"] == "done");
     assert!(std::fs::read_to_string(home.join("requests.jsonl")).unwrap().contains("[EDITH 中途退出过"));
+    second.close();
+}
+
+/// 收下了还没轮到的话（补充的、排着的），大脑没了也接进历史；撤回的不接
+#[test]
+fn words_waiting_their_turn_survive() {
+    let (work, home) = scratch("waiting");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _brains = Brains(home.clone());
+    let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    first.shake();
+    let say = |id: u64, text: &str, session: &str, urgency: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "sense", "params": { "text": text, "kind": "user", "session": session, "urgency": urgency } });
+    first.send(say(1, "慢慢说", "new", "queue"));
+    let session =
+        first.until(|message| message["id"] == 1 && message.get("result").is_some())["result"]["session"].as_str().unwrap().to_string();
+    first.until(|message| {
+        message["params"]["type"] == "text" && message["params"]["data"]["text"].as_str().is_some_and(|text| text.contains("12 "))
+    });
+    first.send(say(2, "顺便补一句", &session, "interject"));
+    first.until(|message| message["id"] == 2);
+    first.send(say(3, "排第一的", &session, "queue"));
+    first.until(|message| message["id"] == 3);
+    first.send(say(4, "撤回的", &session, "queue"));
+    let turn = first.until(|message| message["id"] == 4)["result"]["turn"].clone();
+    first.send(json!({ "jsonrpc": "2.0", "id": 5, "method": "sessions.dequeue", "params": { "id": session, "turn": turn } }));
+    first.until(|message| message["id"] == 5);
+    kill(&registry(&home)[0]["pid"]);
+    drop(first);
+    let mut second = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    second.shake();
+    second.send(json!({ "jsonrpc": "2.0", "id": 6, "method": "sessions.get", "params": { "id": session } }));
+    let got = second.until(|message| message["id"] == 6);
+    let history: Vec<&str> =
+        got["result"]["history"].as_array().unwrap().iter().filter_map(|message| message["content"].as_str()).collect();
+    assert_eq!(history.len(), 4, "{got}");
+    assert!(history[0].contains("慢慢说") && history[2].contains("顺便补一句") && history[3].starts_with("排第一的"), "{got}");
+    second.send(say(7, "只聊天", &session, "queue"));
+    second.until(|message| message["params"]["type"] == "done");
+    // 都送到了、也都空了：不留东西
+    let sessions = common::project_dir(&home, &work).join("sessions");
+    assert!(std::fs::read_dir(sessions).unwrap().flatten().all(|entry| entry.path().extension().is_some_and(|kind| kind == "jsonl")));
     second.close();
 }
 

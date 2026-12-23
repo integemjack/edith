@@ -24,6 +24,7 @@ mod home;
 mod http;
 mod import;
 mod instance;
+mod ledger;
 mod mcp;
 mod mcp_auth;
 mod memory;

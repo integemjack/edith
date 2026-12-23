@@ -148,6 +148,22 @@ struct Input {
     interjected: bool,
 }
 
+impl State {
+    /// 收下了还没轮到的，记一份（大脑没了接得回来，ledger.rs）：旁注、要塞进这一轮的、排着的
+    fn keep(&self, session: &str) {
+        let one = |input: &Input| {
+            let key = if input.interjected { "edith.interjection" } else { "edith.input" };
+            let mut message = json!({ "role": "user", "content": stamped(&input.origin, input.origin.wrap(key, &input.text)) });
+            if input.origin.kind != "agent" {
+                message[AT] = json!(now_ms());
+            }
+            message
+        };
+        let notes = self.notes.iter().map(|note| json!({ "role": "user", "content": note }));
+        crate::ledger::waiting(session, notes.chain(self.interjections.iter().map(one)).chain(self.queue.iter().map(one)).collect());
+    }
+}
+
 /// 收到的话怎么处理了
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -354,6 +370,7 @@ pub fn dequeue(session: &str, turn: &str) -> bool {
     let Some(state) = sessions.get_mut(session) else { return false };
     let before = state.queue.len();
     state.queue.retain(|input| input.turn != turn);
+    state.keep(session);
     state.queue.len() != before
 }
 
@@ -381,6 +398,7 @@ pub fn stop(session: &str) -> bool {
     let Some(state) = sessions.get_mut(session).filter(|state| state.working) else { return false };
     state.queue.clear();
     state.interjections.clear();
+    state.keep(session);
     state.cancel.store(true, Ordering::Relaxed);
     true
 }
@@ -414,6 +432,7 @@ pub fn submit(
         let note = origin.wrap("edith.note", text);
         if state.working {
             state.notes.push(note);
+            state.keep(session);
         } else {
             // 闲着：直接记进存档（拿着锁，不会和刚开始的一轮抢着读写）
             let mut stored = Session::load(session).ok_or_else(|| format!("没有会话 {session}"))?;
@@ -439,7 +458,7 @@ pub fn submit(
         std::thread::spawn(move || work(session, input));
         return Ok((Disposition::Started, Some(turn)));
     }
-    Ok(match urgency {
+    let taken = match urgency {
         Urgency::Interrupt => {
             let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false };
             let turn = input.turn.clone();
@@ -457,7 +476,9 @@ pub fn submit(
             state.queue.push_back(input);
             (Disposition::Queued, Some(turn))
         }
-    })
+    };
+    state.keep(session);
+    Ok(taken)
 }
 
 /// 一个会话的活：一轮接一轮，直到没有排着的
@@ -486,6 +507,7 @@ fn work(session_id: String, first: Input) {
             let origin = leftovers[0].origin.clone();
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input { text, origin, turn: new_turn_id(), interjected: true };
+            state.keep(&session_id);
             continue;
         }
         match state.queue.pop_front() {
@@ -508,6 +530,7 @@ fn work(session_id: String, first: Input) {
                 return;
             }
         }
+        state.keep(&session_id);
     }
 }
 
@@ -647,7 +670,16 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut interject = || {
         let taken: Vec<Input> = {
             let mut sessions = SESSIONS.lock().unwrap();
-            sessions.get_mut(session_id).map(|state| std::mem::take(&mut state.interjections)).unwrap_or_default()
+            sessions
+                .get_mut(session_id)
+                .map(|state| {
+                    let taken = std::mem::take(&mut state.interjections);
+                    if !taken.is_empty() {
+                        state.keep(session_id);
+                    }
+                    taken
+                })
+                .unwrap_or_default()
         };
         // 一条条塞进去的那一刻告诉界面（Friday 网关把它当一条用户消息接在这一轮里）
         for item in &taken {
@@ -732,16 +764,20 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     close(&mut appended, steps);
     let start = session.history.len();
     session.history.extend(appended);
-    let notes: Vec<String> = {
-        let mut sessions = SESSIONS.lock().unwrap();
-        sessions.get_mut(session_id).map(|state| std::mem::take(&mut state.notes)).unwrap_or_default()
-    };
+    // 旁注存好了才从单子上划掉
+    let mut sessions = SESSIONS.lock().unwrap();
+    let notes = sessions.get_mut(session_id).map(|state| std::mem::take(&mut state.notes)).unwrap_or_default();
+    let noted = !notes.is_empty();
     session.history.extend(notes.into_iter().map(|note| json!({ "role": "user", "content": note })));
     forget(session_id);
     let saved = session.save().err();
     if let Some(draft) = draft.filter(|_| saved.is_none()) {
         draft.done();
     }
+    if let Some(state) = sessions.get(session_id).filter(|_| noted) {
+        state.keep(session_id);
+    }
+    drop(sessions);
     json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start })
 }
 

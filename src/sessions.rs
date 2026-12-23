@@ -72,9 +72,9 @@ pub fn going(id: &str) -> PathBuf {
     dir().join(format!("{id}.going"))
 }
 
-/// 派出去还没交回的（team.rs）
-pub fn out(id: &str) -> PathBuf {
-    dir().join(format!("{id}.out"))
+/// 派出去还没交回的、还没轮到的话（ledger.rs）
+pub fn ledger(id: &str) -> PathBuf {
+    dir().join(format!("{id}.ledger"))
 }
 
 /// 删掉一段会话：存档、读过的文件、会话改动的基线、子 Agent 的运行记录（sessions.remove）
@@ -84,7 +84,7 @@ pub fn remove(id: &str) -> bool {
     }
     let removed = std::fs::remove_file(file(id)).is_ok();
     let _ = std::fs::remove_file(going(id));
-    let _ = std::fs::remove_file(out(id));
+    let _ = std::fs::remove_file(ledger(id));
     let project = home::project_dir();
     let _ = std::fs::remove_file(project.join("reads").join(format!("{id}.json")));
     let _ = std::fs::remove_dir_all(project.join("agents").join(id));
@@ -136,7 +136,7 @@ impl Session {
         };
         // 下面两样一次只一个补：界面重连时几个请求一起来读，后到的等先到的补完再读，不然看不到补的那句
         static MENDING: Mutex<()> = Mutex::new(());
-        let left = || [going(id), out(id)].iter().filter(|path| path.exists()).count();
+        let left = || [going(id), ledger(id)].iter().filter(|path| path.exists()).count();
         let before = left();
         let _one = (before > 0).then(|| MENDING.lock().unwrap_or_else(|broken| broken.into_inner()));
         if before > 0 && left() < before {
@@ -152,17 +152,15 @@ impl Session {
                 left.done();
             }
         }
-        // 派出去的没交回大脑就没了：补一句
-        if out(id).exists()
-            && let Some((note, list)) = crate::team::lost(id)
+        // 派出去没交回的、排着没轮到的话
+        if ledger(id).exists()
+            && let Some((messages, file)) = crate::ledger::left(id)
         {
             session = read(&path).unwrap_or(session);
-            let kept = note.is_none_or(|note| {
-                session.history.push(json!({ "role": "user", "content": note }));
-                session.save().is_ok()
-            });
-            if kept {
-                crate::draft::discard(&out(id), &list);
+            let empty = messages.is_empty();
+            session.history.extend(messages);
+            if empty || session.save().is_ok() {
+                crate::draft::discard(&ledger(id), &file);
             }
         }
         OWNERS.lock().unwrap().insert(session.id.clone(), session.owner.clone());

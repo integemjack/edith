@@ -12,8 +12,6 @@
 //! `agent.event`（它的每一块字、每个工具），状态一变就把运行记录存进 `<项目数据目录>/agents/<会话>/<id>.json`；`agents.list` 列在跑的。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -164,50 +162,8 @@ fn pending(session: &str, change: isize) {
     *count = (*count as isize + change).max(0) as usize;
 }
 
-/// 派出去还没交回的记一份 `sessions/<id>.out`（子智能体的 id，JSON 数组），锁着；都交回了删掉。大脑中途没了会留下来，
-/// 谁先读这段会话谁补一句进历史（[`lost`]），不然主智能体一直当它们还在跑。同 draft.rs；锁不了的盘不记
-static OUT: LazyLock<Mutex<HashMap<String, (File, Vec<String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn note_out(session: &str, ids: &[String]) {
-    let mut all = OUT.lock().unwrap();
-    if !all.contains_key(session) {
-        let Ok(file) = File::options().create(true).truncate(false).read(true).write(true).open(crate::sessions::out(session)) else {
-            return;
-        };
-        if file.try_lock().is_err() {
-            return;
-        }
-        all.insert(session.to_string(), (file, Vec::new()));
-    }
-    let (file, out) = all.get_mut(session).unwrap();
-    out.extend_from_slice(ids);
-    rewrite(file, out);
-}
-
-fn note_back(session: &str, ids: &[String]) {
-    let mut all = OUT.lock().unwrap();
-    let Some((file, out)) = all.get_mut(session) else { return };
-    out.retain(|id| !ids.contains(id));
-    if out.is_empty() {
-        crate::draft::discard(&crate::sessions::out(session), file);
-        all.remove(session);
-    } else {
-        rewrite(file, out);
-    }
-}
-
-fn rewrite(file: &mut File, ids: &[String]) {
-    let _ = file.set_len(0).and_then(|_| file.rewind()).and_then(|_| file.write_all(json!(ids).to_string().as_bytes()));
-}
-
-/// 上一个大脑派出去、没交回就没了的：补进历史的一句（没有是 None）和留下的单子（存好了再 discard）
-pub fn lost(session: &str) -> Option<(Option<String>, File)> {
-    // 每次读会话都来看一眼：平常没有这个文件
-    let mut file = File::options().read(true).write(true).open(crate::sessions::out(session)).ok()?;
-    file.try_lock().ok()?;
-    let mut ids = String::new();
-    let _ = file.read_to_string(&mut ids);
-    let ids: Vec<String> = serde_json::from_str(&ids).unwrap_or_default();
+/// 上一个大脑派出去、没交回就没了的这几个：补进历史的一句
+pub fn lost(session: &str, ids: &[String]) -> Option<String> {
     let known = stored(session, &[]);
     let lines: Vec<String> = ids
         .iter()
@@ -222,7 +178,7 @@ pub fn lost(session: &str) -> Option<(Option<String>, File)> {
             format!("- 「{}」没做完。任务：{task}", field("name"))
         })
         .collect();
-    Some(((!lines.is_empty()).then(|| text("edith.team.lost", &[("agents", lines.join("\n"))])), file))
+    (!lines.is_empty()).then(|| text("edith.team.lost", &[("agents", lines.join("\n"))]))
 }
 
 /// 停下这个会话派出去的全部子智能体、工作流（用户停下这一轮时）
@@ -817,13 +773,13 @@ fn deliver(session: &str, report: &str, tools: &Tools, prefs: &crate::brain::Pre
 
 fn hand_in(agent: &Agent, report: &str) {
     deliver(&agent.session, report, &agent.tools, &agent.prefs, agent.quiet.load(Ordering::Relaxed));
-    note_back(&agent.session, std::slice::from_ref(&agent.id));
+    crate::ledger::back(&agent.session, std::slice::from_ref(&agent.id));
 }
 
 /// 主智能体派的：在后台跑，做完交回
 fn background(agent: Arc<Agent>, prompt: String, batch: Option<String>) {
     pending(&agent.session, 1);
-    note_out(&agent.session, std::slice::from_ref(&agent.id));
+    crate::ledger::sent(&agent.session, std::slice::from_ref(&agent.id));
     std::thread::spawn(move || {
         let report = work(&agent, prompt, None);
         match batch {
@@ -851,7 +807,7 @@ fn finish_batch(key: &str, agent: &Agent, report: String) {
             text(header, &[("count", done.len().to_string()), ("results", done.join("\n\n"))])
         };
         hand_in(agent, &report);
-        note_back(&agent.session, &ids);
+        crate::ledger::back(&agent.session, &ids);
     }
 }
 
@@ -1140,7 +1096,7 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
     );
     pending(&context.session, 1);
     let ids: Vec<String> = agents.iter().map(|agent| agent.id.clone()).collect();
-    note_out(&context.session, &ids);
+    crate::ledger::sent(&context.session, &ids);
     let (session, tools, prefs) = (context.session.clone(), context.tools.clone(), context.prefs.clone());
     std::thread::spawn(move || {
         run_workflow(&id, &goal, &steps, &agents, &stop);
@@ -1170,7 +1126,7 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
                 None,
             );
         deliver(&session, &report, &tools, &prefs, quiet);
-        note_back(&session, &ids);
+        crate::ledger::back(&session, &ids);
         pending(&session, -1);
     });
     Outcome { ok: true, text: started_text }
