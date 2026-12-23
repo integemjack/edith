@@ -6,6 +6,8 @@
 //! - 取回过的从历史里算（load_tools 的参数、调用过的工具名），不另存状态：-c 接着的会话照样有；按第一次取回的先后接在后面，
 //!   前面那一大段不变（服务商的提示词缓存不用重算）。
 
+use std::sync::atomic::AtomicBool;
+
 use serde_json::{Map, Value, json};
 
 use crate::brain::Context;
@@ -173,7 +175,7 @@ pub fn spec() -> Value {
 }
 
 /// 跑 load_tools：没连过的 MCP 服务先连上（才知道有哪些工具）
-pub fn load(arguments: &Map<String, Value>, context: &Context) -> Outcome {
+pub fn load(arguments: &Map<String, Value>, context: &Context, cancel: &AtomicBool) -> Outcome {
     let wanted = requested(&Value::Object(arguments.clone()));
     if wanted.is_empty() {
         return Outcome { ok: false, text: "names 要写要取回的工具名（或能力、MCP 服务的名字）".into() };
@@ -183,7 +185,7 @@ pub fn load(arguments: &Map<String, Value>, context: &Context) -> Outcome {
     for server in crate::mcp::unknown() {
         let prefix = format!("{server}{}", crate::capabilities::SEPARATOR);
         if wanted.iter().any(|name| name.trim_end_matches('*') == server || name.starts_with(&prefix))
-            && let Err(error) = crate::mcp::ensure(&server)
+            && let Err(error) = crate::mcp::ensure(&server, cancel)
         {
             notes.push(format!("MCP 服务「{server}」连不上：{error}"));
         }

@@ -453,7 +453,7 @@ fn dispatch(
     private_ok: bool,
 ) -> Outcome {
     if name == crate::deferred::LOAD {
-        return crate::deferred::load(arguments, context);
+        return crate::deferred::load(arguments, context, cancel);
     }
     if name == crate::skills::USE {
         return crate::skills::use_skill(arguments);
@@ -474,7 +474,7 @@ fn dispatch(
     if let Some(outcome) = tools::run(name, arguments, cwd, cancel, &context.session, private_ok)
         .or_else(|| crate::team::call(name, named, cwd, context, call))
         .or_else(|| capabilities::call(name, if kept { named } else { arguments }, context, cancel))
-        .or_else(|| crate::mcp::call(name, arguments))
+        .or_else(|| crate::mcp::call(name, arguments, cancel))
     {
         return outcome;
     }

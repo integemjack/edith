@@ -1045,7 +1045,7 @@ fn mcp_command(arguments: &[String], layer: capabilities::Layer) -> Result<(), S
                     continue;
                 }
                 // 试连一下，列出工具
-                match mcp::attach(&name, config.clone()) {
+                match mcp::attach(&name, config.clone(), &mcp::NEVER) {
                     Ok(limb) => {
                         let tools: Vec<&str> = limb.tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
                         println!("{name}（{scope}）{target}");
@@ -1059,7 +1059,7 @@ fn mcp_command(arguments: &[String], layer: capabilities::Layer) -> Result<(), S
         }
         Some("add") if arguments.len() >= 3 => {
             let config = json!({ "command": arguments[2], "args": arguments[3..] });
-            mcp::attach(&capabilities::clean_name(&arguments[1]), config.clone()).map_err(|error| format!("连不上：{error}"))?;
+            mcp::attach(&capabilities::clean_name(&arguments[1]), config.clone(), &mcp::NEVER).map_err(|error| format!("连不上：{error}"))?;
             mcp::stop_all();
             mcp::save(&arguments[1], config, layer)?;
             restart_hint(&format!("记进了{layer_title}的 MCP 配置"));
@@ -1082,7 +1082,7 @@ fn mcp_command(arguments: &[String], layer: capabilities::Layer) -> Result<(), S
             if !headers.is_empty() {
                 config["headers"] = Value::Object(headers);
             }
-            mcp::attach(&capabilities::clean_name(&arguments[1]), config.clone()).map_err(|error| format!("连不上：{error}"))?;
+            mcp::attach(&capabilities::clean_name(&arguments[1]), config.clone(), &mcp::NEVER).map_err(|error| format!("连不上：{error}"))?;
             mcp::stop_all();
             mcp::save(&arguments[1], config, layer)?;
             restart_hint(&format!("记进了{layer_title}的 MCP 配置"));

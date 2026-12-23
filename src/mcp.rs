@@ -7,11 +7,14 @@
 //! **用到时再起**（同 Claude Code 的按需加载）：起来时不连；工具清单按配置的哈希记在 `~/.edith/mcp-cache.json`，系统提示里只列名字
 //! （deferred.rs），模型用 load_tools 取回定义、或者调用它的工具时才连上；连上后刷新缓存。没连过的服务清单里写「还不知道有哪些工具」。
 //! 连着的服务配置改了（地址、令牌换了：Friday 的 devices 能力重启后 edith-friday 改写 mcp.json）：调用时按新配置重连。
+//! 服务自己退出了、网关那头忘了会话：下一次用到时重新起。等它的时候点停就不等了；连不上时带上它退出前自己说的（stderr 末尾）。
 //! MCP 客户端是 friday-core 的 mcp_client；它的 HTTP 交给宿主发（mcpClient.httpPost 事件），EDITH 就是这个宿主。
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+use std::time::Duration;
 
 use friday_core::{events, mcp_client};
 use serde_json::{Map, Value, json};
@@ -21,19 +24,46 @@ use crate::home;
 use crate::permissions::Tools;
 use crate::tools::Outcome;
 
+/// 没有「停」可以点的地方（命令行、设置里点检查）
+pub static NEVER: AtomicBool = AtomicBool::new(false);
+
 const CONNECT_TIMEOUT_MS: u64 = 60_000;
+const PING_TIMEOUT_MS: u64 = 5_000;
 const CALL_TIMEOUT_MS: u64 = 10 * 60_000;
 pub const SEPARATOR: &str = "__";
 
 /// 一个连着的 MCP 服务
 pub struct Limb {
-    pub name: String,
     client: Arc<mcp_client::Client>,
     client_id: u64,
     /// 规整过的 MCP 工具（{name, description?, inputSchema, …}）
     pub tools: Vec<Value>,
     /// 连上时那份配置的哈希：配置改了（地址、令牌换了，比如 Friday 的 devices 能力重启了）就重连
     hash: String,
+    /// 上一次没等到它回话（点了停、到点了）：下次用之前先问一声还活着没有
+    doubtful: AtomicBool,
+}
+
+impl Limb {
+    /// 还能用：进程在；上次没等到的，ping 一下，不应就当它卡死了（活着的不重起：浏览器之类的服务有状态）
+    fn usable(&self, cancel: &AtomicBool) -> bool {
+        if !self.client.is_connected() {
+            return false;
+        }
+        if !self.doubtful.load(Ordering::Relaxed) {
+            return true;
+        }
+        let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let until = std::time::Instant::now() + Duration::from_millis(PING_TIMEOUT_MS);
+        let answer =
+            unless_stopped(cancel, || self.client.cancel(id), || self.client.request("ping", json!({}), until, PING_TIMEOUT_MS, Some(id)));
+        // 不认识 ping 的也会回一个错，算活着
+        let alive = !answer.is_err_and(|failure| failure.cancelled || failure.message == mcp_client::timeout_message(PING_TIMEOUT_MS));
+        if alive {
+            self.doubtful.store(false, Ordering::Relaxed);
+        }
+        alive || cancel.load(Ordering::Relaxed)
+    }
 }
 
 static LIMBS: LazyLock<RwLock<BTreeMap<String, Arc<Limb>>>> = LazyLock::new(|| RwLock::new(BTreeMap::new()));
@@ -266,7 +296,7 @@ pub const NEEDS_SIGN_IN: &str = "要登录";
 /// 连上看看有几个工具
 pub fn check(name: &str) -> Result<usize, String> {
     // 界面看到「要登录」就给登录按钮
-    ensure(name).map_err(|error| if error.contains("Authentication required") { NEEDS_SIGN_IN.to_string() } else { error })?;
+    ensure(name, &NEVER).map_err(|error| if error.contains("Authentication required") { NEEDS_SIGN_IN.to_string() } else { error })?;
     Ok(LIMBS.read().unwrap().get(name).map_or(0, |limb| limb.tools.len()))
 }
 
@@ -419,26 +449,61 @@ pub fn unknown() -> Vec<String> {
     enabled().into_iter().map(|(name, _)| name).filter(|name| !known.contains(name)).collect()
 }
 
-/// 用到时连上（已经连着、配置没改就不动；配置改了重连）
-pub fn ensure(name: &str) -> Result<(), String> {
+/// 用到时连上（已经连着、配置没改就不动；配置改了、它自己退出了的重连）
+pub fn ensure(name: &str, cancel: &AtomicBool) -> Result<(), String> {
     let config =
         enabled().into_iter().find(|(server, _)| server == name).map(|(_, config)| config).ok_or(format!("没有 MCP 服务「{name}」"))?;
-    if LIMBS.read().unwrap().get(name).is_some_and(|limb| limb.hash == config_hash(&config)) {
+    let limb = LIMBS.read().unwrap().get(name).cloned();
+    if limb.is_some_and(|limb| limb.hash == config_hash(&config) && limb.usable(cancel)) {
         return Ok(());
     }
-    attach(name, config).map(|_| ())
+    attach(name, config, cancel).map(|_| ())
 }
 
 /// 退出前：都断开
 pub fn stop_all() {
     let all: Vec<Arc<Limb>> = std::mem::take(&mut *LIMBS.write().unwrap()).into_values().collect();
     for limb in all {
-        mcp_client::close(limb.client_id);
+        close(limb.client_id);
+    }
+}
+
+/// 做 work 的同时看着「停」：点了就 stop（让 work 马上失败回来）
+fn unless_stopped<T>(cancel: &AtomicBool, stop: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            while finished.recv_timeout(Duration::from_millis(50)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if cancel.load(Ordering::Relaxed) {
+                    stop();
+                }
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
+}
+
+/// 服务往 stderr 写的末尾一段：出错时带上（少了密钥、装不上包，原因都在这）
+static SAID: LazyLock<Mutex<HashMap<u64, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const SAID_CHARS: usize = 600;
+
+fn close(client_id: u64) {
+    mcp_client::close(client_id);
+    SAID.lock().unwrap().remove(&client_id);
+}
+
+/// 出错的话后面带上服务自己说的
+fn with_said(client_id: u64, message: String) -> String {
+    match SAID.lock().unwrap().get(&client_id).map(|said| said.trim()).filter(|said| !said.is_empty()) {
+        Some(said) => format!("{message}\n它说：{said}"),
+        None => message,
     }
 }
 
 /// 连上一个 MCP 服务（同名的先断开）；name 已经规整过
-pub fn attach(name: &str, config: Value) -> Result<Arc<Limb>, String> {
+pub fn attach(name: &str, config: Value, cancel: &AtomicBool) -> Result<Arc<Limb>, String> {
     install_http_host();
     let raw = config.clone();
     let config = expand_all(&config);
@@ -447,7 +512,33 @@ pub fn attach(name: &str, config: Value) -> Result<Arc<Limb>, String> {
     detach(&name);
     let client_id = mcp_client::open("EDITH", home::VERSION);
     let client = mcp_client::get(client_id).ok_or("开不了 MCP 客户端")?;
-    let connected = if let Some(command) = object.get("command").and_then(Value::as_str) {
+    // 等的时候点了停：断开它，等着的马上失败
+    let tools = match unless_stopped(cancel, || mcp_client::close(client_id), || connect(&client, object)) {
+        Ok(tools) => tools,
+        Err(message) => {
+            let message = if cancel.load(Ordering::Relaxed) { STOPPED.to_string() } else { with_said(client_id, message) };
+            close(client_id);
+            return Err(message);
+        }
+    };
+    remember_tools(&name, &raw, &tools);
+    let limb = Arc::new(Limb { client, client_id, tools, hash: config_hash(&raw), doubtful: AtomicBool::new(false) });
+    let mut limbs = LIMBS.write().unwrap();
+    // 别的会话同时在连同一个、先连上了：用它那条，不留两份进程
+    if let Some(first) = limbs.get(&name).filter(|first| first.hash == limb.hash && first.client.is_connected()).cloned() {
+        drop(limbs);
+        close(client_id);
+        return Ok(first);
+    }
+    limbs.insert(name, limb.clone());
+    Ok(limb)
+}
+
+const STOPPED: &str = "停下了，没有等它";
+
+/// 握手、取工具清单
+fn connect(client: &Arc<mcp_client::Client>, object: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    if let Some(command) = object.get("command").and_then(Value::as_str) {
         let arguments: Vec<String> = object
             .get("args")
             .and_then(Value::as_array)
@@ -460,50 +551,46 @@ pub fn attach(name: &str, config: Value) -> Result<Arc<Limb>, String> {
             }
         }
         let cwd = object.get("cwd").and_then(Value::as_str).unwrap_or("");
-        client.connect_stdio(command, &arguments, &environment, cwd, CONNECT_TIMEOUT_MS, None)
+        if !cwd.is_empty() && !std::path::Path::new(cwd).is_dir() {
+            return Err(format!("没有这个目录：{cwd}"));
+        }
+        client.connect_stdio(command, &arguments, &environment, cwd, CONNECT_TIMEOUT_MS, None).map_err(|failure| {
+            // 命令找不到时系统只说「No such file or directory」（Windows 上是「program not found」）
+            let missing = std::io::Error::from_raw_os_error(2).to_string();
+            if failure.message == missing || failure.message == "program not found" {
+                format!("找不到命令「{command}」（没装，或者不在 PATH 里）")
+            } else {
+                failure.message
+            }
+        })?;
     } else if let Some(url) = object.get("url").and_then(Value::as_str) {
         let headers = object
             .get("headers")
             .and_then(Value::as_object)
             .map(|headers| headers.iter().map(|(key, value)| (key.clone(), value.as_str().unwrap_or("").to_string())).collect())
             .unwrap_or_default();
-        client.connect_http(url, headers, CONNECT_TIMEOUT_MS, None)
+        client.connect_http(url, headers, CONNECT_TIMEOUT_MS, None).map_err(|failure| failure.message)?;
     } else {
-        mcp_client::close(client_id);
         return Err("MCP 服务要给 command（本机起的）或 url（HTTP 的）".into());
-    };
-    if let Err(failure) = connected {
-        mcp_client::close(client_id);
-        return Err(failure.message);
     }
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let page = match client.list_tools(cursor.as_deref(), CONNECT_TIMEOUT_MS, None) {
-            Ok(page) => page,
-            Err(failure) => {
-                mcp_client::close(client_id);
-                return Err(failure.message);
-            }
-        };
+        let page = client.list_tools(cursor.as_deref(), CONNECT_TIMEOUT_MS, None).map_err(|failure| failure.message)?;
         // list_tools 已经规整过（再规整一遍会丢掉 readOnlyHint：它从 annotations 里取）
         tools.extend(page.get("tools").and_then(Value::as_array).into_iter().flatten().cloned());
         cursor = page.get("nextCursor").and_then(Value::as_str).filter(|next| !next.is_empty()).map(str::to_string);
         if cursor.is_none() {
-            break;
+            return Ok(tools);
         }
     }
-    remember_tools(&name, &raw, &tools);
-    let limb = Arc::new(Limb { name: name.clone(), client, client_id, tools, hash: config_hash(&raw) });
-    LIMBS.write().unwrap().insert(name, limb.clone());
-    Ok(limb)
 }
 
 /// 断开；没连着返回 false
 pub fn detach(name: &str) -> bool {
     let removed = LIMBS.write().unwrap().remove(name);
     if let Some(limb) = &removed {
-        mcp_client::close(limb.client_id);
+        close(limb.client_id);
     }
     removed.is_some()
 }
@@ -565,22 +652,52 @@ pub fn is_read_only(full_name: &str) -> bool {
 }
 
 /// 调 MCP 服务的工具（名字不是它们的返回 None）：服务还没起就先起
-pub fn call(full_name: &str, arguments: &Map<String, Value>) -> Option<Outcome> {
+pub fn call(full_name: &str, arguments: &Map<String, Value>, cancel: &AtomicBool) -> Option<Outcome> {
     let (server, tool) = find(full_name)?;
-    if let Err(error) = ensure(&server) {
-        return Some(Outcome { ok: false, text: format!("MCP 服务「{server}」起不来：{error}") });
-    }
-    let limb = LIMBS.read().unwrap().get(&server).cloned()?;
-    let tool = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-    Some(match limb.client.call_tool(&tool, Value::Object(arguments.clone()), CALL_TIMEOUT_MS, None) {
-        Ok(result) => {
-            let failed = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            let text = content_text(&result);
-            Outcome { ok: !failed, text: friday_core::tool_files::truncate(if text.is_empty() { "（没有内容）" } else { &text }) }
+    let tool = tool.get("name").and_then(Value::as_str).unwrap_or("");
+    let mut again = true;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Outcome { ok: false, text: format!("MCP 服务「{server}」：{STOPPED}") });
         }
-        Err(failure) => Outcome { ok: false, text: format!("MCP 服务「{}」出错：{}", limb.name, failure.message) },
-    })
+        if let Err(error) = ensure(&server, cancel) {
+            return Some(Outcome { ok: false, text: format!("MCP 服务「{server}」起不来：{error}") });
+        }
+        let limb = LIMBS.read().unwrap().get(&server).cloned()?;
+        let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let result = unless_stopped(
+            cancel,
+            || limb.client.cancel(id),
+            || limb.client.call_tool(tool, Value::Object(arguments.clone()), CALL_TIMEOUT_MS, Some(id)),
+        );
+        let failure = match result {
+            Ok(result) => {
+                let failed = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                let text = content_text(&result);
+                let text = friday_core::tool_files::truncate(if text.is_empty() { "（没有内容）" } else { &text });
+                return Some(Outcome { ok: !failed, text });
+            }
+            Err(failure) => failure,
+        };
+        if failure.cancelled || failure.message == mcp_client::timeout_message(CALL_TIMEOUT_MS) {
+            limb.doubtful.store(true, Ordering::Relaxed);
+        }
+        if failure.cancelled {
+            return Some(Outcome { ok: false, text: format!("MCP 服务「{server}」：{STOPPED}") });
+        }
+        // HTTP 的服务重启过、不认这个会话了（按规范回 404，有的回 400）：没有执行，重连再试一次
+        if again && (failure.message.ends_with("Session expired") || failure.message.ends_with("Bad request")) {
+            again = false;
+            detach(&server);
+            continue;
+        }
+        return Some(Outcome {
+            ok: false, text: format!("MCP 服务「{server}」出错：{}", with_said(limb.client_id, failure.message))
+        });
+    }
 }
+
+static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 结果里的内容拼成文字（friday-core 解码过的：{kind, text?, uri?, resourceText?, …}；图片、音频只说有一个）
 fn content_text(result: &Value) -> String {
@@ -616,6 +733,18 @@ fn install_http_host() {
                 let (client, post) = (number("client"), number("post"));
                 ABORTED.lock().unwrap().insert((client, post), false);
                 std::thread::spawn(move || http_post(client, post, &data));
+            }
+            Some("mcpClient.stderr") => {
+                // 断开以后才读到的不记（没人再清它）
+                if mcp_client::get(number("client")).is_none() {
+                    return;
+                }
+                let mut all = SAID.lock().unwrap();
+                let said = all.entry(number("client")).or_default();
+                said.push_str(data["text"].as_str().unwrap_or(""));
+                if let Some((from, _)) = said.char_indices().rev().nth(SAID_CHARS) {
+                    said.drain(..from);
+                }
             }
             Some("mcpClient.httpAbort") => {
                 if let Some(flag) = ABORTED.lock().unwrap().get_mut(&(number("client"), number("post"))) {

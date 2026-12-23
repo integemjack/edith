@@ -1569,6 +1569,37 @@ fn open(url: &str) -> (String, String) {
     (to, body.to_string())
 }
 
+/// MCP 服务自己退出了：说清楚原因，下次用到重新起；卡死了：点停马上停，下次用到换一个新的
+#[test]
+fn a_broken_mcp_server_does_not_hold_the_session() {
+    let (work, home) = scratch("mcp-broken");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.ask("mcp.add", json!({ "name": "s", "what": format!("{} \"{}\"", python(), fake("limb.py").display()) })).unwrap();
+    desk.ask("mcp.check", json!({ "name": "s" })).unwrap();
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e93";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let mut echo = |text: &str, stop: bool| {
+        let said = format!(r#"调用工具 s__echo 参数 {{"text":"{text}"}}"#);
+        desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "mode": "full" })).unwrap();
+        if stop {
+            desk.until("调用开始", |m| m["params"]["type"] == "tool");
+            std::thread::sleep(Duration::from_millis(300));
+            desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+        }
+        let result = desk.until("工具结果", |m| m["params"]["type"] == "result")["params"]["data"]["text"].as_str().unwrap().to_string();
+        desk.until("这一轮完", |m| m["params"]["type"] == "done");
+        result
+    };
+    let gone = echo("退出", false);
+    assert!(gone.contains("已退出") && gone.contains("少了 API_KEY"), "{gone}");
+    assert_eq!(echo("又好了", false), "四肢回声：又好了");
+    let begun = Instant::now();
+    assert!(echo("卡死", true).contains("停下了"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(echo("还能用", false), "四肢回声：还能用");
+}
+
 #[test]
 fn signs_in_to_an_mcp_server() {
     let (work, home) = scratch("signin");
