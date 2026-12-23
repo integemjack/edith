@@ -114,7 +114,7 @@ fn note_lines(added: usize, removed: usize) {
 }
 
 /// 去掉 Windows 的 \\?\ 前缀（UNC 的不动）
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),

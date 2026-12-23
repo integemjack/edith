@@ -96,7 +96,7 @@ jobs:
         if: matrix.test
         shell: bash
         run: |
-          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release; else cargo test --locked --release --target "$TARGET"; fi
+          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release --no-fail-fast; else cargo test --locked --release --no-fail-fast --target "$TARGET"; fi
 
       - name: Build
         shell: bash

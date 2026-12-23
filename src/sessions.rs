@@ -447,7 +447,9 @@ fn head(path: &Path) -> Option<Value> {
 /// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段）。
 /// 目录没了的、在全局数据目录里面的（做实验用的）不算
 pub fn elsewhere() -> Vec<Value> {
+    // 会话记的目录是 canonicalize 过的（Windows 上带 \\?\），数据目录也一样过一遍才比得上
     let (own, home) = (home::project_dir(), home::dir());
+    let inside = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
     let mut all: Vec<(String, Value)> = Vec::new();
     for project in std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()) {
         if project == own {
@@ -464,8 +466,8 @@ pub fn elsewhere() -> Vec<Value> {
             continue;
         };
         let at = Path::new(dir.as_str().unwrap_or(""));
-        if at.is_dir() && !at.starts_with(&home) {
-            all.push((updated, json!({ "dir": dir, "sessions": sessions })));
+        if std::fs::canonicalize(at).is_ok_and(|real| real.is_dir() && !real.starts_with(&inside)) {
+            all.push((updated, json!({ "dir": crate::tools::strip_verbatim(at).to_string_lossy(), "sessions": sessions })));
         }
     }
     all.sort_by(|a, b| b.0.cmp(&a.0));
