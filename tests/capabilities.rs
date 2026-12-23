@@ -1062,6 +1062,16 @@ fn sessions_in_other_directories_are_listed() {
     assert!(edith(&home, model.port, &shop, &["只聊天：换接口"]).status.success());
     let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
     assert_eq!(list[0]["sessions"].as_array().unwrap().len(), 2, "{list}");
+    // 头一轮还在跑的也有名字
+    let mut there = Desk::attach(&home, model.port, &shop);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e83";
+    there.ask("sessions.create", json!({ "id": id, "cwd": shop })).unwrap();
+    let text = r#"调用工具 run_shell 参数 {"command":"sleep 3"}"#;
+    there.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
+    there.until("开始跑命令", |message| message["params"]["type"] == "tool");
+    let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
+    let running = list[0]["sessions"].as_array().unwrap().iter().find(|session| session["id"] == id).unwrap().clone();
+    assert!(text.starts_with(running["title"].as_str().filter(|title| !title.is_empty()).unwrap()), "{running}");
 }
 
 #[test]

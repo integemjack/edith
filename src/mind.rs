@@ -501,6 +501,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     // 标题用原话（交给模型的那段带着来源说明）
     if session.title.is_empty() {
         session.title = input.text.replace('\n', " ").chars().take(40).collect();
+        // 先存一下：别的目录里列会话的（sessions.elsewhere）读的是存档，不然头一轮做完之前没名字
+        let _ = session.save();
     }
     let cwd = PathBuf::from(&session.cwd);
     let cwd = if cwd.is_dir() { cwd } else { crate::home::user_home() };
