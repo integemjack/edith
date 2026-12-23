@@ -253,6 +253,7 @@ EDITH                                  能力
 | `prompt.own` | `{text?}` | `{text}`：用户自己写的那段系统提示，每段对话都带上、接在 EDITH 自己的后面；给了就先改，空的是不要了。和 Friday 设置里的「系统提示词」是同一份（`config.json` 的 `systemPrompt`） |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
+| `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |

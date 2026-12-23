@@ -832,11 +832,11 @@ impl Capability {
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "prompt.own"
             | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search"
-            | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.edit"
-            | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add"
-            | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove"
-            | "sessions.pin" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep"
-            | "space.list" | "space.clear"
+            | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch"
+            | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
+            | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save"
+            | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan"
+            | "secrets.sweep" | "space.list" | "space.clear"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -865,6 +865,7 @@ impl Capability {
             "defs.save" => crate::defs::save(params).map(|_| json!({})).map_err(invalid),
             "defs.remove" => crate::defs::remove(params).map(|_| json!({})).map_err(invalid),
             "sessions.search" => Ok(Value::Array(sessions::search(params["query"].as_str().unwrap_or("")))),
+            "sessions.elsewhere" => Ok(Value::Array(sessions::elsewhere())),
             "commands.list" => Ok(crate::commands::list()),
             "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),

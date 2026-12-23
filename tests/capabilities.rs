@@ -1043,6 +1043,28 @@ fn questions_are_answered_on_the_desktop() {
 }
 
 #[test]
+fn sessions_in_other_directories_are_listed() {
+    let (work, home) = scratch("elsewhere");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let (shop, gone, lab) = (work.with_file_name("shop"), work.with_file_name("gone"), home.join("lab"));
+    for (dir, said) in [(&shop, "只聊天：加筛选"), (&gone, "只聊天：旧的"), (&lab, "只聊天：做实验"), (&work, "只聊天：这边的")]
+    {
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(edith(&home, model.port, dir, &[said]).status.success());
+    }
+    std::fs::remove_dir_all(&gone).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "这个目录的、没了的、数据目录里面的都不算：{list}");
+    assert!(list[0]["dir"].as_str().unwrap().ends_with("shop") && list[0]["sessions"][0]["title"] == "只聊天：加筛选", "{list}");
+    // 那边又聊了一段：存档变了的重新读
+    assert!(edith(&home, model.port, &shop, &["-c", "只聊天：再来"]).status.success());
+    assert!(edith(&home, model.port, &shop, &["只聊天：换接口"]).status.success());
+    let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
+    assert_eq!(list[0]["sessions"].as_array().unwrap().len(), 2, "{list}");
+}
+
+#[test]
 fn secrets_are_asked_for_and_travel_by_name() {
     let (work, home) = scratch("secret");
     let log = home.join("requests.jsonl");

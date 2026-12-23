@@ -401,6 +401,60 @@ pub fn list() -> Vec<Session> {
     sessions
 }
 
+/// 读过的存档：文件没变（时间、大小一样）就不再读。None：不是主人的
+type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, Option<Value>)>;
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
+
+/// 一段会话的标题、目录：只看元数据那几行，不解析对话
+fn head(path: &Path) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (time, size) = (meta.modified().ok()?, meta.len());
+    if let Some((_, _, had)) = SEEN.lock().unwrap().get(path).filter(|seen| (seen.0, seen.1) == (time, size)) {
+        return had.clone();
+    }
+    let mut text = String::new();
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(path).ok()?);
+    let mut line = Vec::new();
+    while std::io::BufRead::read_until(&mut reader, b'\n', &mut line).ok()? > 0 {
+        if !line.trim_ascii_end().ends_with(br#""type":"message"}"#) {
+            text.push_str(&String::from_utf8_lossy(&line));
+        }
+        line.clear();
+    }
+    let session = Session::replay(path.file_stem()?.to_str()?, &text, modified(path));
+    let found = (session.owner.is_empty() && !session.cwd.is_empty()).then(|| session.summary());
+    SEEN.lock().unwrap().insert(path.to_path_buf(), (time, size, found.clone()));
+    found
+}
+
+/// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段）。
+/// 目录没了的、在全局数据目录里面的（做实验用的）不算
+pub fn elsewhere() -> Vec<Value> {
+    let (own, home) = (home::project_dir(), home::dir());
+    let mut all: Vec<(String, Value)> = Vec::new();
+    for project in std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()) {
+        if project == own {
+            continue;
+        }
+        let files = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
+        let mut sessions: Vec<Value> =
+            files.filter(|path| path.extension().is_some_and(|kind| kind == "jsonl")).filter_map(|path| head(&path)).collect();
+        sessions.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
+        sessions.truncate(100);
+        let Some((updated, dir)) =
+            sessions.first().and_then(|newest| Some((newest["updated"].as_str()?.to_string(), newest["cwd"].clone())))
+        else {
+            continue;
+        };
+        let at = Path::new(dir.as_str().unwrap_or(""));
+        if at.is_dir() && !at.starts_with(&home) {
+            all.push((updated, json!({ "dir": dir, "sessions": sessions })));
+        }
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.into_iter().map(|one| one.1).collect()
+}
+
 /// 这个工作目录最近的一个会话（-c / --continue 接它；只看主人的）
 pub fn latest() -> Option<Session> {
     list().iter().find(|session| session.owner.is_empty()).and_then(|session| Session::load(&session.id))
