@@ -598,9 +598,8 @@ fn first_prompt(agent: &Agent, task: &str) -> String {
 
 /// 跑一次（第一次派、打回都走这里），等它交回；返回交给上级的话。parent_cancel：上级停下了它也停
 fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool>>) -> String {
-    let cancel = Arc::new(AtomicBool::new(false));
-    *agent.cancel.lock().unwrap() = cancel.clone();
-    agent.quiet.store(false, Ordering::Relaxed);
+    // 还没轮到就停了的（工作流里等着的）：标记留着，一开始就停
+    let cancel = agent.cancel.lock().unwrap().clone();
     let failed =
         |reason: String| text("edith.sub.failed", &[("name", agent.name.clone()), ("id", agents::short_id(&agent.id)), ("reason", reason)]);
     // 上级停下、到了时限：跟着停
@@ -936,6 +935,8 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
             *agent.turn.lock().unwrap() = context.turn.clone();
             *agent.state.lock().unwrap() = State::Waiting;
             *agent.finished.lock().unwrap() = None;
+            *agent.cancel.lock().unwrap() = Arc::new(AtomicBool::new(false));
+            agent.quiet.store(false, Ordering::Relaxed);
             *agent.activity.lock().unwrap() = json!({ "kind": "queued" });
             publish(&agent);
             let prompt = text("edith.sub.rework", &[("feedback", feedback)]);
@@ -1074,7 +1075,9 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
     std::thread::spawn(move || {
         run_workflow(&id, &goal, &steps, &agents, &stop);
         WORKFLOWS.lock().unwrap().remove(&id);
-        let report = text("edith.workflow.header", &[("id", agents::short_id(&id))])
+        // 用户点了停的：只记下，也别说成「都结束了、等你验收」
+        let quiet = agents.iter().any(|agent| agent.quiet.load(Ordering::Relaxed));
+        let report = text(if quiet { "edith.workflow.stopped" } else { "edith.workflow.header" }, &[("id", agents::short_id(&id))])
             + "\n"
             + &agents::workflow_report(
                 &goal,
@@ -1096,13 +1099,21 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
                     .collect::<Vec<_>>(),
                 None,
             );
-        deliver(&session, &report, &tools, &prefs, stop.load(Ordering::Relaxed));
+        deliver(&session, &report, &tools, &prefs, quiet);
         pending(&session, -1);
     });
     Outcome { ok: true, text: started_text }
 }
 
 /// 按依赖推进：能开始的同时开始，一个做完再推进一次，直到每一步都有结果
+/// 工作流里不做了的一步：告诉界面，不然它一直显示「等着」
+fn skip(agent: &Agent, reason: &str) {
+    *agent.state.lock().unwrap() = State::Stopped;
+    *agent.reply.lock().unwrap() = reason.to_string();
+    *agent.finished.lock().unwrap() = Some(now());
+    publish(agent);
+}
+
 fn run_workflow(_id: &str, goal: &str, steps: &[Value], agents: &[Arc<Agent>], stop: &AtomicBool) {
     let keys: Vec<String> = steps.iter().map(|step| step["key"].as_str().unwrap_or("").to_string()).collect();
     let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
@@ -1118,8 +1129,7 @@ fn run_workflow(_id: &str, goal: &str, steps: &[Value], agents: &[Arc<Agent>], s
         let advance = agents::workflow_advance(&keys, &names, &after, &mut outcomes, &started, stop.load(Ordering::Relaxed));
         for skipped in advance["skip"].as_array().into_iter().flatten() {
             if let Some(index) = skipped["index"].as_u64().map(|index| index as usize) {
-                *agents[index].state.lock().unwrap() = State::Stopped;
-                *agents[index].reply.lock().unwrap() = skipped["reason"].as_str().unwrap_or("").to_string();
+                skip(&agents[index], skipped["reason"].as_str().unwrap_or(""));
             }
         }
         for index in advance["launch"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|index| index as usize) {
@@ -1145,8 +1155,16 @@ fn run_workflow(_id: &str, goal: &str, steps: &[Value], agents: &[Arc<Agent>], s
             // 没有在跑的、也没有能开始的（都被跳过时 finished 已经是 true）：防御
             break;
         }
-        // 等一步做完；停下了就把在跑的都停掉
+        // 等一步做完；停下了就把在跑的都停掉；还没轮到的那步单独被停了，马上算数
         loop {
+            let dropped = (0..agents.len()).find(|index| {
+                !started.contains(index) && outcomes[*index].is_none() && agents[*index].cancel.lock().unwrap().load(Ordering::Relaxed)
+            });
+            if let Some(index) = dropped.filter(|_| !stop.load(Ordering::Relaxed)) {
+                skip(&agents[index], "还没开始就被停掉了");
+                outcomes[index] = Some(agents::Outcome::Failed);
+                break;
+            }
             match finished.recv_timeout(Duration::from_millis(200)) {
                 Ok((index, done)) => {
                     running -= 1;

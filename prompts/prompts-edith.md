@@ -229,6 +229,10 @@ general（默认）：到哪都适用；project：只跟这个项目有关（用
 @// 工作流全部结束，送回主智能体时 workflow.done 前面加的一行。id：工作流 id
 [工作流（id：{{id}}）的步骤全部结束了，等你验收]
 
+@@ edith.workflow.stopped
+@// 用户点了停：只记进历史，下一句话时看得到。id：工作流 id
+[工作流（id：{{id}}）半路被用户停下了，没做完的别自己接着做，等用户说]
+
 @@ working.by.team
 @// delivery.fix 里「这段对话里…做出来的」的主语（能派下级的）
 你自己（或你派的子 Agent）

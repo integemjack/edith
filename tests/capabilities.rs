@@ -1601,6 +1601,49 @@ fn the_list_tells_who_is_still_out() {
     assert!(requests(&home).iter().any(|request| request.to_string().contains("被停掉了")));
 }
 
+/// 工作流半路停：没轮到的那步也告诉界面停了（不然一直「等着」）；单独停没轮到的那步，马上算数、到时候不跑
+#[test]
+fn workflow_steps_not_started_yet_can_be_stopped() {
+    let (work, home) = scratch("flow-stop");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let mut run = |id: &str, whole: bool| {
+        desk.events.clear();
+        desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+        desk.say(id, "工作流测试，慢一点");
+        let agents = desk.ask("agents.list", json!({ "session": id })).unwrap();
+        let second = agents.as_array().unwrap().iter().find(|agent| agent["state"] == "waiting").expect("第二步在等")["id"].clone();
+        let since = std::time::Instant::now();
+        if whole {
+            desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+        } else {
+            desk.ask("agents.stop", json!({ "id": second })).unwrap();
+        }
+        let is_it = |message: &Value| {
+            let data = &message["params"]["data"];
+            message["params"]["type"] == "agent" && data["id"] == second && data["state"] == "stopped"
+        };
+        if !desk.events.iter().any(is_it) {
+            desk.until("说第二步停了", is_it);
+        }
+        assert!(since.elapsed() < Duration::from_millis(1500), "停得太慢：{:?}", since.elapsed());
+        if !whole {
+            // 第一步照做，做完照样交回验收
+            let last = desk.until("验收完", |message| message["params"]["type"] == "done" && message["params"]["session"] == id);
+            assert!(last["params"]["data"]["answer"].as_str().unwrap().contains("验收通过"), "{last}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+        assert!(row["working"] == false && row["team"].is_null(), "{row}");
+    };
+    run("7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e72", false);
+    run("7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e73", true);
+    let saw = requests(&home).iter().any(|request| request["messages"].to_string().contains("前面步骤交来的结果"));
+    assert!(!saw, "第二步还是跑了");
+    desk.say("7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e73", "只聊天");
+    assert!(requests(&home).iter().any(|request| request["messages"].to_string().contains("半路被用户停下了")));
+}
+
 #[test]
 fn desktop_edits_a_message_and_switches_back() {
     let (work, home) = scratch("desk");

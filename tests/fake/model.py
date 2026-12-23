@@ -166,6 +166,8 @@ class Handler(BaseHTTPRequestHandler):
             if "派活测试，慢一点" in first_user and "sleep" not in everything:
                 # 先干一会儿，好在这时候给它补一句
                 events.append(call("run_shell", {"command": "sleep 2"}))
+            elif "工作流测试，慢一点" in first_user and "sleep" not in everything:
+                events.append(call("run_shell", {"command": "sleep 2"}))
             elif "派活测试，慢一点" in first_user:
                 told = "看到补的话了" if "顺便看看乙" in everything else "没人补话"
                 events.append(say(f"结论：{told}\n依据：无\n改动：无\n未完成与风险：无"))
