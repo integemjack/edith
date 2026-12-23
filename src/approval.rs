@@ -685,6 +685,9 @@ mod tests {
 
     #[test]
     fn friday_permission_modes() {
+        // 停不停要读设置：别的测试正换着家目录，排队用自己的
+        let _home = crate::home::own_home();
+        unsafe { std::env::set_var("EDITH_HOME", std::env::temp_dir().join(format!("edith-modes-{}", std::process::id()))) };
         let arguments = |value: Value| value.as_object().unwrap().clone();
         let write = arguments(json!({ "path": "a.txt", "content": "x" }));
         let remove = arguments(json!({ "command": "rm -rf build" }));

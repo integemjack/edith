@@ -251,6 +251,7 @@ EDITH                                  能力
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
 | `modes.default` | `{mode?}` | `{mode}`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
 | `prompt.own` | `{text?}` | `{text}`：用户自己写的那段系统提示，每段对话都带上、接在 EDITH 自己的后面；给了就先改，空的是不要了。和 Friday 设置里的「系统提示词」是同一份（`config.json` 的 `systemPrompt`） |
+| `prompt.stops` | `{key?, on?}` | `{items: [{key, title, on}]}`：哪些事停下来交给用户（`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`），加一样 `paid`（用按量计费的能力前先问）；给了 `key` 就先改成 `on`。和 Friday 设置里的是同一份（`config.json` 的 `userStopsOff`、`confirmPaidCalls`） |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
 | `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |

@@ -277,15 +277,15 @@ pub fn extra_prompt() -> String {
         .unwrap_or_default()
 }
 
-/// 遇到就停下来交给用户的几类（config.json 的 `userStopsOff` 记着不用停的，Friday 的 设置 › 智能体「这些事停下来交给我」）：键、写进提示词的话
-const USER_STOPS: [(&str, &str); 7] = [
-    ("money", "要花钱（付费、充值）"),
-    ("account", "要注册或登录账号"),
-    ("secret", "要用户提供密钥"),
-    ("authorization", "这段对话里还没给过的授权"),
-    ("decision", "必须由用户拍板的取舍"),
-    ("handsOn", "只有用户亲手才能验证的（真实的键盘和输入法、拖动窗口、肉眼看效果）"),
-    ("system", "往系统目录装软件、写文件或改系统设置"),
+/// 遇到就停下来交给用户的几类（config.json 的 `userStopsOff` 记着不用停的，Friday 的 设置 › 智能体「这些事停下来交给我」）：键、写进提示词的话、设置里显示的
+const USER_STOPS: [(&str, &str, &str); 7] = [
+    ("money", "要花钱（付费、充值）", "花钱（付费、充值）"),
+    ("account", "要注册或登录账号", "注册、登录账号"),
+    ("secret", "要用户提供密钥", "要你提供密钥"),
+    ("authorization", "这段对话里还没给过的授权", "这段对话里还没给过的授权"),
+    ("decision", "必须由用户拍板的取舍", "要你拍板的取舍"),
+    ("handsOn", "只有用户亲手才能验证的（真实的键盘和输入法、拖动窗口、肉眼看效果）", "只有你亲手才能验证的"),
+    ("system", "往系统目录装软件、写文件或改系统设置", "往系统目录装软件、改系统设置"),
 ];
 
 /// 这一类要不要停下来交给用户（没设过的都要）
@@ -298,11 +298,16 @@ fn stops_off() -> Vec<String> {
     config["userStopsOff"].as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_string)).collect()
 }
 
+/// 设置里那几行：键、显示的、现在停不停
+pub fn stop_list() -> Vec<(&'static str, &'static str, bool)> {
+    USER_STOPS.iter().map(|(key, _, title)| (*key, *title, stops(key))).collect()
+}
+
 /// 要停下来的几类（用「、」连起来写进交付检查、验收提示）；不用停的几类说明一句（没有是空的）
 pub fn stop_words() -> (String, String) {
     let off = stops_off();
-    let (no, yes): (Vec<_>, Vec<_>) = USER_STOPS.iter().partition(|(key, _)| off.iter().any(|one| one == key));
-    let join = |items: Vec<&(&str, &str)>| items.iter().map(|(_, words)| *words).collect::<Vec<_>>().join("、");
+    let (no, yes): (Vec<_>, Vec<_>) = USER_STOPS.iter().partition(|(key, ..)| off.iter().any(|one| one == key));
+    let join = |items: Vec<&(&str, &str, &str)>| items.iter().map(|(_, words, _)| *words).collect::<Vec<_>>().join("、");
     let note = match no.is_empty() {
         true => String::new(),
         false => friday_core::prompts::text("stops.off-note", &[("items".to_string(), join(no))].into_iter().collect(), None),

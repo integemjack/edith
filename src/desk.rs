@@ -418,6 +418,30 @@ pub fn own_prompt(text: Option<&str>) -> Result<Value, String> {
     Ok(json!({ "text": home::extra_prompt() }))
 }
 
+/// 看、改哪些事停下来交给用户（config.json 的 userStopsOff）和用付费能力前问不问（confirmPaidCalls，网关照它停），
+/// 和 Friday 设置里的是同一份：给了 key 就先把那样改成 on
+pub fn stops(key: Option<&str>, on: bool) -> Result<Value, String> {
+    if let Some(key) = key {
+        let all = home::stop_list();
+        if key != "paid" && !all.iter().any(|(one, ..)| *one == key) {
+            return Err(format!("没有「{key}」这一样"));
+        }
+        configure(|config| {
+            if key == "paid" {
+                config["confirmPaidCalls"] = json!(on);
+            } else {
+                config["userStopsOff"] =
+                    all.iter().filter(|(one, _, stops)| if *one == key { !on } else { !stops }).map(|(one, ..)| *one).collect();
+            }
+            Ok(())
+        })?;
+    }
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let mut items: Vec<Value> = home::stop_list().iter().map(|(key, title, on)| json!({ "key": key, "title": title, "on": on })).collect();
+    items.push(json!({ "key": "paid", "title": "用按量计费的生图、生视频", "on": config["confirmPaidCalls"] == true }));
+    Ok(json!({ "items": items }))
+}
+
 /// 关掉 / 打开一个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
 pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
     configure(|config| {
@@ -945,6 +969,16 @@ mod tests {
         // 清掉就没有这一项，别的不动
         own_prompt(Some("")).unwrap();
         assert_eq!(home::read_json(&home.join("config.json")).unwrap(), json!({ "model": "m" }));
+        // 哪些事停下来：改一样只动那一样，付费前问不问另记一项；不认识的不改
+        assert!(super::stops(Some("别的"), false).is_err());
+        super::stops(Some("system"), false).unwrap();
+        super::stops(Some("money"), false).unwrap();
+        super::stops(Some("system"), true).unwrap();
+        let shown = super::stops(Some("paid"), true).unwrap();
+        let on = |key: &str| shown["items"].as_array().unwrap().iter().find(|item| item["key"] == key).unwrap()["on"].clone();
+        assert_eq!((on("money"), on("system"), on("paid")), (json!(false), json!(true), json!(true)));
+        let saved = home::read_json(&home.join("config.json")).unwrap();
+        assert_eq!((saved["userStopsOff"].clone(), saved["model"].as_str()), (json!(["money"]), Some("m")));
         let _ = std::fs::remove_dir_all(&home);
     }
 

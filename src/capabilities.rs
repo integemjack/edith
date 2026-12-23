@@ -833,12 +833,12 @@ impl Capability {
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "prompt.own"
-            | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search"
-            | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch"
-            | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
-            | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save"
-            | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan"
-            | "secrets.sweep" | "space.list" | "space.clear"
+            | "prompt.stops" | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename"
+            | "sessions.search" | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list"
+            | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
+            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
+            | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release"
+            | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -852,6 +852,7 @@ impl Capability {
                 Ok(json!({}))
             }
             "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
+            "prompt.stops" => crate::desk::stops(params["key"].as_str(), params["on"] == true).map_err(invalid),
             "prompt.own" => crate::desk::own_prompt(params["text"].as_str()).map_err(invalid),
             "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
             | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
