@@ -260,6 +260,8 @@ struct Live {
     turn: String,
     n: u64,
     events: Vec<Value>,
+    /// 停下来等着用户的（approval、question 事件，waiting 的）
+    waiting: Vec<Value>,
 }
 
 static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -268,7 +270,16 @@ static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(|| Mutex::ne
 fn remember(session: &str, turn: &str, kind: &str, data: &Value) -> u64 {
     let mut all = LIVE.lock().unwrap();
     if kind == "turn.started" {
-        all.insert(session.to_string(), Live { turn: turn.to_string(), n: 0, events: Vec::new() });
+        all.insert(session.to_string(), Live { turn: turn.to_string(), n: 0, events: Vec::new(), waiting: Vec::new() });
+    }
+    if matches!(kind, "approval" | "question")
+        && let Some(live) = all.get_mut(session).filter(|live| live.turn == turn)
+    {
+        live.waiting.retain(|one| one["type"] != kind || one["data"]["call"] != data["call"] || one["data"]["agent"] != data["agent"]);
+        if data["waiting"] == true {
+            live.waiting.push(json!({ "type": kind, "data": data }));
+        }
+        return 0;
     }
     // 动作进度、子智能体的说明不留：很多，过后也没用
     let kept = match kind {
@@ -294,6 +305,11 @@ fn remember(session: &str, turn: &str, kind: &str, data: &Value) -> u64 {
 /// 正在干的一轮到现在的事件（轮, {n, events}）；这一轮要存进历史了就没有
 pub fn live(session: &str) -> Option<(String, Value)> {
     LIVE.lock().unwrap().get(session).map(|live| (live.turn.clone(), json!({ "n": live.n, "events": live.events })))
+}
+
+/// 停下来等着用户的：要批准的、问用户的（界面、助手重启过，据此接着标、接着能答）
+pub fn waiting(session: &str) -> Vec<Value> {
+    LIVE.lock().unwrap().get(session).map(|live| live.waiting.clone()).unwrap_or_default()
 }
 
 /// 要存进历史了：先丢掉，历史和它不会同时有这一轮

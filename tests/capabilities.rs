@@ -1040,6 +1040,12 @@ fn questions_are_answered_on_the_desktop() {
     let call = question["params"]["call"].clone();
     let told =
         |waiting: bool| move |message: &Value| message["params"]["type"] == "question" && message["params"]["data"]["waiting"] == waiting;
+    let waiting = |desk: &mut Desk| {
+        let list = desk.ask("sessions.list", json!({})).unwrap();
+        list.as_array().unwrap().iter().find(|one| one["id"] == id).unwrap()["waiting"].clone()
+    };
+    let now = waiting(&mut desk);
+    assert_eq!((&now[0]["type"], &now[0]["data"]["call"]), (&json!("question"), &call), "半路连上的看得到它在问：{now}");
     let answer = json!({ "session": id, "call": call, "answers": ["列表"] });
     assert_eq!(desk.ask("questions.answer", answer.clone()).unwrap()["resolved"], true);
     let result = desk.until("做完", done)["params"]["data"]["answer"].to_string();
@@ -1049,6 +1055,7 @@ fn questions_are_answered_on_the_desktop() {
     assert_eq!((&began["call"], began["questions"][0]["options"][1]["label"].as_str()), (&call, Some("列表")), "{began}");
     assert_eq!((&ended["call"], ended["answer"].as_str()), (&call, Some("已选：列表")), "{ended}");
     assert_eq!(desk.ask("questions.answer", answer).unwrap()["resolved"], false);
+    assert!(waiting(&mut desk).as_array().is_none_or(Vec::is_empty));
     // 按内容找会话：用户的话、回答都算，发出时间不算
     let found = desk.ask("sessions.search", json!({ "query": "瀑布流 样式" })).unwrap();
     assert_eq!((found.as_array().unwrap().len(), found[0]["id"].as_str()), (1, Some(id)), "{found}");

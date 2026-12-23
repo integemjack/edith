@@ -969,6 +969,7 @@ impl Capability {
                             // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
                             if let Some((turn, text)) = current {
                                 summary["turn"] = json!({ "id": turn, "text": text });
+                                summary["waiting"] = json!(mind::waiting(&session.id));
                             }
                             let queue = mind::queue_of(&session.id);
                             if !queue.is_empty() {
