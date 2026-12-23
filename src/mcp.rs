@@ -148,6 +148,39 @@ pub fn add(name: &str, what: &str) -> Result<Vec<String>, String> {
     all.into_iter().map(|(name, config)| save(&name, config, Layer::Global).map(|_| crate::capabilities::clean_name(&name))).collect()
 }
 
+/// 改一个：整段换掉写着它的那层里的，开关照旧；name 和 old 不一样是改名。回新名字
+pub fn edit(old: &str, name: &str, what: &str) -> Result<String, String> {
+    let (layer, key) = defined_in(old).ok_or(format!("没有 MCP 服务「{old}」"))?;
+    let mut all = understand(if name.trim().is_empty() { old } else { name }, what)?;
+    if all.len() > 1 {
+        return Err("改一个的时候只能写一个服务".into());
+    }
+    let (name, mut config) = all.remove(0);
+    if name != old && configs().contains_key(&name) {
+        return Err(format!("已经有「{name}」了：换个名字，或者先删掉它"));
+    }
+    let object = config.as_object_mut().unwrap();
+    object.remove("disabled");
+    object.remove("scope");
+    if let Some(off) = read_layer(layer).get(&key).and_then(|config| config.get("disabled")) {
+        object.insert("disabled".into(), off.clone());
+    }
+    let (url, over) = (address(old), read_layer(Layer::Local).get(&key).cloned());
+    // 名字照旧就照文件里的写法
+    let to = if name == old { key.clone() } else { name.clone() };
+    swap(layer, &key, &to, config)?;
+    // 本地那层给它记的开关跟着改名
+    if to != key
+        && layer != Layer::Local
+        && let Some(over) = over
+    {
+        swap(Layer::Local, &key, &to, over)?;
+    }
+    detach(old);
+    forget_sign_in(url);
+    Ok(name)
+}
+
 /// 写着它的那层（后面的盖前面的），名字照文件里写的
 fn defined_in(name: &str) -> Option<(Layer, String)> {
     let layers: &[Layer] = if crate::trust::allowed() { &[Layer::Local, Layer::Project, Layer::Global] } else { &[Layer::Global] };
@@ -194,12 +227,17 @@ pub fn forget(name: &str) -> Result<(), String> {
         write(Layer::Local, &key, None)?;
     }
     detach(name);
+    forget_sign_in(url);
+    Ok(())
+}
+
+/// 没有服务再用这个网址：它的登录也忘掉
+fn forget_sign_in(url: Result<String, String>) {
     if let Ok(url) = url
         && !configs().keys().any(|name| address(name).as_deref() == Ok(url.as_str()))
     {
         crate::mcp_auth::forget(&url);
     }
-    Ok(())
 }
 
 /// 这个服务的网址（本机起的没有）
@@ -245,8 +283,28 @@ pub fn save(name: &str, config: Value, layer: Layer) -> Result<(), String> {
     write(layer, &name, Some(config))
 }
 
-/// 改那一层里的一项；None 是去掉。文件读不懂时不改（免得把别的都丢了）
+/// 改那一层里的一项；None 是去掉
 fn write(layer: Layer, key: &str, config: Option<Value>) -> Result<(), String> {
+    change(layer, |servers| {
+        match config {
+            Some(config) => servers.insert(key.to_string(), config),
+            None => servers.remove(key),
+        };
+    })
+}
+
+/// 那一层里的 from 换成 to（一次写完：改名不会两头落空）
+fn swap(layer: Layer, from: &str, to: &str, config: Value) -> Result<(), String> {
+    change(layer, |servers| {
+        if from != to {
+            servers.remove(from);
+        }
+        servers.insert(to.to_string(), config);
+    })
+}
+
+/// 文件读不懂时不改（免得把别的都丢了）
+fn change(layer: Layer, with: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
     let _hold = home::hold();
     let path = layer_path(layer);
     if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
@@ -256,11 +314,7 @@ fn write(layer: Layer, key: &str, config: Option<Value>) -> Result<(), String> {
     if !file["mcpServers"].is_object() {
         file["mcpServers"] = json!({});
     }
-    let servers = file["mcpServers"].as_object_mut().unwrap();
-    match config {
-        Some(config) => servers.insert(key.to_string(), config),
-        None => servers.remove(key),
-    };
+    with(file["mcpServers"].as_object_mut().unwrap());
     let was_trusted = crate::trust::trusted();
     home::write_json(&path, &file)?;
     // 全局的那份常带着密钥（env、请求头）
@@ -657,6 +711,15 @@ mod tests {
         assert_eq!(state(), Some(("项目".into(), false)));
         // 提交进仓库的那份没动
         assert_eq!(home::read_json(&project).unwrap()["mcpServers"]["p"], json!({ "command": "a" }));
+        // 改项目里的那个：改它自己那份，记在本地的开关跟着改名
+        switch("p", false).unwrap();
+        assert_eq!(edit("p", "q", r#"{ "command": "b", "scope": "项目", "disabled": true }"#).unwrap(), "q");
+        assert_eq!(home::read_json(&project).unwrap()["mcpServers"], json!({ "q": { "command": "b" } }));
+        assert_eq!((state(), disabled(&configs()["q"]), read_layer(Layer::Local).len()), (None, true, 1));
+        assert_eq!(edit("q", "", "a").unwrap(), "q");
+        switch("q", true).unwrap();
+        edit("q", "p", "a").unwrap();
+        assert_eq!(state(), Some(("项目".into(), false)));
         forget("p").unwrap();
         assert_eq!((state(), read_layer(Layer::Local).len()), (None, 0));
         // 全局的被本地那层关着：打开要真的打开

@@ -832,10 +832,11 @@ impl Capability {
             // 桌面客户端要的（desk.rs）：都只给全权的连接
             "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "sessions.prefs"
             | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "files.put"
-            | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove"
-            | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove"
-            | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list"
-            | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
+            | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch"
+            | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set"
+            | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin"
+            | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list"
+            | "space.clear"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -849,8 +850,8 @@ impl Capability {
                 Ok(json!({}))
             }
             "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
-            "tools.switch" | "mcp.add" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
-            | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
+            "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
+            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
                 crate::desk::settings(method, params).map_err(invalid)
             }
             "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" => {
@@ -1480,7 +1481,7 @@ fn tools_listing() -> Value {
         "disabled": crate::home::disabled_tools(),
         "skills": skills,
         "skillsDirectory": crate::tools::slash_path(&home::dir().join("skills")),
-        "mcp": { "servers": servers, "unknown": crate::mcp::unknown(), "global": crate::tools::slash_path(&home::dir().join("mcp.json")) },
+        "mcp": { "edits": true, "servers": servers, "unknown": crate::mcp::unknown(), "global": crate::tools::slash_path(&home::dir().join("mcp.json")) },
     })
 }
 

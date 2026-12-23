@@ -1289,6 +1289,21 @@ fn tools_and_memories_are_managed_from_the_desktop() {
     assert!(desk.ask("mcp.check", json!({ "name": "fake" })).is_err());
     desk.ask("mcp.switch", json!({ "name": "fake", "on": true })).unwrap();
     assert!(servers(&mut desk)["fake"]["disabled"].is_null());
+    // 改：整段换掉、开关照旧、能改名；写错了什么都不动
+    desk.ask("mcp.switch", json!({ "name": "three", "on": false })).unwrap();
+    let edited =
+        desk.ask("mcp.edit", json!({ "old": "three", "name": "four", "what": r#"{ "command": "d", "autoApprove": true }"# })).unwrap();
+    let have = servers(&mut desk);
+    assert_eq!((&edited["names"], have["three"].is_null()), (&json!(["four"]), true));
+    assert_eq!(
+        (&have["four"]["command"], &have["four"]["autoApprove"], &have["four"]["disabled"]),
+        (&json!("d"), &json!(true), &json!(true))
+    );
+    for (name, what) in [("four", "{"), ("four", "{}"), ("four", pasted), ("fake", r#"{ "command": "e" }"#)] {
+        assert!(desk.ask("mcp.edit", json!({ "old": "four", "name": name, "what": what })).is_err(), "{name} {what}");
+    }
+    assert_eq!(servers(&mut desk), have);
+    assert!(desk.ask("mcp.edit", json!({ "old": "没有", "what": "a" })).is_err());
     desk.ask("mcp.remove", json!({ "name": "two" })).unwrap();
     assert!(servers(&mut desk)["two"].is_null() && desk.ask("mcp.remove", json!({ "name": "two" })).is_err());
 

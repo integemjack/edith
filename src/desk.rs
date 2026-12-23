@@ -440,6 +440,7 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "tools.switch" => switch_tool(need("name")?, params["on"] == true).map(done),
         "mcp.add" => crate::mcp::add(text("name"), need("what")?).map(|names| json!({ "names": names })),
+        "mcp.edit" => crate::mcp::edit(need("old")?, text("name"), need("what")?).map(|name| json!({ "names": [name] })),
         "mcp.switch" => crate::mcp::switch(need("name")?, params["on"] == true).map(done),
         "mcp.remove" => crate::mcp::forget(need("name")?).map(done),
         "mcp.check" => crate::mcp::check(need("name")?).map(|tools| json!({ "tools": tools })),
