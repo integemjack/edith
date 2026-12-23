@@ -17,8 +17,18 @@ use crate::{home, instance};
 const LINGER_SECONDS: u64 = 1800;
 
 pub fn run(linger: Option<u64>) -> Result<(), String> {
-    let entry = find_or_start(linger.unwrap_or(LINGER_SECONDS))?;
-    let stream = instance::connect(&entry)?;
+    let linger = linger.unwrap_or(LINGER_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // 大脑一接上就先开口。还没开口就断的是正在退出：等它走了再找一个（这头还什么都没送过去）
+    let stream = loop {
+        let stream = instance::connect(&find_or_start(linger)?);
+        match stream {
+            Ok(stream) if matches!(stream.peek(&mut [0]), Ok(1..)) => break stream,
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Ok(_) => return Err("这个目录的大脑正在退出，过一会儿再来".into()),
+            Err(error) => return Err(error),
+        }
+    };
     let reading = stream.try_clone().map_err(|error| error.to_string())?;
     std::thread::spawn(move || {
         let _ = pump(std::io::stdin().lock(), &stream);

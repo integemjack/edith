@@ -1703,3 +1703,31 @@ fn secrets_saved_at_once_are_all_kept() {
     let all: Value = serde_json::from_slice(&std::fs::read(home.join("secrets.json")).unwrap()).unwrap();
     assert_eq!(all.as_object().unwrap().len(), 120);
 }
+
+/// 刚好赶上大脑闲够了在退出：接上去的那头不能跟着断，要等它走了起一个新的
+#[test]
+fn attaching_while_the_brain_leaves_gets_a_new_one() {
+    let (work, home) = scratch("leaving");
+    let model = fake_model(&home.join("requests.jsonl"));
+    configure_cap(&home, json!([]), "");
+    let file = home.join("capabilities.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["capabilities"][0]["env"]["CAP_LEAVE"] = json!("1.5");
+    std::fs::write(&file, config.to_string()).unwrap();
+    std::thread::scope(|scope| {
+        for step in 0..12 {
+            let (work, home, port) = (work.join(step.to_string()), &home, model.port);
+            scope.spawn(move || {
+                std::fs::create_dir_all(work.join(".edith")).unwrap();
+                let linger = |command: &mut std::process::Command| {
+                    command.args(["--linger", "1"]);
+                };
+                drop(Desk::attach_with(home, port, &work, linger));
+                std::thread::sleep(Duration::from_millis(900 + step * 250));
+                let mut desk = Desk::attach_with(home, port, &work, linger);
+                std::thread::sleep(Duration::from_millis(2200));
+                desk.ask("sessions.list", json!({})).unwrap();
+            });
+        }
+    });
+}

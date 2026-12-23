@@ -1,6 +1,7 @@
 //! 把一段会话带到另一台（或者这台的另一个目录）接着聊：`edith --give 目录 会话 | ssh 主机 edith --take 目录`。带会话、提到的附件、
 //! 派出去的子 Agent 的记录和项目文件；里面写着的路径跟着换成那边的。只追加、不倒退：
 //! - 那边没有这段：放进去（同一台的另一个目录换个编号）；有、是这段的前半截：接上后面的；那边聊得更多：不动；两边各聊各的：另存成一段新的；
+//! - 改一条重发之前的那几支也带。那边还停在这边改之前的：换成现在这支，原来的留成一支；反过来那边不动；
 //! - 这段选的模型、思考档、工作方式、权限：那边没选过的才照这边的；「都不问」不带；
 //! - 改过哪些文件的记录（撤回用的原样）：那边的文件和这边现在一样的才记，对不上的撤回会改错；
 //! - 项目文件（git 仓库按 .gitignore 筛，不带 .git）：那边没有的、更旧的才写；那边改得更晚的不动，`--over` 才换；多出来的不删。
@@ -334,8 +335,17 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
     let cwd = PathBuf::from(&session.cwd);
     let within = cwd.starts_with(&workspace) && !cwd.starts_with(home::workspace_data());
     let root = if within || !cwd.is_dir() { workspace } else { cwd };
+    // 别的几支：和现在这支一样的开头不重复送；整个就是开头的没有自己的话，不送
+    let (rank, others) = crate::desk::others(&session.id);
+    let branches: Vec<Value> = others
+        .iter()
+        .filter_map(|(rank, other)| {
+            let same = session.history.iter().zip(&other.history).take_while(|(a, b)| a == b).count();
+            (same < other.history.len()).then(|| json!({ "rank": rank, "same": same, "rest": other.history[same..] }))
+        })
+        .collect();
     let mut said = String::new();
-    let mut talk = json!([session.history, agents, session.instructions]);
+    let mut talk = json!([session.history, agents, session.instructions, branches]);
     walk(&mut talk, &mut |text| {
         said.push_str(text);
         said.push('\n');
@@ -343,7 +353,8 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
     let mut listed = project(&root);
     let project_bytes = listed.bytes;
     listed.files.extend(mentioned(&said));
-    let mut loose = attached(&session.history, &root);
+    let all: Vec<Value> = session.history.iter().chain(others.iter().flat_map(|(_, other)| &other.history)).cloned().collect();
+    let mut loose = attached(&all, &root);
     loose.retain(|(from, name)| {
         let from = Path::new(from);
         let file = from.parent().and_then(|parent| entry("uploads", parent, &file_name(from)));
@@ -359,6 +370,9 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
         "stores": stores().iter().map(|(store, path)| json!([store, shown(path)])).collect::<Vec<_>>(),
         "loose": loose,
     });
+    if !branches.is_empty() {
+        (head["rank"], head["branches"]) = (json!(rank), json!(branches));
+    }
     if !session.instructions.is_empty() {
         head["instructions"] = json!(session.instructions);
     }
@@ -463,6 +477,103 @@ fn settled(history: &[Value], root: &Path) -> Vec<Value> {
     let mut history = json!(history);
     rewrite(&mut history, &pairs);
     history.as_array().cloned().unwrap_or_default()
+}
+
+/// 会话的一支：先后、历史（原样的、拿来比的）；已经在这里的有编号
+struct Branch {
+    id: String,
+    rank: u64,
+    history: Vec<Value>,
+    settled: Vec<Value>,
+}
+
+/// 那边来的别的几支，补上和现在这支一样的开头
+fn their_branches(head: &Value, history: &[Value], root: &Path) -> Vec<Branch> {
+    let all = head["branches"].as_array().into_iter().flatten();
+    let mut all: Vec<Branch> = all
+        .filter_map(|branch| {
+            let same = history.get(..branch["same"].as_u64()? as usize)?;
+            let history = [same, branch["rest"].as_array()?].concat();
+            Some(Branch { id: String::new(), rank: branch["rank"].as_u64()?, settled: settled(&history, root), history })
+        })
+        .collect();
+    all.sort_by_key(|branch| branch.rank);
+    all
+}
+
+fn our_branches(id: &str, root: &Path) -> (u64, Vec<Branch>) {
+    let (main, all) = crate::desk::others(id);
+    let all =
+        all.into_iter().map(|(rank, other)| Branch { rank, settled: settled(&other.history, root), history: other.history, id: other.id });
+    (main, all.collect())
+}
+
+/// 那边来的一支在这里：new（没有）、more（ours 里第几支的后面）、same；整个包在哪一支里了的是 less
+fn fit(theirs: &[Value], main: &[Value], ours: &[Branch]) -> (&'static str, usize) {
+    if ["same", "less"].contains(&compare(theirs, Some(main))) {
+        return ("less", 0);
+    }
+    let found = |wanted: &str| ours.iter().position(|branch| compare(theirs, Some(&branch.settled)) == wanted);
+    ["same", "less", "more"].into_iter().find_map(|state| Some((state, found(state)?))).unwrap_or(("new", 0))
+}
+
+/// 把那边来的几支放进 session（已经是最后的样子）：先存各支、再记下
+fn graft(
+    session: &Session,
+    theirs: &[Branch],
+    their_main: u64,
+    mut ours: Vec<Branch>,
+    our_main: u64,
+    ahead: bool,
+    root: &Path,
+) -> Result<usize, String> {
+    if theirs.is_empty() {
+        return Ok(0);
+    }
+    let main = settled(&session.history, root);
+    let had: Vec<String> = ours.iter().map(|branch| branch.id.clone()).collect();
+    let (mut put, mut added) = (Vec::new(), 0);
+    for branch in theirs {
+        let (state, at) = fit(&branch.settled, &main, &ours);
+        let id = match state {
+            "less" => continue,
+            "same" => ours[at].id.clone(),
+            "more" => {
+                let mut old = Session::load(&ours[at].id).ok_or("有一支的存档不在了")?;
+                old.history.extend_from_slice(&branch.history[old.history.len()..]);
+                old.save()?;
+                (ours[at].history, ours[at].settled) = (old.history, branch.settled.clone());
+                added += 1;
+                old.id
+            }
+            _ => {
+                // 开头照这里的写：界面按一模一样认在哪分开的
+                let same = branch.settled.iter().zip(&main).take_while(|(a, b)| self::same(a, b)).count();
+                added += 1;
+                crate::desk::archive_as(session, [&session.history[..same], &branch.history[same..]].concat())?
+            }
+        };
+        put.push((id, branch.rank));
+    }
+    // 先后照聊得多的那边，另一边自己的排在后面
+    let mut paths: Vec<(String, u64)> = Vec::new();
+    let mut next = ours.iter().chain(theirs).map(|branch| branch.rank).chain([our_main, their_main]).max().unwrap_or(0) + 1;
+    let mut later = |id: String| {
+        next += 1;
+        (id, next - 1)
+    };
+    if ahead {
+        paths.extend(put);
+        paths.extend(had.into_iter().filter(|id| !paths.iter().any(|path| path.0 == *id)).collect::<Vec<_>>().into_iter().map(&mut later));
+    } else {
+        paths.extend(ours.iter().map(|branch| (branch.id.clone(), branch.rank)));
+        paths.extend(put.into_iter().filter(|(id, _)| !had.contains(id)).map(|(id, _)| later(id)));
+    }
+    let main = if ahead { their_main } else { our_main };
+    if added > 0 || (ahead && main != our_main && !paths.is_empty()) {
+        crate::desk::graft(&session.id, main, &paths)?;
+    }
+    Ok(added)
 }
 
 /// 附件目录里的完整路径
@@ -587,7 +698,7 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
             pairs.push((from.to_string(), uploaded(path)));
         }
     }
-    for key in ["history", "agents", "instructions", "cwd"] {
+    for key in ["history", "agents", "instructions", "cwd", "branches"] {
         rewrite(&mut head[key], &pairs);
     }
     let history = head["history"].as_array().cloned().ok_or("收到的不对")?;
@@ -595,7 +706,16 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "收到的不对")?;
     let id = if elsewhere(&id) { twin(&id) } else { id };
     let ours = Session::load(&id);
-    let state = compare(&settled(&history, &to), ours.as_ref().map(|ours| settled(&ours.history, &to)).as_deref());
+    let theirs = their_branches(&head, &history, &to);
+    let (our_main, our_branches) = our_branches(&id, &to);
+    let (main, had) = (settled(&history, &to), ours.as_ref().map(|ours| settled(&ours.history, &to)));
+    let state = match (compare(&main, had.as_deref()), &had) {
+        // 那边改了一条重发，这里还停在改之前的
+        ("apart", Some(had)) if theirs.iter().any(|branch| ["same", "more"].contains(&compare(&branch.settled, Some(had)))) => "moved",
+        // 反过来：这里改过了，那边还是改之前的
+        ("apart", _) if our_branches.iter().any(|branch| ["same", "less"].contains(&compare(&main, Some(&branch.settled)))) => "less",
+        (state, _) => state,
+    };
     if list {
         let mut need = Vec::new();
         let mut count =
@@ -628,8 +748,11 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
             }
             need.push(json!({ "id": format!("{kind}:{path}"), "what": what, "size": size }));
         }
+        let now = if ["same", "less"].contains(&state) { had.as_deref().unwrap_or(&main) } else { &main };
+        let known = if state == "apart" { &[][..] } else { &our_branches[..] };
+        let branches = theirs.iter().filter(|branch| ["new", "more"].contains(&fit(&branch.settled, now, known).0)).count();
         return Ok(
-            json!({ "state": state, "id": id, "dir": shown(&to), "exists": to.is_dir(), "left": head["left"], "count": count, "need": need }),
+            json!({ "branches": branches, "state": state, "id": id, "dir": shown(&to), "exists": to.is_dir(), "left": head["left"], "count": count, "need": need }),
         );
     }
 
@@ -683,6 +806,10 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
             ours.folds = head["folds"].as_object().cloned().unwrap_or_default();
             ours
         }
+        ("moved", Some(mut ours)) => {
+            ours.history = history;
+            ours
+        }
         (_, ours) => {
             let mut new = Session::new("");
             if ours.is_none() {
@@ -708,6 +835,12 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
                 let _ = home::write_json(&dir.join(format!("{name}.json")), agent);
             }
         }
+    }
+    // 几支先放好再动正在用的：中间断了最多多出一支，不会丢
+    let ahead = !["same", "less"].contains(&state);
+    let (our_main, our_branches) = if state == "apart" { (0, Vec::new()) } else { (our_main, our_branches) };
+    let branches = graft(&session, &theirs, head["rank"].as_u64().unwrap_or(0), our_branches, our_main, ahead || state == "same", &to)?;
+    if ahead {
         session.save()?;
     }
     let mut missed = json!({});
@@ -716,7 +849,7 @@ fn take(dir: &str, list: bool, over: bool) -> Result<Value, String> {
         missed = crate::desk::adopt(&session.id, &head["prefs"])?;
     }
     Ok(
-        json!({ "state": state, "id": session.id, "title": session.title, "dir": shown(&to), "written": written, "kept": kept, "failed": failed,
+        json!({ "branches": branches, "state": state, "id": session.id, "title": session.title, "dir": shown(&to), "written": written, "kept": kept, "failed": failed,
         "missed": missed, "replaced": replaced, "aside": if replaced > 0 { shown(&aside) } else { String::new() } }),
     )
 }

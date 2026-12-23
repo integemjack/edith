@@ -142,3 +142,6 @@ for line in reader:
         send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
     elif method == "shutdown":
         break
+
+# 收尾慢的能力：连接断了还要一会儿才退
+time.sleep(float(os.environ.get("CAP_LEAVE", "0")))

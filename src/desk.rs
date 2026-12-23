@@ -574,13 +574,32 @@ fn record(id: &str, archive: &str, picked: Option<&str>, main: u64, paths: &[(St
 
 /// 整段存成藏起来的一支
 fn archive(session: &Session) -> Result<String, String> {
+    archive_as(session, session.history.clone())
+}
+
+/// 这段会话的另一支：历史是给的这份
+pub fn archive_as(session: &Session, history: Vec<Value>) -> Result<String, String> {
     let mut copy = Session::new(&session.cwd);
-    copy.history = session.history.clone();
+    copy.history = history;
     copy.title = session.title.clone();
     copy.instructions = session.instructions.clone();
     copy.owner = sessions::ARCHIVED.into();
     copy.save()?;
     Ok(copy.id)
+}
+
+/// 别的几支，带到别处用：(正在用的这支的先后, [(先后, 会话)])
+pub fn others(id: &str) -> (u64, Vec<(u64, Session)>) {
+    let (main, paths) = recorded(id);
+    (main, paths.into_iter().filter_map(|(id, rank)| Some((rank, Session::load(&id)?))).collect())
+}
+
+/// 记下带来的几支：[(藏起来的会话, 先后)]
+pub fn graft(id: &str, main: u64, paths: &[(String, u64)]) -> Result<(), String> {
+    let paths: Vec<Value> = paths.iter().map(|(path, rank)| json!({ "id": path, "rank": rank })).collect();
+    update(|value| {
+        object(value, "branches").insert(id.to_lowercase(), json!({ "main": main, "paths": paths }));
+    })
 }
 
 /// 这段会话分出去的几支：`[{at, index, choices: [分支 id，正在用的这支是 null]}]`——在历史第 at 条分开，按分出来的先后排，

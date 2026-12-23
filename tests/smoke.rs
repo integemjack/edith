@@ -581,3 +581,119 @@ fn carries_a_conversation_to_another_place() {
     assert_eq!((&one["state"], &two["state"], &one["id"]), (&"new".into(), &"same".into(), &two["id"]));
     assert_ne!(one["id"], id);
 }
+
+/// 改一条重发之前的那几支跟着会话走：那边还停在改之前的就换过去、不另存一段；来回带不多出来
+#[test]
+fn carries_the_other_branches() {
+    use std::io::Write;
+    let (here, there) = scratch("carry-branches");
+    let edith = |home: &Path, args: &[&str], input: &[u8]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith"));
+        command.args(args).env("EDITH_HOME", home.join(".edith")).current_dir(home).env("HOME", home).env("USERPROFILE", home);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let json = |out: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&out).unwrap();
+    let id = "0b1d2c3e-0000-4000-8000-000000000002";
+    let dirs = [here.join("站点"), there.join("站点")];
+    for dir in &dirs {
+        std::fs::create_dir_all(dir.join(".edith")).unwrap();
+    }
+    let image = here.join(".edith/uploads/u-1/图.png");
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, "图").unwrap();
+    let image = std::fs::canonicalize(&image).unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let said = |role: &str, text: &str| serde_json::json!({ "role": role, "content": text });
+    let start = vec![said("user", "一"), said("assistant", "甲")];
+    // 旧的那支提到一个附件，别处都没提
+    let old = vec![said("user", &format!("二，看 {image}")), said("assistant", "乙")];
+    let seed = |home: &Path, dir: &Path, history: &[serde_json::Value], branches: serde_json::Value| {
+        let head = serde_json::json!({ "id": id, "title": "改过的", "created": "2026-12-23T00:00:00+08:00", "cwd": "/x", "root": "/x",
+            "history": history, "folds": {}, "agents": [], "files": [], "stores": [], "rank": 1, "branches": branches });
+        json(edith(home, &["--take", dir.to_str().unwrap()], format!("{head}\n{{\"end\":true}}\n").as_bytes()))
+    };
+    let carry = |from: usize, list: bool| {
+        let homes = [&here, &there];
+        let mut give = vec!["--give", dirs[from].to_str().unwrap(), id];
+        let mut take = vec!["--take", dirs[1 - from].to_str().unwrap()];
+        if list {
+            give.push("--list");
+            take.push("--list");
+        }
+        json(edith(homes[1 - from], &take, &edith(homes[from], &give, b"")))
+    };
+    // 会话文件：(是不是藏起来的那支, 里面的话)
+    let talks = |home: &Path| {
+        let mut all = Vec::new();
+        for project in std::fs::read_dir(home.join(".edith/projects")).unwrap().flatten() {
+            for file in std::fs::read_dir(project.path().join("sessions")).into_iter().flatten().flatten() {
+                let lines = std::fs::read_to_string(file.path()).unwrap();
+                let (mut hidden, mut history) = (false, Vec::new());
+                for line in lines.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()) {
+                    hidden |= line["owner"] == "#branch";
+                    match line["type"].as_str() {
+                        Some("reset") => history.clear(),
+                        Some("message") => history.push(line["message"].clone()),
+                        _ => {}
+                    }
+                }
+                all.push((hidden, history));
+            }
+        }
+        all.sort_by_key(|talk| talk.0);
+        all
+    };
+    let ranks = |home: &Path| {
+        let file = std::fs::read(home.join(".edith/friday.json")).unwrap();
+        let entry = json(file)["branches"][id].clone();
+        (entry["main"].clone(), entry["paths"].as_array().unwrap().iter().map(|path| path["rank"].as_u64().unwrap()).collect::<Vec<_>>())
+    };
+
+    // 先带一次；这边再把第二句改了重发
+    let first = [start.clone(), old.clone()].concat();
+    assert_eq!(seed(&here, &dirs[0], &first, serde_json::json!([]))["state"], "new");
+    assert_eq!(carry(0, false)["state"], "new");
+    let new = [start.clone(), vec![said("user", "二改"), said("assistant", "丙")]].concat();
+    let branch = serde_json::json!([{ "rank": 0, "same": 2, "rest": old }]);
+    assert_eq!(seed(&here, &dirs[0], &new, branch)["state"], "moved");
+    assert_eq!((talks(&here).len(), ranks(&here)), (2, (1.into(), vec![0])));
+
+    let found = carry(0, true);
+    assert_eq!((&found["state"], &found["branches"], &found["id"]), (&"moved".into(), &1.into(), &id.into()));
+    let done = carry(0, false);
+    assert_eq!((&done["state"], &done["branches"], &done["id"]), (&"moved".into(), &1.into(), &id.into()));
+    let all = talks(&there);
+    assert_eq!((all.len(), all[0].0, all[1].0), (2, false, true), "没有另存一段");
+    assert_eq!(all[0].1, new);
+    assert_eq!(all[1].1[..2], new[..2], "一样的开头要一模一样，界面靠它认在哪分开");
+    // 旧的那支里的路径换成那边的，附件也到了
+    let moved = all[1].1[2]["content"].as_str().unwrap().strip_prefix("二，看 ").unwrap().to_string();
+    assert_ne!(moved, image);
+    assert_eq!(std::fs::read_to_string(moved).unwrap(), "图");
+    assert_eq!(ranks(&there), (1.into(), vec![0]));
+
+    // 再带、带回来：都有了，不多出来
+    for from in [0, 1, 0] {
+        let done = carry(from, false);
+        assert_eq!((&done["state"], &done["branches"]), (&"same".into(), &0.into()));
+    }
+    assert_eq!((talks(&here).len(), talks(&there).len()), (2, 2));
+
+    // 那头是没改过的（别处带来的旧样子）：这里不退回去
+    assert_eq!(seed(&here, &dirs[0], &first, serde_json::json!([]))["state"], "less");
+    assert_eq!((talks(&here).len(), &talks(&here)[0].1), (2, &new));
+
+    // 旧的那支接着聊过：接在那支后面；还没有这段的一次带全
+    let rest = [old.clone(), vec![said("user", "接着旧的")]].concat();
+    let longer = serde_json::json!([{ "rank": 0, "same": 2, "rest": rest }]);
+    let done = seed(&here, &dirs[0], &new, longer);
+    assert_eq!((&done["state"], &done["branches"], talks(&here).len()), (&"same".into(), &1.into(), 2));
+    assert_eq!(talks(&here)[1].1.last().unwrap()["content"], "接着旧的");
+    std::fs::remove_dir_all(there.join(".edith/projects")).unwrap();
+    std::fs::remove_file(there.join(".edith/friday.json")).unwrap();
+    let done = carry(0, false);
+    assert_eq!((&done["state"], &done["branches"], talks(&there).len(), ranks(&there)), (&"new".into(), &1.into(), 2, (1.into(), vec![0])));
+}

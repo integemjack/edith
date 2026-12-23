@@ -119,10 +119,11 @@ fn install_interrupt() {
 #[cfg(not(unix))]
 fn install_interrupt() {}
 
-/// 收拾好退出：关能力、删登记
+/// 收拾好退出：删登记、关能力
 fn shutdown(code: i32) -> ! {
-    capabilities::stop_all();
+    // 先撤登记：收尾要几秒，这会儿来接的别接到正要退的这个上（bridge.rs 会起一个新的）
     instance::release();
+    capabilities::stop_all();
     finish_worktree();
     std::process::exit(code);
 }
@@ -593,8 +594,8 @@ fn work(options: Options) -> Result<(), String> {
         // 干完（中途能力补充、排着的也干完）再退出
         std::thread::sleep(std::time::Duration::from_millis(50));
         mind::wait_idle(&session.id);
-        capabilities::stop_all();
         instance::release();
+        capabilities::stop_all();
         finish_worktree();
         if !options.quiet {
             eprintln!("\x1b[2m（会话 {}，接着做：edith -r {} \"…\"）\x1b[0m", &session.id[..8], &session.id[..8]);
@@ -631,8 +632,9 @@ fn work(options: Options) -> Result<(), String> {
         }
     }
     mind::wait_idle(&session.id);
-    capabilities::stop_all();
+    // 先撤登记：收尾要几秒，这会儿来接的别接到正要退的这个上（bridge.rs 会起一个新的）
     instance::release();
+    capabilities::stop_all();
     finish_worktree();
     eprintln!("\x1b[2m（会话 {}）\x1b[0m", &session.id[..8]);
     Ok(())
