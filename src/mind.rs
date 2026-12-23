@@ -422,7 +422,7 @@ pub fn submit(
     let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
-    if !state.working && Session::load(session).is_none() {
+    if !state.working && !crate::sessions::exists(session) {
         return Err(format!("没有会话 {session}"));
     }
     if origin.kind != "agent" && urgency != Urgency::Note {

@@ -107,6 +107,11 @@ pub fn remove(id: &str) -> bool {
     removed
 }
 
+/// 有没有这段会话（不读它）
+pub fn exists(id: &str) -> bool {
+    valid(id) && (file(id).exists() || dir().join(format!("{id}.json")).exists())
+}
+
 /// 会话 id 只认 uuid 的字符（防止拼出别的路径）
 fn valid(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
@@ -450,25 +455,53 @@ pub fn search(query: &str) -> Vec<Value> {
     if terms.is_empty() {
         return Vec::new();
     }
-    let found = |session: &Session| {
-        session.history.iter().rev().find_map(|entry| {
-            let text = crate::folds::text_of(entry);
-            let text = match entry["role"].as_str() {
-                Some("user") => entry[crate::mind::TYPED].as_str().unwrap_or_else(|| plain(&text)),
-                Some("assistant") => text.as_str(),
-                _ => return None,
-            };
-            crate::history::snippet(text, &terms, 8, 40)
-        })
+    let found = |entry: &Value| {
+        let text = crate::folds::text_of(entry);
+        let text = match entry["role"].as_str() {
+            Some("user") => entry[crate::mind::TYPED].as_str().unwrap_or_else(|| plain(&text)),
+            Some("assistant") => text.as_str(),
+            _ => return None,
+        };
+        crate::history::snippet(text, &terms, 8, 40)
     };
-    let mut hits: Vec<(String, Value)> = ids()
+    // 先在没解析的那行字里找：都有才解析（攒了一千段会话、几百 MB，全解析一遍要好几百毫秒）。带引号、反斜杠的存的时候变了样，不拿来筛
+    let sieve: Vec<regex::bytes::Regex> = terms
         .iter()
-        .filter_map(|id| Session::load(id))
-        .filter(|session| session.owner != ARCHIVED)
-        .filter_map(|session| Some((session.updated.clone(), json!({ "id": session.id, "text": found(&session)? }))))
+        .filter(|term| !term.contains(['"', '\\']) && !term.contains(char::is_control))
+        .filter_map(|term| regex::bytes::RegexBuilder::new(&regex::escape(term)).case_insensitive(true).build().ok())
         .collect();
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
-    hits.into_iter().take(50).map(|hit| hit.1).collect()
+    let in_file = |id: &str| {
+        let data = std::fs::read(file(id)).ok()?;
+        for line in data.split(|byte| *byte == b'\n').rev() {
+            // 之前的作废了
+            if line == RESET {
+                return None;
+            }
+            if is_message(line)
+                && sieve.iter().all(|term| term.is_match(line))
+                && let Ok(entry) = serde_json::from_slice::<Value>(line)
+                && let Some(text) = found(&entry["message"])
+            {
+                return Some(text);
+            }
+        }
+        None
+    };
+    let hits = list().into_iter().filter(|session| session.owner != ARCHIVED).filter_map(|session| {
+        let kept = KEPT.lock().unwrap().get(&session.id).cloned();
+        let text = match kept {
+            Some(kept) => kept.history.iter().rev().find_map(found),
+            None => in_file(&session.id),
+        };
+        Some(json!({ "id": session.id, "text": text? }))
+    });
+    hits.take(50).collect()
+}
+
+/// 存档里的两种行（save 写的样子：键按字母排）
+const RESET: &[u8] = br#"{"type":"reset"}"#;
+fn is_message(line: &[u8]) -> bool {
+    line.ends_with(br#""type":"message"}"#)
 }
 
 /// 历史的一段：`from` 到 `before` 之前；没给 `from` 的取最后 `limit` 条，再往前凑到一轮的开头（一轮不拆开给）
@@ -502,44 +535,46 @@ fn ids() -> Vec<String> {
     ids
 }
 
-/// 所有会话（新的在前），只有元数据
+/// 所有会话（新的在前），只有元数据、没有历史（要存、要看内容的用 load 再读）
 pub fn list() -> Vec<Session> {
     let mut sessions: Vec<Session> = ids()
         .iter()
         .filter_map(|id| {
-            let mut session = Session::load(id)?;
-            session.history.clear();
-            Some(session)
+            // 有要接进来的（中途没了的一轮、没轮到的话）、没存成的、老格式的：照读的规矩读一遍
+            let plain = file(id).exists() && !going(id).exists() && !ledger(id).exists() && !KEPT.lock().unwrap().contains_key(id);
+            if let Some(session) = plain.then(|| head(&file(id))).flatten() {
+                return Some(session);
+            }
+            Session::load(id).map(|session| Session { history: Vec::new(), saved: Saved::default(), ..session })
         })
         .collect();
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
     sessions
 }
 
-/// 读过的存档：文件没变（时间、大小一样）就不再读。None：不是主人的
-type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, Option<Value>)>;
+/// 读过的存档：文件没变（时间、大小一样）就不再读
+type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, Session)>;
 static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 /// 一段会话的标题、目录：只看元数据那几行，不解析对话
-fn head(path: &Path) -> Option<Value> {
+fn head(path: &Path) -> Option<Session> {
     let meta = std::fs::metadata(path).ok()?;
     let (time, size) = (meta.modified().ok()?, meta.len());
     if let Some((_, _, had)) = SEEN.lock().unwrap().get(path).filter(|seen| (seen.0, seen.1) == (time, size)) {
-        return had.clone();
+        return Some(had.clone());
     }
     let mut text = String::new();
     let mut reader = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(path).ok()?);
     let mut line = Vec::new();
     while std::io::BufRead::read_until(&mut reader, b'\n', &mut line).ok()? > 0 {
-        if !line.trim_ascii_end().ends_with(br#""type":"message"}"#) {
+        if !is_message(line.trim_ascii_end()) {
             text.push_str(&String::from_utf8_lossy(&line));
         }
         line.clear();
     }
     let session = Session::replay(path.file_stem()?.to_str()?, &text, modified(path));
-    let found = (session.owner.is_empty() && !session.cwd.is_empty()).then(|| session.summary());
-    SEEN.lock().unwrap().insert(path.to_path_buf(), (time, size, found.clone()));
-    found
+    SEEN.lock().unwrap().insert(path.to_path_buf(), (time, size, session.clone()));
+    Some(session)
 }
 
 /// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段）。
@@ -554,8 +589,12 @@ pub fn elsewhere() -> Vec<Value> {
             continue;
         }
         let files = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
-        let mut sessions: Vec<Value> =
-            files.filter(|path| path.extension().is_some_and(|kind| kind == "jsonl")).filter_map(|path| head(&path)).collect();
+        let mut sessions: Vec<Value> = files
+            .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
+            .filter_map(|path| head(&path))
+            .filter(|session| session.owner.is_empty() && !session.cwd.is_empty())
+            .map(|session| session.summary())
+            .collect();
         sessions.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
         sessions.truncate(100);
         let Some((updated, dir)) =
@@ -652,6 +691,40 @@ mod tests {
         let text = std::fs::read(file(&session.id)).unwrap();
         assert_eq!(String::from_utf8_lossy(&text).matches("没存成的").count(), 1);
         assert_eq!(Session::load(&session.id).unwrap().history.len(), 7);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 列表只看元数据、搜索先筛再解析：和整段读出来的一样
+    #[test]
+    fn lists_and_searches_without_reading_everything() {
+        let _one = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &root) };
+        home::set_workspace(root.join("work"));
+        let said = |role: &str, text: &str| json!({ "role": role, "content": text });
+        let mut one = Session::new("/w");
+        one.history = vec![said("user", "旧的说法 Alpha"), said("assistant", "说 \"引号\" 和 C:\\\\dir"), said("tool", "只在工具里")];
+        one.save().unwrap();
+        let hits = |query: &str| search(query).iter().map(|hit| hit["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(hits("alpha 说法"), ["旧的说法 Alpha"]);
+        assert_eq!((hits("\"引号\"").len(), hits("c:\\\\dir").len(), hits("只在工具里").len(), hits("message").len()), (1, 1, 0, 0));
+        // 历史整个换过：以前的不算
+        one.history = vec![said("user", "新的说法")];
+        one.save().unwrap();
+        assert_eq!((hits("alpha").len(), hits("新的").len()), (0, 1));
+        // 没存成、在内存里的也搜得到
+        one.history.push(said("assistant", "还没存下来"));
+        one.keep();
+        assert_eq!(hits("没存下来").len(), 1);
+        one.save().unwrap();
+        // 列表跟着文件变
+        one.title = "改了名".into();
+        one.save().unwrap();
+        let listed = list();
+        assert_eq!((listed.len(), listed[0].title.as_str(), listed[0].cwd.as_str(), listed[0].history.len()), (1, "改了名", "/w", 0));
+        assert!(exists(&one.id) && remove(&one.id) && !exists(&one.id) && list().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
