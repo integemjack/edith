@@ -62,6 +62,9 @@ pub const EVENT_TYPES: &[&str] = &[
     "usage",
 ];
 
+/// 会话本身变了（改名、删掉、换分支、排着的话……）：不算在 `*` 里，要单独写明——老的界面不认识，会以为那段会话在干活
+const CHANGED: &str = "changed";
+
 /// 一个连着的能力
 pub struct Capability {
     pub name: String,
@@ -738,7 +741,35 @@ impl Capability {
         }
     }
 
+    /// 做成了的这件事让哪段会话变了、变了什么：告诉别的连接（自己改的自己知道）
+    fn tell(&self, method: &str, params: &Value, reply: &Value) {
+        let what = match method {
+            "sessions.rename" | "sessions.pin" | "sessions.create" => "list",
+            "sessions.fork" if params["hidden"] != true => "list",
+            "sessions.dequeue" if reply["removed"] == true => "list",
+            "sense" if reply["disposition"] == "queued" => "list",
+            "sessions.prefs" if params.as_object().is_some_and(|params| params.len() > 1) => "prefs",
+            "sessions.branch" | "sessions.select" | "sessions.truncate" | "sessions.copy" => "history",
+            "sessions.remove" if reply["removed"] == true => "gone",
+            "changes.revert" => "files",
+            // 直接改了 friday.json、存档的（edith-friday）自己来说
+            "sessions.touch" => params["what"].as_str().filter(|what| ["list", "prefs", "history"].contains(what)).unwrap_or("list"),
+            _ => return,
+        };
+        // 新的一段的 id 在回话里；sense 可以不给会话
+        let from = if matches!(method, "sessions.fork" | "sessions.create") { reply } else { params };
+        let Some(id) = from["id"].as_str().or(reply["session"].as_str()).or(params["session"].as_str()) else { return };
+        let id = id.to_lowercase();
+        // 藏起来的（分出去的一支、助手自己的）不在谁的列表里
+        if !sessions::owner_of(&id).starts_with('#') {
+            mind::emit(&id, "", CHANGED, json!({ "what": what, "by": self.name }));
+        }
+    }
+
     fn deliver(&self, envelope: &mind::Envelope) {
+        if envelope.kind == CHANGED && envelope.data["by"] == self.name.as_str() {
+            return;
+        }
         let asked = self.asked.lock().unwrap().contains(&envelope.turn);
         let subscribed = self.grant.events
             && self.receives.iter().any(|kind| kind == envelope.kind)
@@ -828,6 +859,12 @@ impl Capability {
     }
 
     fn handle(&self, method: &str, params: &Value) -> Result<Value, Failure> {
+        let reply = self.perform(method, params)?;
+        self.tell(method, params, &reply);
+        Ok(reply)
+    }
+
+    fn perform(&self, method: &str, params: &Value) -> Result<Value, Failure> {
         if !self.ready && method != "ping" {
             return Err((protocol::NOT_INITIALIZED, "还没握手：等 EDITH 的 initialize、回了话再发".into()));
         }
@@ -842,8 +879,8 @@ impl Capability {
             | "sessions.search" | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list"
             | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
             | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
-            | "defs.save" | "defs.remove" | "sessions.pin" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release"
-            | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
+            | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove"
+            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -877,6 +914,7 @@ impl Capability {
             "commands.list" => Ok(crate::commands::list()),
             "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
+            "sessions.touch" => Ok(json!({})),
             "sessions.pin" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
                 let session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
@@ -893,10 +931,7 @@ impl Capability {
                     return Err(invalid("名字不能是空的"));
                 }
                 let mut session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
-                // 在干的那一轮存档时会把标题写回它手里的
-                if mind::working(&session.id).is_some() {
-                    return Err((protocol::INVALID_REQUEST, "这段会话在干活：做完再改名".into()));
-                }
+                // 在干着也能改：存档只追加，这里只多一行标题，那一轮手里的标题没变就不会再写
                 session.title = title.clone();
                 session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
                 Ok(json!({ "title": title }))

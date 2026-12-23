@@ -256,7 +256,8 @@ EDITH                                  能力
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
 | `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
-| `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
+| `sessions.touch` | `{id, what?}` | 没经过 EDITH 改了会话（直接写了 `friday.json`、存档）的来说一声，别的连接收到 `changed`；`what` 是 `list`（缺省）/ `prefs` / `history` |
+| `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活时也能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?, limit?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB，给了 `limit` 就最多给这么多字节：线路慢时要小一点，别的消息少等（界面显示对话里的图用） |
 | `files.list` | `{path}` | `{path, items: [{name, dir, size}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；最多 2000 个，`more` 是没列的有几个 |
@@ -514,6 +515,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `question` | `{call, waiting, questions?, answer?, secret?, reason?}` | 停下来问用户：`waiting: true` 开始等（`questions` 同 §6.5.1；要密钥的是 `secret`、`reason`），`false` 答了或不等了（`answer`：「已选：卡片式」「跳过了」「另外说了话」这样的一句） |
 | `done` | `{answer, stopped, error, start?}` | 这一轮结束。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
+| `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
 | `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件 |
 
 **Agent**：`{id, name, role, task, session, parent, call, slot, kind, depth, state, started, finished, steps, activity, reply, inbox}`（`inbox`：它还没看的追加指示 `[{id, text}]`）——`parent` 是派它的上级子 Agent（主智能体派的是 `null`），

@@ -898,7 +898,7 @@ impl Desk {
         });
         let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
-        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
+        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
         desk.until("握完手", |message| message["method"] == "initialized");
         desk
@@ -941,6 +941,62 @@ impl Desk {
             None => self.until("做完这一轮", done),
         };
         event["params"]["data"].clone()
+    }
+}
+
+/// 两个客户端开着同一段会话：一边改名、置顶、选模型、排话、换分支、删，另一边都知道；自己改的不推给自己
+#[test]
+fn a_change_in_one_client_reaches_the_other() {
+    let (work, home) = scratch("two-clients");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut one = Desk::attach(&home, model.port, &work);
+    let mut two = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e71";
+    let told = |desk: &mut Desk, what: &str| {
+        let wanted = |message: &Value| message["params"]["type"] == "changed" && message["params"]["session"] == id;
+        let event = match desk.events.iter().position(wanted) {
+            Some(at) => desk.events.remove(at),
+            None => desk.until(&format!("说会话变了（{what}）"), wanted),
+        };
+        assert_eq!(event["params"]["data"]["what"], what, "{event}");
+    };
+    one.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    told(&mut two, "list");
+    one.say(id, "只聊天");
+    one.ask("sessions.pin", json!({ "id": id })).unwrap();
+    told(&mut two, "list");
+    // 只是看看选了什么：没变
+    one.ask("sessions.prefs", json!({ "id": id })).unwrap();
+    one.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
+    told(&mut two, "prefs");
+    // 干活时：排一句、拿掉、改名（做完还是新名字）
+    one.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
+    let queued = one.ask("sense", json!({ "text": "排着的", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
+    assert_eq!(queued["disposition"], "queued", "{queued}");
+    told(&mut two, "list");
+    one.ask("sessions.dequeue", json!({ "id": id, "turn": queued["turn"] })).unwrap();
+    told(&mut two, "list");
+    one.ask("sessions.rename", json!({ "id": id, "title": "干活时改的" })).unwrap();
+    told(&mut two, "list");
+    assert!(two.ask("sessions.list", json!({})).unwrap()[0]["working"] == true, "改名时已经做完了");
+    one.ask("sessions.stop", json!({ "id": id })).unwrap();
+    two.until("停下", |message| message["params"]["type"] == "done" && message["params"]["data"]["stopped"] == true);
+    let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    let until = Instant::now() + Duration::from_secs(10);
+    while row(&mut two)["working"] == true && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row(&mut two)["title"], "干活时改的");
+    // 另一边改，这边也知道；没经过大脑改的（网关直接写了文件）也能来说一声
+    two.ask("sessions.branch", json!({ "id": id, "at": 0 })).unwrap();
+    told(&mut one, "history");
+    two.ask("sessions.touch", json!({ "id": id, "what": "prefs" })).unwrap();
+    told(&mut one, "prefs");
+    two.ask("sessions.remove", json!({ "id": id })).unwrap();
+    told(&mut one, "gone");
+    for desk in [&mut one, &mut two] {
+        desk.ask("ping", json!({})).unwrap();
+        assert!(!desk.events.iter().any(|event| event["params"]["type"] == "changed"), "多推了：{:?}", desk.events);
     }
 }
 
