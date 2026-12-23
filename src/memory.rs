@@ -177,15 +177,18 @@ impl Book {
         (found, false)
     }
 
-    /// 设置页的列表：每个词都有的，新的在前，最多 limit 条；回 (这些, 一共几条)
-    pub fn list(&self, query: &str, limit: usize) -> (Vec<Value>, usize) {
+    /// 设置页的列表（在用的，或者归档了的）：每个词都有的，新的在前，最多 limit 条；回 (这些, 一共几条, 归档了几条)
+    pub fn list(&self, query: &str, archived: bool, limit: usize) -> (Vec<Value>, usize, usize) {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let hit = |item: &Value| words.iter().all(|word| text(item, "text").to_lowercase().contains(word.as_str()));
-        let mut items: Vec<Value> = self.load().into_iter().filter(active).filter(hit).collect();
-        items.sort_by(|a, b| text(b, "updated_at").cmp(text(a, "updated_at")));
+        let (used, put_away): (Vec<Value>, Vec<Value>) = self.load().into_iter().partition(active);
+        let count = put_away.len();
+        let when = if archived { "archived_at" } else { "updated_at" };
+        let mut items: Vec<Value> = if archived { put_away } else { used }.into_iter().filter(hit).collect();
+        items.sort_by(|a, b| text(b, when).cmp(text(a, when)));
         let total = items.len();
         items.truncate(limit);
-        (items, total)
+        (items, total, count)
     }
 
     /// 改一条（同 Friday 的 设置 › 记忆）：用户改过字的算用户写的，用过几次重新数
@@ -197,6 +200,24 @@ impl Book {
             }
             if let Some(pinned) = pinned {
                 item["pinned"] = json!(pinned);
+            }
+        })
+    }
+
+    /// 归档 / 恢复。恢复的从现在重新数：不清掉的话，下次整理又照旧的成败、多久没用给归档回去
+    pub fn put_away(&self, id: &str, archived: bool) -> Result<(), String> {
+        self.edit(id, |items, index| {
+            let item = &mut items[index];
+            if active(item) != archived {
+                return;
+            }
+            if archived {
+                (item["state"], item["archived_at"], item["archive_reason"]) = (json!("archived"), json!(now()), json!("手动归档"));
+                return;
+            }
+            (item["state"], item["uses"], item["last_used_at"]) = (json!("active"), json!(0), json!(now()));
+            for key in ["archived_at", "archive_reason", "wins", "losses"] {
+                item.as_object_mut().unwrap().remove(key);
             }
         })
     }
@@ -332,14 +353,22 @@ mod tests {
         assert!(book.save("x", "fact", "", Some("m0000"), "said").is_err());
         // 设置页的：每个词都要有，改字、设常驻、删
         assert_eq!(
-            (book.list("提交 署名", 9).1, book.list("提交 cargo", 9).1, book.list("", 1)),
-            (1, 0, (vec![book.list("", 9).0[0].clone()], 2))
+            (book.list("提交 署名", false, 9).1, book.list("提交 cargo", false, 9).1, book.list("", false, 1)),
+            (1, 0, (vec![book.list("", false, 9).0[0].clone()], 2, 0))
         );
         book.change(&id, Some("提交不加署名"), Some(true)).unwrap();
-        let item = book.list("提交", 9).0.remove(0);
+        let item = book.list("提交", false, 9).0.remove(0);
         assert_eq!((text(&item, "text"), text(&item, "source"), item["pinned"].as_bool()), ("提交不加署名", "user", Some(true)));
+        // 归档了的不查、不带；恢复的重新数
+        book.edit(&id, |items, index| (items[index]["wins"], items[index]["uses"]) = (json!(2), json!(5))).unwrap();
+        book.put_away(&id, true).unwrap();
+        assert_eq!((book.list("", false, 9).1, book.list("提交", true, 9).1, book.list("", false, 9).2), (1, 1, 1));
+        assert!(book.search("提交", None, true, 8, "").0.is_empty());
+        book.put_away(&id, false).unwrap();
+        let item = book.list("提交", false, 9).0.remove(0);
+        assert_eq!((item["uses"].as_u64(), item["wins"].is_null(), item["archived_at"].is_null()), (Some(0), true, true));
         book.remove(&id).unwrap();
-        assert_eq!((book.list("", 9).1, book.remove(&id).is_err()), (1, true));
+        assert_eq!((book.list("", false, 9).1, book.remove(&id).is_err()), (1, true));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

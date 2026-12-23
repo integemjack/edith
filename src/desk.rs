@@ -447,13 +447,20 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
         "mcp.login" => crate::mcp::sign_in(need("name")?, need("redirect")?).map(|url| json!({ "url": url })),
         "mcp.login.finish" => crate::mcp::signed_in(need("state")?, need("code")?).map(|names| json!({ "names": names })),
         "memory.list" => {
-            let (items, total) = book.list(text("query"), MEMORIES);
-            Ok(json!({ "items": items, "total": total }))
+            let (items, total, archived) = book.list(text("query"), params["archived"] == true, MEMORIES);
+            Ok(json!({ "items": items, "total": total, "archived": archived }))
         }
         "memory.add" => book.save(need("text")?, "preference", "", None, "user"),
         "memory.set" => {
             let words = params["text"].as_str().map(str::trim).filter(|words| !words.is_empty());
-            book.change(need("id")?, words, params["pinned"].as_bool()).map(done)
+            let id = need("id")?;
+            if let Some(archived) = params["archived"].as_bool() {
+                book.put_away(id, archived)?;
+            }
+            if words.is_none() && params["pinned"].is_null() {
+                return Ok(done(()));
+            }
+            book.change(id, words, params["pinned"].as_bool()).map(done)
         }
         "memory.remove" => book.remove(need("id")?).map(done),
         "import.list" => Ok(crate::import::list()),

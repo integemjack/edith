@@ -266,7 +266,7 @@ EDITH                                  能力
 | `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因；要登录的报「要登录」 |
 | `mcp.login` | `{name, redirect}` | `{url}`：开始登录（OAuth 2.1 + PKCE）。界面在自己那台打开 `url`，在 `redirect`（只许 `http://127.0.0.1:端口/…`）上等浏览器跳回来 |
 | `mcp.login.finish` | `{state, code}` | `{names}`：拿跳回来的两样换令牌，回能用上的服务。令牌记在 `~/.edith/mcp-auth.json`，快到期、被拒时大脑自己续 |
-| `memory.list` | `{query?}` | `{items, total}`：记忆库里在用的，新的在前，最多 200 条；query 的每个词都要有 |
+| `memory.list` | `{query?, archived?}` | `{items, total, archived}`：记忆库里在用的（`archived: true` 是归档了的），新的在前，最多 200 条；query 的每个词都要有。回的 `archived` 是一共归档了几条 |
 | `defs.list` / `defs.get` | `{}` / `{kind, name}` | 现成的子智能体和命令：`{agents, commands}`，每个 `{name, description, source, file, fixed}`（fixed：插件带的，只能看）；get 另有 `tools`、`hint`、`body` |
 | `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent`、`command` 或 `skill`（技能列在 `tools.list` 里；一个文件夹一个，改的是 SKILL.md，只动 `~/.edith/skills` 里自己的，插件、Claude Code、Friday 带的不让动，删是挪走整个文件夹）；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
 | `secrets.list` | `{}` | `{secrets: [{name, users, from?, at?}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务）；自动收进来的带 `from`（从哪来）、`at`（Unix 毫秒） |
@@ -274,7 +274,7 @@ EDITH                                  能力
 | `secrets.release` | `{name}` | 自动收错了、不是密钥：移出去，以后不再收这个值；对话里已经写成名字的照样换得回去 |
 | `secrets.scan` | `{}` | 旧对话里明文写着的密钥（所有目录的会话和子 Agent 的记录）：`{found: [{id, name, shown, around, sure, known, talks, title}]}`。`shown` 只露前后三个字，`around` 是那处前后几个字；`sure` 是格式、上下文都像密钥，其余的（「名字=值」）容易认错；`known` 是密钥库里已经有的；`talks` 在几段对话里。只看不动 |
 | `secrets.sweep` | `{ids}` | 挑了的收进密钥库、对话里换成名字：`{secrets, talks, busy, failed}`，新收了几个、改了几段；`busy` 是正在用、没动的有几段（过会儿再来一次） |
-| `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?}` / `{id}` | 记一条、改字 / 设常驻、删掉 |
+| `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?, archived?}` / `{id}` | 记一条、改字 / 设常驻 / 归档和恢复、删掉 |
 | `import.list` | `{}` | 这台上 Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`。只看不动；MCP 服务的环境变量、请求头不给出来 |
 | `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的要点名才换） |
 | `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |
