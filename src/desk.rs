@@ -49,7 +49,7 @@ fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
 // MARK: - 模型
 
 /// 能选的模型：`{default, models: [{id, title, model, vision, levels}]}`。关掉的、现在没有能力提供的（Friday 的本地模型）不列。
-/// details（设置页用）：多带 `baseURL`、`key`（有没有密钥，值不出这台）、`fixed`（环境变量定的、能力提供的，这里改不了）
+/// details（设置页用）：多带 `baseURL`、`key`（有没有密钥，值不出这台）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（见 tune）
 pub fn models(details: bool) -> Value {
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_else(|| json!({}));
     let variable = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
@@ -62,6 +62,7 @@ pub fn models(details: bool) -> Value {
         if let Some(thinking) = config["thinking"].as_str() {
             entry["thinking"] = json!(thinking);
         }
+        entry["extraBody"] = json!(extra_text(&config["extraBody"]));
         list.push(entry);
     }
     list.extend(config["engines"].as_array().into_iter().flatten().filter(|entry| entry["id"].is_string()).cloned());
@@ -87,6 +88,15 @@ pub fn models(details: bool) -> Value {
                 json!({ "id": engine.id, "title": title, "model": engine.model, "vision": engine.supports_vision, "levels": levels });
             if details {
                 let secret = engine.api_key_secret.trim();
+                let settled = engine.vision_settled();
+                let manual = settled && engine.vision_checked.as_deref().is_some_and(|checked| checked.starts_with("manual|"));
+                entry["tune"] = json!({
+                    "vision": if !manual { "auto" } else if engine.supports_vision { "yes" } else { "no" },
+                    "known": settled,
+                    "thinking": engine.thinking.as_deref().unwrap_or("auto"),
+                    "usual": friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking),
+                    "extraBody": engine.extra_body,
+                });
                 let own = engine.id == TOP;
                 // 只报叫什么名字（问额度用），密钥不出这台
                 entry["secret"] = json!(secret);
@@ -176,7 +186,53 @@ fn engine_mut<'a>(config: &'a mut Value, id: &str) -> Option<&'a mut Value> {
     config["engines"].as_array_mut()?.iter_mut().find(|entry| entry["id"] == id)
 }
 
-/// 加一个、改一个模型：`{id?, title?, baseURL, model, apiKey?, secret?}`，回它的 id。没给 apiKey 就用存着的。下一轮起生效
+/// 额外参数写成一段字（顶层的可以直接写成对象）
+fn extra_text(value: &Value) -> String {
+    if value.is_null() { String::new() } else { value.as_str().map_or_else(|| value.to_string(), str::to_string) }
+}
+
+/// 模型的细项，没给的不动：`vision`（auto 自己认 / yes / no）、`thinking`（auto 照接口地址猜 / none / toggle / effort / thinkingType）、
+/// `extraBody`（JSON 对象，每次请求都带上）。写法和 Friday 一样，两边改的互相认
+fn tune(entry: &mut Map<String, Value>, params: &Value, url: &str, model: &str) -> Result<(), String> {
+    if let Some(vision) = params["vision"].as_str() {
+        match vision {
+            "yes" | "no" => {
+                entry.insert("supportsVision".into(), json!(vision == "yes"));
+                entry.insert("visionChecked".into(), json!(format!("manual|{url}|{model}")));
+            }
+            // 试出来的留着，手动定的才忘掉
+            "auto" => {
+                if entry.get("visionChecked").and_then(Value::as_str).is_some_and(|checked| checked.starts_with("manual|")) {
+                    entry.remove("visionChecked");
+                    entry.remove("supportsVision");
+                }
+            }
+            _ => return Err("vision 要是 auto、yes 或 no".into()),
+        }
+    }
+    if let Some(thinking) = params["thinking"].as_str() {
+        match thinking {
+            "auto" => {
+                entry.remove("thinking");
+            }
+            "none" | "toggle" | "effort" | "thinkingType" => {
+                entry.insert("thinking".into(), json!(thinking));
+                entry.insert("sendsEnableThinking".into(), json!(thinking == "toggle"));
+            }
+            _ => return Err("thinking 要是 auto、none、toggle、effort 或 thinkingType".into()),
+        }
+    }
+    if !params["extraBody"].is_null() {
+        let text = extra_text(&params["extraBody"]).trim().to_string();
+        if !text.is_empty() && !serde_json::from_str::<Value>(&text).is_ok_and(|value| value.is_object()) {
+            return Err(r#"额外参数要写成 JSON 对象，如 {"top_p": 0.9}"#.into());
+        }
+        entry.insert("extraBody".into(), json!(text));
+    }
+    Ok(())
+}
+
+/// 加一个、改一个模型：`{id?, title?, baseURL, model, apiKey?, secret?}` 加上细项（见 tune），回它的 id。没给 apiKey 就用存着的。下一轮起生效
 pub fn save_model(params: &Value) -> Result<String, String> {
     let text = |key: &str| params[key].as_str().unwrap_or("").trim().to_string();
     let url = endpoint(&text("baseURL"))?;
@@ -194,7 +250,7 @@ pub fn save_model(params: &Value) -> Result<String, String> {
             if !key.is_empty() {
                 config["apiKey"] = json!(key);
             }
-            return Ok(());
+            return tune(config.as_object_mut().unwrap(), params, &url, &model);
         }
         let others: Vec<(String, String)> = config["engines"]
             .as_array()
@@ -223,6 +279,7 @@ pub fn save_model(params: &Value) -> Result<String, String> {
         entry["baseURL"] = json!(url);
         entry["model"] = json!(model);
         entry["title"] = json!(if title.is_empty() { &model } else { &title });
+        tune(entry.as_object_mut().unwrap(), params, &url, &model)?;
         let had = entry["apiKeySecret"].as_str().filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("none")).map(str::to_string);
         let mut name = had.filter(|_| !moved).unwrap_or_else(|| secret_name(&url, params["secret"].as_str().unwrap_or("")));
         // 同一个名字已经给别的服务用着、这次又给了新的：另起一个名字，不把别人的换掉
@@ -299,7 +356,7 @@ pub fn adopt_model(data: &Value) -> Result<(), String> {
 pub fn remove_model(id: &str) -> Result<(), String> {
     configure(|config| {
         if id == TOP {
-            for key in ["baseURL", "model", "apiKey"] {
+            for key in ["baseURL", "model", "apiKey", "supportsVision", "visionChecked", "thinking", "extraBody"] {
                 config.as_object_mut().unwrap().remove(key);
             }
         } else if let Some(all) = config["engines"].as_array_mut() {
@@ -794,6 +851,41 @@ mod tests {
         save_model(&json!({ "id": id, "baseURL": "https://api.x.com/v1", "model": "m3", "title": "三" })).unwrap();
         assert_eq!((config()["engines"][0]["visionChecked"].clone(), config()["mine"].clone()), (Value::Null, json!(1)));
         assert_eq!(models(true)["models"][0]["key"], true);
+        // 细项：定了能不能看图、思考怎么开、额外参数；没给的不动；回到自动
+        let detail = |id: &str| models(true)["models"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
+        let change = |id: &str, more: Value| {
+            let mut params = json!({ "id": id, "baseURL": "https://api.x.com/v1", "model": "m3" });
+            params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            save_model(&params)
+        };
+        let usual = json!({ "vision": "auto", "known": false, "thinking": "auto", "usual": "effort", "extraBody": "" });
+        assert_eq!((detail(&id)["tune"].clone(), detail(&id)["vision"].clone()), (usual.clone(), json!(true)));
+        change(&id, json!({ "vision": "no", "thinking": "toggle", "extraBody": r#"{"top_p": 0.9}"# })).unwrap();
+        change(&id, json!({})).unwrap();
+        let now = detail(&id);
+        assert_eq!(
+            (now["vision"].clone(), now["levels"].clone(), now["tune"]["vision"].clone()),
+            (json!(false), json!(["off", "medium"]), json!("no"))
+        );
+        assert_eq!((now["tune"]["thinking"].as_str(), now["tune"]["extraBody"].as_str()), (Some("toggle"), Some(r#"{"top_p": 0.9}"#)));
+        let before = config();
+        assert!(change(&id, json!({ "extraBody": "[1]" })).unwrap_err().contains("JSON") && change(&id, json!({ "vision": "?" })).is_err());
+        assert_eq!(config(), before, "写错了什么都不改");
+        change(&id, json!({ "vision": "auto", "thinking": "effort", "extraBody": "" })).unwrap();
+        change(&id, json!({ "thinking": "auto" })).unwrap();
+        assert_eq!(detail(&id)["tune"], usual);
+        // 试出来看不了的，留在自动不会忘
+        home::remember_vision("https://api.x.com/v1", "m3", false).unwrap();
+        change(&id, json!({ "vision": "auto" })).unwrap();
+        assert_eq!((detail(&id)["vision"].clone(), detail(&id)["tune"]["known"].clone()), (json!(false), json!(true)));
+        // 顶层那个也认
+        save_model(&json!({ "id": TOP, "baseURL": "https://t.com/v1", "model": "t", "vision": "no", "thinking": "none", "extraBody": { "seed": 1 } })).unwrap();
+        let top = detail(TOP);
+        assert_eq!(
+            (top["vision"].clone(), top["levels"].clone(), top["tune"]["extraBody"].clone()),
+            (json!(false), json!([]), json!(r#"{"seed":1}"#))
+        );
+        remove_model(TOP).unwrap();
         set_default_model(&other).unwrap();
         assert_eq!(models(false)["default"], other.as_str());
         remove_model(&other).unwrap();
