@@ -29,12 +29,74 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// 给人看的：先说怎么回事，服务的原话放在括号里
     pub fn message(&self) -> String {
         match self {
-            Failure::Status { status, body, .. } => format!("HTTP {status}：{}", body.chars().take(600).collect::<String>()),
-            Failure::Network(message) => format!("网络出错：{message}"),
+            Failure::Status { status, body, .. } => format!("{}（{}）", reason(*status, &said(body)), self.detail()),
+            Failure::Network(message) => message.clone(),
         }
     }
+
+    /// 服务的原话（前面已经说了怎么回事的用）
+    pub fn detail(&self) -> String {
+        match self {
+            Failure::Status { status, body, .. } => match said(body).as_str() {
+                "" => format!("HTTP {status}"),
+                said => format!("HTTP {status}：{said}"),
+            },
+            Failure::Network(message) => message.clone(),
+        }
+    }
+}
+
+/// 从错误的正文里拣出那句话：各家放的地方不一样；网页（多半是地址不对、网关报的）只取标题
+fn said(body: &str) -> String {
+    let text = match serde_json::from_str::<Value>(body) {
+        Ok(value) => {
+            let places = ["/error/message", "/0/error/message", "/message", "/msg", "/detail", "/error_msg", "/error"];
+            places.iter().find_map(|place| value.pointer(place)?.as_str()).unwrap_or(body).to_string()
+        }
+        Err(_) if body.trim_start().starts_with('<') => {
+            let title = body.split_once("<title>").and_then(|(_, rest)| rest.split_once("</title>"));
+            title.map_or(String::new(), |(title, _)| title.to_string())
+        }
+        Err(_) => body.to_string(),
+    };
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect()
+}
+
+fn reason(status: u16, said: &str) -> &'static str {
+    let said = said.to_lowercase();
+    let any = |words: &[&str]| words.iter().any(|word| said.contains(word));
+    let unknown = (any(&["model"]) && any(&["not exist", "not found", "unknown", "invalid model", "not a valid", "no such"]))
+        || (any(&["模型"]) && any(&["不存在", "未找到", "找不到"]));
+    match status {
+        400 | 403 | 404 | 422 if unknown => "没有这个模型：名字写错了，或者这个密钥用不了它",
+        401 => "密钥不对或失效了，换一个再试",
+        402 => "余额不足或欠费",
+        403 => "服务不让用：这个密钥没有权限，或者这个地区用不了",
+        404 | 405 => "接口地址不对：那里没有对话接口，多半少了或多了 /v1",
+        413 => "一次发过去的太大了：去掉些附件，或者开个新会话",
+        429 => "发得太快，被限流了",
+        500.. => "服务那边出错了，过一会儿再试",
+        _ => "服务没接受这次请求",
+    }
+}
+
+/// 连不上、断了：怎么回事 + 原话
+fn network(url: &str, error: &str) -> String {
+    let lower = error.to_lowercase();
+    let any = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let host = url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url);
+    let why = match () {
+        _ if any(&["refused", "os error 10061"]) => "那边没在跑，或者端口不对",
+        _ if any(&["host not found", "lookup", "resolve", "dns", "nodename", "name or service"]) => "找不到它，地址写错了，或者现在没有网",
+        _ if any(&["timeout", "timed out"]) => "等太久没回应",
+        _ if any(&["certificate", "tls", "ssl"]) => "加密连接没谈成，证书或代理有问题",
+        _ if any(&["reset", "closed", "eof", "broken pipe", "disconnect"]) => "连上又断了",
+        _ => return format!("连不上 {host}：{error}"),
+    };
+    format!("连不上 {host}：{why}（{error}）")
 }
 
 /// POST 一个 JSON、按 SSE 读回来：每个 `data:` 负载交给 on_data（返回 false 就不读了）；读到 [DONE] 返回 Ok(true)，流自己结束 Ok(false)
@@ -65,7 +127,7 @@ pub fn post_sse_within(
     if !api_key.is_empty() && api_key != "none" {
         request = request.header("Authorization", format!("Bearer {api_key}"));
     }
-    let mut response = request.send(body.to_string()).map_err(|error| Failure::Network(error.to_string()))?;
+    let mut response = request.send(body.to_string()).map_err(|error| Failure::Network(network(url, &error.to_string())))?;
     let status = response.status().as_u16();
     *headers = response
         .headers()
@@ -85,7 +147,7 @@ pub fn post_sse_within(
         match reader.read_line(&mut line) {
             Ok(0) => return Ok(false),
             Ok(_) => {}
-            Err(error) => return Err(Failure::Network(error.to_string())),
+            Err(error) => return Err(Failure::Network(format!("回答到一半断了（{error}）"))),
         }
         let Some(data) = line.trim_end_matches(['\r', '\n']).strip_prefix("data:") else { continue };
         let data = data.trim_start();
@@ -95,5 +157,28 @@ pub fn post_sse_within(
         if !on_data(data) {
             return Ok(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn errors_say_what_happened_first() {
+        let status = |status, body: &str| Failure::Status { status, body: body.into(), retry_after: None }.message();
+        let key = status(401, r#"{"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}"#);
+        assert_eq!(key, "密钥不对或失效了，换一个再试（HTTP 401：Incorrect API key provided）");
+        // 同样是 404：模型没有、地址不对说得不一样；网页只取标题
+        assert!(status(404, r#"{"error":{"message":"The model `x` does not exist"}}"#).starts_with("没有这个模型"));
+        assert!(status(400, r#"{"error":{"code":"1211","message":"模型不存在，请检查模型代码。"}}"#).starts_with("没有这个模型"));
+        let page = status(404, "<html>\r\n<head><title>404 Not Found</title></head><body>…</body></html>");
+        assert!(page.starts_with("接口地址不对") && page.ends_with("（HTTP 404：404 Not Found）"), "{page}");
+        assert_eq!(status(500, ""), "服务那边出错了，过一会儿再试（HTTP 500）");
+        assert!(status(400, r#"{"detail":"bad  input"}"#).ends_with("（HTTP 400：bad input）"));
+        // 真的连一下没人听的端口、没有的名字
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), |_| true).unwrap_err().message();
+        assert!(gone.contains("那边没在跑"), "{gone}");
+        assert!(network("https://no.example/v1", "io: failed to lookup address").starts_with("连不上 no.example：找不到它"));
     }
 }

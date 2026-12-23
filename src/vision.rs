@@ -236,7 +236,7 @@ fn ask(model: &Model, prompt: &str, image: Option<&str>) -> Result<String, Asked
                 let content = result["content"].as_str().unwrap_or("").to_string();
                 return Ok(content);
             }
-            Err(Failure::Network(message)) => return Err(Asked::Other(format!("网络出错：{message}"))),
+            Err(Failure::Network(message)) => return Err(Asked::Other(message)),
             Err(Failure::Status { status, body: reply, retry_after }) => {
                 if let Some(fixed) = chat_request::refused(i64::from(status), &reply, &body, &engine_id) {
                     if fixed["vision"] == json!(false) {

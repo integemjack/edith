@@ -811,9 +811,7 @@ fn request(
             note_usage(model, context, recovered);
             Request::Done { pass: engine_loop::pass_from(object), started, finished: now_ms(), first, images: carries_images(&body) }
         }
-        Err(Failure::Network(message)) if first.is_none() => {
-            retry(format!("网络出错：{message}"), chat_request::retry_delay(attempt, None), on)
-        }
+        Err(Failure::Network(message)) if first.is_none() => retry(message, chat_request::retry_delay(attempt, None), on),
         Err(failure @ Failure::Network(_)) => Request::Failed(failure.message()),
         Err(Failure::Status { status, body: reply, retry_after }) => {
             let status_code = status as i64;
@@ -846,7 +844,7 @@ fn request(
             match quota::classify(status_code, &reply) {
                 Some(limit @ (Limit::Usage | Limit::Balance)) => {
                     let kind = wait_kind(limit).unwrap();
-                    let message = Failure::Status { status, body: reply.clone(), retry_after }.message();
+                    let message = Failure::Status { status, body: reply.clone(), retry_after }.detail();
                     return Request::Quota { kind, resume_at: resume(quota::reset_delay(header, &reply, now)), message };
                 }
                 Some(Limit::Denied) => {
@@ -854,7 +852,7 @@ fn request(
                 }
                 Some(Limit::RateLimit) => {
                     let reset = quota::reset_delay(header, &reply, now);
-                    return Request::RateLimited { status, reset, message: Failure::Status { status, body: reply, retry_after }.message() };
+                    return Request::RateLimited { status, reset, message: Failure::Status { status, body: reply, retry_after }.detail() };
                 }
                 _ => {}
             }
