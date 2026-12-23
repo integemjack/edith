@@ -934,7 +934,11 @@ mod tests {
         remove_model(TOP).unwrap();
         set_default_model(&other).unwrap();
         assert_eq!(models(false)["default"], other.as_str());
+        // 会话选的删了：用默认的；默认的也删了：用剩下的头一个
+        let used = |chosen: &str| home::Model::load_engine(Some(chosen)).map(|model| model.model);
+        assert_eq!((used(&id), used("删了的")), (Ok("m3".into()), Ok("m2".into())));
         remove_model(&other).unwrap();
+        assert_eq!((used(&other), used(TOP)), (Ok("m3".into()), Ok("m3".into())));
         assert_eq!((models(false)["models"].as_array().unwrap().len(), config()["defaultEngine"].clone()), (1, Value::Null));
         assert!(
             set_default_model("没有").is_err() && save_model(&json!({ "id": other, "baseURL": "https://y.com", "model": "m" })).is_err()

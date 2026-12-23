@@ -341,14 +341,18 @@ impl Model {
         let path = dir().join("config.json");
         let config = read_json(&path).unwrap_or_else(|| json!({}));
         let overridden = std::env::var("EDITH_MODEL").is_ok_and(|value| !value.is_empty());
-        let wanted = engine
-            .map(str::to_string)
-            .or_else(|| config.get("defaultEngine").and_then(Value::as_str).filter(|_| !overridden).map(str::to_string));
-        let entry = wanted.and_then(|id| {
-            config.get("engines")?.as_array()?.iter().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())).cloned()
-        });
-        if let Some(entry) = entry {
-            return Model::from_engine(&config, entry);
+        let default = config.get("defaultEngine").and_then(Value::as_str).filter(|_| !overridden);
+        let engines = config.get("engines").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let find = |id: &str| engines.iter().find(|entry| entry["id"] == id);
+        // 选的删了就用默认的，默认的也没了用顶层的，再没有就列表里头一个：同模型菜单上显示的（desk::models、客户端）
+        let top = overridden || config.get("model").and_then(Value::as_str).is_some_and(|model| !model.is_empty());
+        let wanted = [engine, default].into_iter().flatten().find(|id| find(id).is_some() || top && *id == crate::desk::TOP);
+        let usable = |entry: &&Value| {
+            let base = entry["baseURL"].as_str().unwrap_or("");
+            entry["disabled"] != true && (base.starts_with("http") || crate::capabilities::serves_model(base))
+        };
+        if let Some(entry) = wanted.map_or_else(|| engines.iter().filter(|_| !top).find(usable), find) {
+            return Model::from_engine(&config, entry.clone());
         }
         let text = |key: &str, variable: &str| {
             std::env::var(variable)
