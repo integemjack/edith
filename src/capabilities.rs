@@ -548,7 +548,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         "protocolVersion": protocol::VERSION,
         "brain": {
             "name": "EDITH",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": home::VERSION,
             "model": model,
             "id": crate::instance::brain_id(),
             "workspace": home::workspace().to_string_lossy(),

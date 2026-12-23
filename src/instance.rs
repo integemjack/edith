@@ -120,7 +120,7 @@ pub fn refresh() {
         "id": brain_id(),
         "workspace": home::workspace().to_string_lossy(),
         "pid": std::process::id(),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": home::VERSION,
         "address": address,
         "token": token,
         "started": started(),

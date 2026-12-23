@@ -192,7 +192,7 @@ fn main() {
         return;
     }
     if matches!(arguments.first().map(String::as_str), Some("-V" | "--version")) {
-        println!("edith {}", env!("CARGO_PKG_VERSION"));
+        println!("edith {}", home::VERSION);
         return;
     }
     if let Err(message) = home::settle() {

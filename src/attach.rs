@@ -155,7 +155,7 @@ fn handle(link: &Link, printer: &Mutex<Printer>, message: &Value, ready: &Sender
         (Some("initialize"), Some(id)) => link.send(&json!({ "jsonrpc": "2.0", "id": id, "result": {
             "protocolVersion": "1",
             "name": "terminal",
-            "capability": { "title": "终端", "version": env!("CARGO_PKG_VERSION"), "description": "接进来的命令行" },
+            "capability": { "title": "终端", "version": crate::home::VERSION, "description": "接进来的命令行" },
             "senses": [{ "kind": "terminal", "description": "终端里打的字" }],
             "actions": [],
             "receives": ["*"],

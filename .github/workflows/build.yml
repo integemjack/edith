@@ -60,6 +60,8 @@ jobs:
         run: |
           base=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -1)
           echo "tag=v${base}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          # 编进程序：--version、界面上看得出是哪一版
+          echo "EDITH_VERSION=${base}.${{ github.run_number }}" >> "$GITHUB_ENV"
 
       # rust-toolchain.toml 定版本，rustup 第一次用时自动装；目标平台的标准库另加
       - name: Rust target

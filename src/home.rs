@@ -9,6 +9,12 @@ use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
+/// 发布时是标签（工作流用 EDITH_VERSION 编进来），自己编的是工程里写的
+pub const VERSION: &str = match option_env!("EDITH_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// 用户的家目录（Unix 的 HOME、Windows 的 USERPROFILE）
 pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))

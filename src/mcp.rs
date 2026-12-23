@@ -445,7 +445,7 @@ pub fn attach(name: &str, config: Value) -> Result<Arc<Limb>, String> {
     let object = config.as_object().ok_or("MCP 服务的设置要是 JSON 对象")?;
     let name = name.to_string();
     detach(&name);
-    let client_id = mcp_client::open("EDITH", env!("CARGO_PKG_VERSION"));
+    let client_id = mcp_client::open("EDITH", home::VERSION);
     let client = mcp_client::get(client_id).ok_or("开不了 MCP 客户端")?;
     let connected = if let Some(command) = object.get("command").and_then(Value::as_str) {
         let arguments: Vec<String> = object
