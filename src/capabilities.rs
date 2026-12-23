@@ -906,7 +906,7 @@ impl Capability {
             }
             "files.get" => {
                 let path = params["path"].as_str().ok_or_else(|| invalid("要给 path"))?;
-                crate::desk::get_file(path, params["offset"].as_u64().unwrap_or(0)).map_err(invalid)
+                crate::desk::get_file(path, params["offset"].as_u64().unwrap_or(0), params["limit"].as_u64()).map_err(invalid)
             }
             "files.put" => {
                 let text = |key: &str| params[key].as_str().unwrap_or("");

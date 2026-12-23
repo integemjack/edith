@@ -258,7 +258,7 @@ EDITH                                  能力
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活的会话做完才能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
-| `files.get` | `{path, offset?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB（界面显示对话里的图用） |
+| `files.get` | `{path, offset?, limit?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB，给了 `limit` 就最多给这么多字节：线路慢时要小一点，别的消息少等（界面显示对话里的图用） |
 | `files.list` | `{path}` | `{path, items: [{name, dir, size}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；最多 2000 个，`more` 是没列的有几个 |
 | `space.list` | — | `{path, free?, items: [{id, bytes, spare}]}`：EDITH 的数据目录里各样东西占多少、能清掉多少。id：`talks`（对话和它们的改动记录）、`uploads`（传上来的图和附件）、`logs`、`trash`（删掉的技能、子智能体）、`powers`（本地能力、下载的工具）、`rest`；`free` 是那个盘还剩多少（Windows 不报） |
 | `space.clear` | `{id}` | `{freed}`：清掉没用的。只有 `uploads`（7 天前传的、对话和设置里都没提到的）、`logs`（7 天没再写的）、`trash`（全部）能清 |

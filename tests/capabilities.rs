@@ -991,6 +991,8 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     assert!(desk.ask("space.clear", json!({ "id": "talks" })).is_err());
     assert_eq!(desk.ask("space.clear", json!({ "id": "uploads" })).unwrap()["freed"], 0);
     let got = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1 })).unwrap();
+    let part = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1, "limit": 1 })).unwrap();
+    assert!(part["size"] == got["size"] && part["data"].as_str().unwrap().len() == 4, "{part}");
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
 }
 

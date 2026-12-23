@@ -786,8 +786,8 @@ pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String,
     Ok(file.to_string_lossy().into_owned())
 }
 
-/// 读一块文件（界面显示对话里的图用）：`{size, data（base64）}`，一块最多 1 MB
-pub fn get_file(path: &str, offset: u64) -> Result<Value, String> {
+/// 读一块文件（界面显示对话里的图用）：`{size, data（base64）}`，一块最多 1 MB，要得更小就按要的给
+pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, String> {
     use base64::Engine;
     use std::io::Read;
     let failed = |error: std::io::Error| format!("读不了 {path}：{error}");
@@ -798,7 +798,7 @@ pub fn get_file(path: &str, offset: u64) -> Result<Value, String> {
     }
     file.seek(std::io::SeekFrom::Start(offset)).map_err(failed)?;
     let mut data = Vec::new();
-    file.take(CHUNK as u64).read_to_end(&mut data).map_err(failed)?;
+    file.take(limit.unwrap_or(u64::MAX).min(CHUNK as u64)).read_to_end(&mut data).map_err(failed)?;
     Ok(json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) }))
 }
 
