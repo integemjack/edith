@@ -54,6 +54,8 @@ pub const EVENT_TYPES: &[&str] = &[
     // 别处执行的工具的活动（Claude Code 的智能体跑的，只显示）
     "external",
     "approval",
+    // 停下来问用户、要密钥
+    "question",
     "done",
     "agent",
     "agent.event",
@@ -947,6 +949,13 @@ impl Capability {
                 };
                 Ok(json!({ "resolved": crate::approval::resolve(text("session"), text("call"), text("agent"), decision) }))
             }
+            // 替用户答一次正在问的（助手页、聊天工具里答的）：同上，只有全权的连接能
+            "questions.answer" => {
+                if !self.full() {
+                    return Err((protocol::NOT_PERMITTED, "没有权限：只有全权的连接能替用户答题".into()));
+                }
+                Ok(json!({ "resolved": crate::question::answer(params) }))
+            }
             "sessions.list" => {
                 let pinned = crate::desk::pinned();
                 Ok(Value::Array(
@@ -1762,7 +1771,7 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
 pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let can = |capability: &Capability| capability.asks && capability.full();
     let session = request["session"].as_str().unwrap_or("");
-    let elsewhere = || mind::has_more(session).then_some(None);
+    let elsewhere = || crate::question::take_answer(request).map(Some).or_else(|| mind::has_more(session).then_some(None));
     first_answer(can, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 

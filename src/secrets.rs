@@ -121,7 +121,7 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     if !is_valid_name(&name) {
         return done(false, "name 要是大写字母、数字、下划线，如 DASHSCOPE_API_KEY。".into());
     }
-    let how = format!("命令、写文件、MCP 配置里写 {}，执行时会换成真的值；你看不到明文，也不要让用户在对话里贴出来。", reference(&name));
+    let how = usage(&name);
     let had = || done(true, format!("密钥 {name} 已经有了，不用再要。{how}"));
     if has(&name) {
         return had();
@@ -133,22 +133,38 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
         return done(false, "用户现在用的界面填不了密钥。说明要哪个密钥、去哪里拿，请用户在设置里加上。".into());
     }
     let request = json!({ "session": context.session, "turn": context.turn, "call": call, "name": name, "reason": text("reason") });
+    // 在等用户填、不等了：告诉看状态的能力（助手推一句「在问你」；值只能在能填的界面里填，不从聊天工具里收）
+    let tell = |data: Value| crate::mind::emit(&context.session, &context.turn, "question", data);
+    tell(json!({ "call": call, "waiting": true, "secret": name, "reason": text("reason") }));
+    let outcome = wait(&name, &request, context, cancel, had);
+    tell(json!({ "call": call, "waiting": false }));
+    outcome
+}
+
+/// 告诉模型怎么用
+fn usage(name: &str) -> String {
+    format!("命令、写文件、MCP 配置里写 {}，执行时会换成真的值；你看不到明文，也不要让用户在对话里贴出来。", reference(name))
+}
+
+/// 等到有人填、不给，或者另外说了话
+fn wait(name: &str, request: &Value, context: &Context, cancel: &AtomicBool, had: impl Fn() -> Outcome) -> Outcome {
+    let done = |ok: bool, text: String| Outcome { ok, text };
     let deadline = Instant::now() + crate::question::WAIT;
     while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
         if crate::mind::has_more(&context.session) {
             return done(true, "用户没填密钥，另外说了话（就在后面）。按那句理解。".into());
         }
-        if let Some(reply) = crate::capabilities::ask_secret(&request, cancel) {
+        if let Some(reply) = crate::capabilities::ask_secret(request, cancel) {
             let value = reply["value"].as_str().unwrap_or("").trim();
             if value.is_empty() {
                 return done(false, format!("用户没给密钥 {name}。换不需要它的做法；做不到就在回复里说清楚缺什么，不要再要一遍。"));
             }
-            return match store(&name, value) {
-                Ok(()) => done(true, format!("密钥 {name} 已经存好。{how}")),
+            return match store(name, value) {
+                Ok(()) => done(true, format!("密钥 {name} 已经存好。{}", usage(name))),
                 Err(problem) => done(false, format!("密钥没存上：{problem}")),
             };
         }
-        if has(&name) {
+        if has(name) {
             return had();
         }
         // 能填的界面关了：等它再连上来

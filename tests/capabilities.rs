@@ -1035,6 +1035,20 @@ fn questions_are_answered_on_the_desktop() {
         desk.until("收掉题", cancelled);
     }
     desk.until("做完", done);
+    // 在别处答（助手页、聊天工具）：事件里有题；答上了就收掉界面上的，再答一次说没在问
+    let question = asked(&mut desk);
+    let call = question["params"]["call"].clone();
+    let told =
+        |waiting: bool| move |message: &Value| message["params"]["type"] == "question" && message["params"]["data"]["waiting"] == waiting;
+    let answer = json!({ "session": id, "call": call, "answers": ["列表"] });
+    assert_eq!(desk.ask("questions.answer", answer.clone()).unwrap()["resolved"], true);
+    let result = desk.until("做完", done)["params"]["data"]["answer"].to_string();
+    assert!(result.contains("哪种样式 → 列表"), "{result}");
+    let events: Vec<Value> = desk.events.iter().filter(|message| told(true)(message) || told(false)(message)).cloned().collect();
+    let (began, ended) = (&events[events.len() - 2]["params"]["data"], &events[events.len() - 1]["params"]["data"]);
+    assert_eq!((&began["call"], began["questions"][0]["options"][1]["label"].as_str()), (&call, Some("列表")), "{began}");
+    assert_eq!((&ended["call"], ended["answer"].as_str()), (&call, Some("已选：列表")), "{ended}");
+    assert_eq!(desk.ask("questions.answer", answer).unwrap()["resolved"], false);
     // 按内容找会话：用户的话、回答都算，发出时间不算
     let found = desk.ask("sessions.search", json!({ "query": "瀑布流 样式" })).unwrap();
     assert_eq!((found.as_array().unwrap().len(), found[0]["id"].as_str()), (1, Some(id)), "{found}");

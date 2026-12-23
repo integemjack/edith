@@ -430,6 +430,11 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 这一轮停在这里等，最多 24 小时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」）就收掉题，按那句接着做。
 没有能答题的界面交来的话，模型拿不到这个工具（Friday 的网关没声明 `asks`，经它说的话不受影响）。
 
+#### `questions.answer`（能力发来的请求）
+
+在别处替用户答（edith-friday 的助手用：题推到了助手页、聊天工具里）：`{session, call, answers, reply?}`，`session`、`call` 对上 `question` 事件里那一次，
+后两个同上面的回话。回 `{"resolved": true}`：答上了，问着的界面收 `question.cancel`；`false`：没在问（答过了、停了）。只有全权的连接能用。
+
 ### 6.5.2 `secret`（请求）
 
 模型缺一个密钥、用 `request_secret` 要时，EDITH 问全部声明了 `secrets` 的全权连接，规矩和 `question` 一样（谁先答算谁的，其余的收 `secret.cancel`）：
@@ -505,6 +510,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `notice` | `{text, call?, agent?}` | 顺带说一句：重试、压了上下文、收到补充、动作进度（带 `call`）、交付检查追了提醒、子智能体开始 / 交回 / 被打回（带 `agent`：子智能体的 id） |
 | `external` | `{id, name, input, status, output?}` | 别处执行的工具的活动，只显示（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，模型流里 chunk 顶层的 `x_friday.tool`）：同一个 `id` 先 `running`，再 `success` / `failed` / `waiting`（等用户确认：用户下一句回「允许」就放行）。这一轮的都记在回答那条消息的 `x_edith_tools`（`[{id, name, input, status, output, offset}]`，`offset` = 它出现时这一轮已写了几个字） |
 | `approval` | `{call, tool, summary, agent?, waiting, approved?}` | 要批准一件事：`waiting: true` 开始等（问能批准的能力、终端），`false` 答了或没人答（`approved` 批没批；没人答不带）。看状态的（Friday 助手的状态板）用它标「等确认」 |
+| `question` | `{call, waiting, questions?, answer?, secret?, reason?}` | 停下来问用户：`waiting: true` 开始等（`questions` 同 §6.5.1；要密钥的是 `secret`、`reason`），`false` 答了或不等了（`answer`：「已选：卡片式」「跳过了」「另外说了话」这样的一句） |
 | `done` | `{answer, stopped, error, start?}` | 这一轮结束。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
 | `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件 |

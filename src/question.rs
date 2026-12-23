@@ -2,7 +2,9 @@
 //! 只有交话来的界面说自己能答题（initialize 回 asks: true）时才给这个工具——别的界面看不到题，给了会一直干等。
 //! 子智能体没有：它在后台，要用户定的写进结果，由主智能体问。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -18,6 +20,40 @@ const OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
 
 /// 最多等多久（人走开了，回来还能答）
 pub const WAIT: Duration = Duration::from_secs(24 * 3600);
+
+/// 正在问着的（会话、哪次调用）→ 别处替用户答的（questions.answer：在助手页、聊天工具里答的）
+static ANSWERED: LazyLock<Mutex<HashMap<Key, Option<Value>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+type Key = (String, String);
+
+fn key(request: &Value) -> Key {
+    (word(&request["session"]), word(&request["call"]))
+}
+
+/// 别处替用户答一次正在问的：答上了回 true；没在问（答过了、停了）回 false
+pub fn answer(request: &Value) -> bool {
+    match ANSWERED.lock().unwrap().get_mut(&key(request)) {
+        Some(slot @ None) => {
+            *slot = Some(json!({ "answers": request["answers"], "reply": request["reply"] }));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 别处答了没有（拿走）
+pub fn take_answer(request: &Value) -> Option<Value> {
+    ANSWERED.lock().unwrap().get_mut(&key(request)).and_then(Option::take)
+}
+
+/// 怎么答的，一句话（question 事件里给别处看的）
+fn said(reply: &Value) -> String {
+    let answers: Vec<String> = reply["answers"].as_array().into_iter().flatten().map(word).filter(|answer| !answer.is_empty()).collect();
+    match word(&reply["reply"]) {
+        reply if !reply.is_empty() => format!("回答：{reply}"),
+        _ if answers.is_empty() => "跳过了".into(),
+        _ => format!("已选：{}", answers.join("；")),
+    }
+}
 
 pub fn spec() -> Value {
     let text = json!({ "type": "string", "description": "" });
@@ -175,19 +211,31 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
         "call": call,
         "questions": questions.iter().map(Question::to_json).collect::<Vec<_>>(),
     });
+    // 在问用户、问完了：告诉看状态的能力（助手把题推到聊天工具里，在哪答都行）
+    let tell = |data: Value| crate::mind::emit(&context.session, &context.turn, "question", data);
+    ANSWERED.lock().unwrap().insert(key(&request), None);
+    tell(json!({ "call": call, "waiting": true, "questions": request["questions"] }));
+    let (answer, text) = wait(&request, &questions, context, cancel);
+    ANSWERED.lock().unwrap().remove(&key(&request));
+    tell(json!({ "call": call, "waiting": false, "answer": answer }));
+    done(true, text)
+}
+
+/// 等到有人答：怎么答的（一句话）、交给模型的
+fn wait(request: &Value, questions: &[Question], context: &Context, cancel: &AtomicBool) -> (String, String) {
     let deadline = Instant::now() + WAIT;
     while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
         // 没点选项，在别的界面里另外说了话：先看那句（它马上塞进这一轮）
         if crate::mind::has_more(&context.session) {
-            return done(true, "用户没答题，另外说了话（就在后面）。按那句理解，没说到的自己定。".into());
+            return ("另外说了话".into(), "用户没答题，另外说了话（就在后面）。按那句理解，没说到的自己定。".into());
         }
-        if let Some(reply) = crate::capabilities::ask_question(&request, cancel) {
-            return done(true, result(&questions, &reply));
+        if let Some(reply) = take_answer(request).or_else(|| crate::capabilities::ask_question(request, cancel)) {
+            return (said(&reply), result(questions, &reply));
         }
         // 答题的界面关了：等它再连上来
         std::thread::sleep(Duration::from_millis(300));
     }
-    done(true, "没等到用户回答。按你推荐的做，在回复里说一句你是怎么定的。".into())
+    ("没等到回答".into(), "没等到用户回答。按你推荐的做，在回复里说一句你是怎么定的。".into())
 }
 
 #[cfg(test)]
