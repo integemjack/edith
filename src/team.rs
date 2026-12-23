@@ -116,6 +116,8 @@ struct Agent {
     history: Mutex<Vec<Value>>,
     recorder: Mutex<Recorder>,
     cancel: Mutex<Arc<AtomicBool>>,
+    /// 用户停下整段会话时停的：交回只记下，不叫醒主智能体
+    quiet: AtomicBool,
     /// 等它做完当前这一步再看的话（追加指示、到时限的提醒）
     inbox: Mutex<Vec<Inbox>>,
     /// 派它的那个工具调用（上级运行记录里的 delegate_task / run_parallel_tasks / run_workflow 的调用 id）、它是那一批里第几个、哪种派法
@@ -163,6 +165,7 @@ fn pending(session: &str, change: isize) {
 /// 停下这个会话派出去的全部子智能体、工作流（用户停下这一轮时）
 pub fn stop_session(session: &str) {
     for agent in AGENTS.lock().unwrap().values().filter(|agent| agent.session == session) {
+        agent.quiet.store(true, Ordering::Relaxed);
         agent.cancel.lock().unwrap().store(true, Ordering::Relaxed);
     }
     for (owner, flag) in WORKFLOWS.lock().unwrap().values() {
@@ -174,7 +177,12 @@ pub fn stop_session(session: &str) {
 
 /// 这个会话还有子智能体、工作流在后台没交回
 pub fn busy(session: &str) -> bool {
-    PENDING.lock().unwrap().get(session).is_some_and(|count| *count > 0)
+    out(session) > 0
+}
+
+/// 还有几件没交回
+pub fn out(session: &str) -> usize {
+    PENDING.lock().unwrap().get(session).copied().unwrap_or(0)
 }
 
 fn text(key: &str, pairs: &[(&str, String)]) -> String {
@@ -379,6 +387,7 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
         history: Mutex::new(Vec::new()),
         recorder: Mutex::new(Recorder::default()),
         cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+        quiet: AtomicBool::new(false),
         inbox: Mutex::new(Vec::new()),
         call: call.to_string(),
         slot,
@@ -591,6 +600,7 @@ fn first_prompt(agent: &Agent, task: &str) -> String {
 fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool>>) -> String {
     let cancel = Arc::new(AtomicBool::new(false));
     *agent.cancel.lock().unwrap() = cancel.clone();
+    agent.quiet.store(false, Ordering::Relaxed);
     let failed =
         |reason: String| text("edith.sub.failed", &[("name", agent.name.clone()), ("id", agents::short_id(&agent.id)), ("reason", reason)]);
     // 上级停下、到了时限：跟着停
@@ -732,9 +742,18 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
 }
 
 /// 交回主智能体的会话：正在干活就补充进这一轮，闲着就开始新的一轮
-fn deliver(session: &str, report: &str, tools: &Tools, prefs: &crate::brain::Prefs) {
-    let urgency = if mind::working(session).is_some() { Urgency::Interject } else { Urgency::Queue };
+/// quiet：用户点了停的，记进历史就行，不然它又自己接着干起来（同 Friday 的 stopWithAgents）
+fn deliver(session: &str, report: &str, tools: &Tools, prefs: &crate::brain::Prefs, quiet: bool) {
+    let urgency = match mind::working(session).is_some() {
+        _ if quiet => Urgency::Note,
+        true => Urgency::Interject,
+        false => Urgency::Queue,
+    };
     let _ = mind::submit(session, report, Origin::agent(tools.clone(), prefs.clone()), urgency, None);
+}
+
+fn hand_in(agent: &Agent, report: &str) {
+    deliver(&agent.session, report, &agent.tools, &agent.prefs, agent.quiet.load(Ordering::Relaxed));
 }
 
 /// 主智能体派的：在后台跑，做完交回
@@ -744,7 +763,7 @@ fn background(agent: Arc<Agent>, prompt: String, batch: Option<String>) {
         let report = work(&agent, prompt, None);
         match batch {
             Some(key) => finish_batch(&key, &agent, report),
-            None => deliver(&agent.session, &report, &agent.tools, &agent.prefs),
+            None => hand_in(&agent, &report),
         }
         pending(&agent.session, -1);
     });
@@ -754,7 +773,7 @@ fn background(agent: Arc<Agent>, prompt: String, batch: Option<String>) {
 fn finish_batch(key: &str, agent: &Agent, report: String) {
     let ready = {
         let mut batches = BATCHES.lock().unwrap();
-        let Some((waiting, done, _)) = batches.get_mut(key) else { return deliver(&agent.session, &report, &agent.tools, &agent.prefs) };
+        let Some((waiting, done, _)) = batches.get_mut(key) else { return hand_in(agent, &report) };
         waiting.remove(&agent.id);
         done.push(report);
         if waiting.is_empty() { batches.remove(key).map(|(_, done, header)| (done, header)) } else { None }
@@ -765,7 +784,7 @@ fn finish_batch(key: &str, agent: &Agent, report: String) {
         } else {
             text(header, &[("count", done.len().to_string()), ("results", done.join("\n\n"))])
         };
-        deliver(&agent.session, &report, &agent.tools, &agent.prefs);
+        hand_in(agent, &report);
     }
 }
 
@@ -1077,7 +1096,7 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
                     .collect::<Vec<_>>(),
                 None,
             );
-        deliver(&session, &report, &tools, &prefs);
+        deliver(&session, &report, &tools, &prefs, stop.load(Ordering::Relaxed));
         pending(&session, -1);
     });
     Outcome { ok: true, text: started_text }

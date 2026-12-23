@@ -978,6 +978,11 @@ impl Capability {
                             summary["turn"] = json!({ "id": turn, "text": text });
                             summary["waiting"] = json!(mind::waiting(&session.id));
                         }
+                        // 派出去、还没交回的有几件：它自己停下了也写着
+                        let out = crate::team::out(&session.id);
+                        if out > 0 {
+                            summary["team"] = json!(out);
+                        }
                         let queue = mind::queue_of(&session.id);
                         if !queue.is_empty() {
                             summary["queue"] =

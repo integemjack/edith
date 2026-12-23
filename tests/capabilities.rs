@@ -1563,6 +1563,44 @@ fn a_quiet_connection_stays() {
     assert!(desk.ask("models.list", json!({})).is_ok());
 }
 
+/// 主智能体派完活停下了、子智能体还在干：列表里写着还有几件没交回，界面据此标着；都交回了就没有
+#[test]
+fn the_list_tells_who_is_still_out() {
+    let (work, home) = scratch("still-out");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e71";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "派活测试，慢一点");
+    let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    assert!(row["working"] == false && row["team"] == 1, "{row}");
+    let last = desk.until("验收完", |message| message["params"]["type"] == "done" && message["params"]["session"] == id);
+    assert!(last["params"]["data"]["answer"].as_str().unwrap().contains("验收通过"), "{last}");
+    assert!(desk.ask("sessions.list", json!({})).unwrap()[0]["team"].is_null());
+
+    // 这时候点停：它们停下，不因为「被停掉了」又把主智能体叫醒接着干；下一句说话时它看得到停在哪了
+    desk.events.clear();
+    desk.say(id, "派活测试，慢一点");
+    desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+    let since = std::time::Instant::now();
+    while !desk.ask("sessions.list", json!({})).unwrap()[0]["team"].is_null() {
+        assert!(since.elapsed() < Duration::from_secs(10), "没停下");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 会叫醒的话，交回的那一下就开始了
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["working"], false);
+    assert!(
+        !desk
+            .events
+            .iter()
+            .any(|message| message["params"]["type"] == "turn.started" && message["params"]["data"]["origin"]["kind"] == "agent"),
+        "又自己干起来了"
+    );
+    desk.say(id, "只聊天");
+    assert!(requests(&home).iter().any(|request| request.to_string().contains("被停掉了")));
+}
+
 #[test]
 fn desktop_edits_a_message_and_switches_back() {
     let (work, home) = scratch("desk");
