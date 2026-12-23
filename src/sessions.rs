@@ -72,6 +72,11 @@ pub fn going(id: &str) -> PathBuf {
     dir().join(format!("{id}.going"))
 }
 
+/// 派出去还没交回的（team.rs）
+pub fn out(id: &str) -> PathBuf {
+    dir().join(format!("{id}.out"))
+}
+
 /// 删掉一段会话：存档、读过的文件、会话改动的基线、子 Agent 的运行记录（sessions.remove）
 pub fn remove(id: &str) -> bool {
     if !valid(id) {
@@ -79,6 +84,7 @@ pub fn remove(id: &str) -> bool {
     }
     let removed = std::fs::remove_file(file(id)).is_ok();
     let _ = std::fs::remove_file(going(id));
+    let _ = std::fs::remove_file(out(id));
     let project = home::project_dir();
     let _ = std::fs::remove_file(project.join("reads").join(format!("{id}.json")));
     let _ = std::fs::remove_dir_all(project.join("agents").join(id));
@@ -128,6 +134,14 @@ impl Session {
             Some(session) => session,
             None => Session::convert_legacy(id)?,
         };
+        // 下面两样一次只一个补：界面重连时几个请求一起来读，后到的等先到的补完再读，不然看不到补的那句
+        static MENDING: Mutex<()> = Mutex::new(());
+        let left = || [going(id), out(id)].iter().filter(|path| path.exists()).count();
+        let before = left();
+        let _one = (before > 0).then(|| MENDING.lock().unwrap_or_else(|broken| broken.into_inner()));
+        if before > 0 && left() < before {
+            session = read(&path).unwrap_or(session);
+        }
         // 大脑中途没了、没做完的那一轮：接进来（拿到锁以后存档可能刚被写过，重新读）
         if going(id).exists()
             && let Some(left) = crate::draft::adopt(going(id), &session.history)
@@ -136,6 +150,19 @@ impl Session {
             session.history.extend(left.messages.iter().cloned());
             if left.messages.is_empty() || session.save().is_ok() {
                 left.done();
+            }
+        }
+        // 派出去的没交回大脑就没了：补一句
+        if out(id).exists()
+            && let Some((note, list)) = crate::team::lost(id)
+        {
+            session = read(&path).unwrap_or(session);
+            let kept = note.is_none_or(|note| {
+                session.history.push(json!({ "role": "user", "content": note }));
+                session.save().is_ok()
+            });
+            if kept {
+                crate::draft::discard(&out(id), &list);
             }
         }
         OWNERS.lock().unwrap().insert(session.id.clone(), session.owner.clone());

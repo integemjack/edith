@@ -358,6 +358,53 @@ fn a_turn_cut_short_is_kept() {
     second.close();
 }
 
+/// 派出去的还没交回，大脑就没了：补一句进历史（做完的带上结果、没做完的写明），只补一次；子智能体标成没做成
+#[test]
+fn work_sent_out_is_not_silently_lost() {
+    let (work, home) = scratch("lost");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _brains = Brains(home.clone());
+    let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    first.shake();
+    let say = |text: &str, session: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": text, "kind": "user", "session": session } });
+    first.send(say("工作流测试，慢一点", "new"));
+    let reply = first.until(|message| message["id"] == 1 && message.get("result").is_some());
+    let session = reply["result"]["session"].as_str().unwrap().to_string();
+    // 第一步做完、第二步在做
+    first.until(|message| message["params"]["type"] == "agent" && message["params"]["data"]["state"] == "done");
+    let out = common::project_dir(&home, &work).join("sessions").join(format!("{session}.out"));
+    assert!(out.exists());
+    kill(&registry(&home)[0]["pid"]);
+    drop(first);
+    let mut second = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    second.shake();
+    // 界面重连时几样一起问：取正文的不能读到还没补的
+    for (id, method) in [(5, "changes.list"), (6, "changes.list")] {
+        second.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "session": session } }));
+    }
+    second.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "sessions.get", "params": { "id": session } }));
+    let got = second.until(|message| message["id"] == 3);
+    assert!(got["result"]["history"].to_string().contains("[EDITH 中途退出过"), "{got}");
+    second.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "agents.list", "params": { "session": session } }));
+    let agents = second.until(|message| message["id"] == 2)["result"].clone();
+    let states: Vec<&str> = agents.as_array().unwrap().iter().filter_map(|agent| agent["state"].as_str()).collect();
+    assert!(states.len() == 2 && states.contains(&"done") && states.contains(&"failed"), "{agents}");
+    for id in [4, 7] {
+        second.send(json!({ "jsonrpc": "2.0", "id": id, "method": "sessions.get", "params": { "id": session } }));
+        let got = second.until(|message| message["id"] == id);
+        let history = got["result"]["history"].as_array().unwrap();
+        let notes: Vec<&str> =
+            history.iter().filter_map(|message| message["content"].as_str()).filter(|text| text.starts_with("[EDITH 中途退出过")).collect();
+        assert_eq!(notes.len(), 1, "{got}");
+        assert!(notes[0].contains("第一步做完") && notes[0].contains("没做完。任务：第二步"), "{got}");
+    }
+    assert!(!out.exists());
+    second.send(say("只聊天", &session));
+    second.until(|message| message["params"]["type"] == "done");
+    assert!(std::fs::read_to_string(home.join("requests.jsonl")).unwrap().contains("[EDITH 中途退出过"));
+    second.close();
+}
+
 #[test]
 fn stdio_says_why_the_brain_did_not_start() {
     let (work, home) = scratch("stdio-fail");

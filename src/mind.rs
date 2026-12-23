@@ -611,6 +611,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         }
         recorder.lock().unwrap().on(&event);
         step(&mut steps.lock().unwrap(), &event);
+        if let (Some(draft), Event::Result { id, .. }) = (&draft, &event)
+            && let Some(done) = steps.lock().unwrap().iter().rev().find(|step| step["call"] == json!(id))
+        {
+            draft.step(done);
+        }
         match &event {
             Event::Text(text) => {
                 written.fetch_add(text.chars().count(), Ordering::Relaxed);

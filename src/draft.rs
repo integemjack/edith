@@ -1,7 +1,7 @@
 //! 正在做的这一轮：一轮做完才写进会话存档，大脑中途没了（被杀、断电、机器重启）整轮都丢，用户说的那句也没了——所以边做边记一份
 //! `sessions/<id>.going`，做完删掉。留下来的就是没做完的：谁先读这段会话谁把它接进存档（[`adopt`]）。
 //!
-//! 一行一条：开头 `{"start":…,"first":{…}}`（存档里已经有几条、第一条用户消息上要记的 x_ 键），`{"message":{…}}` 是接上的一条，
+//! 一行一条：开头 `{"start":…,"first":{…}}`（存档里已经有几条、第一条用户消息上要记的 x_ 键），`{"message":{…}}` 是接上的一条，`{"step":{…}}` 是做完的一步，
 //! `{"text":"…"}` 是还没成一条的回答（后面来了 message 就作废）。做的那个大脑一直锁着它，拿得到锁就是没人在做了；
 //! 锁不了的盘（有的网络盘）不记，还是原来那样。
 
@@ -56,6 +56,11 @@ impl Draft {
         }
     }
 
+    /// 做完的一步（工具的成败、用了多久）
+    pub fn step(&self, step: &Value) {
+        self.state.lock().unwrap().put(&[json!({ "step": step })]);
+    }
+
     /// 做完、存好了（没调就没了的——没存成、中途崩了——留给下次读这段会话的接）
     pub fn done(&self) {
         let state = self.state.lock().unwrap();
@@ -83,7 +88,7 @@ impl State {
 }
 
 /// 先清空再删：正好也打开了它、在等锁的，拿到的是空的
-fn discard(path: &Path, file: &File) {
+pub fn discard(path: &Path, file: &File) {
     let _ = file.set_len(0);
     let _ = std::fs::remove_file(path);
 }
@@ -114,12 +119,13 @@ impl Left {
 fn replay(text: &str, history: &[Value]) -> Vec<Value> {
     let mut lines = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
     let Some(head) = lines.next() else { return Vec::new() };
-    let (mut messages, mut answer) = (Vec::new(), String::new());
+    let (mut messages, mut answer, mut steps) = (Vec::new(), String::new(), Vec::new());
     for line in lines {
         if line["message"].is_object() {
             answer.clear();
             messages.push(line["message"].clone());
         }
+        steps.extend(line.get("step").cloned());
         answer.push_str(line["text"].as_str().unwrap_or(""));
     }
     let Some(first) = messages.first_mut() else { return Vec::new() };
@@ -142,10 +148,8 @@ fn replay(text: &str, history: &[Value]) -> Vec<Value> {
     if !answer.trim().is_empty() {
         messages.push(json!({ "role": "assistant", "content": answer }));
     }
-    mind::close(
-        &mut messages,
-        vec![json!({ "type": "end", "at": mind::now_ms(), "stopped": false, "error": "EDITH 中途退出了，这一轮没做完" })],
-    );
+    steps.push(json!({ "type": "end", "at": mind::now_ms(), "stopped": false, "error": "EDITH 中途退出了，这一轮没做完" }));
+    mind::close(&mut messages, steps);
     messages
 }
 
@@ -165,6 +169,7 @@ mod tests {
         draft.keep(0, &[user.clone(), call.clone()]);
         // 在做着：别人接不走，也开不了第二份
         assert!(adopt(path.clone(), &[]).is_none() && Draft::begin(path.clone(), 0, json!({})).is_none());
+        draft.step(&json!({ "type": "tool", "call": "a", "ok": false }));
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         draft.done();
         assert!(!path.exists());
@@ -176,6 +181,8 @@ mod tests {
         let left = replay(&text, std::slice::from_ref(&old));
         assert_eq!(left.len(), 3, "{left:?}");
         assert_eq!((&left[0]["x_edith_turn"], &left[2]["tool_call_id"]), (&json!(2), &json!("a")));
+        // 做完的几步的成败也留着
+        assert!(left.iter().any(|message| message["x_edith_steps"][0]["ok"] == false), "{left:?}");
         // 断在写回答时：写到哪算哪
         let more = format!("{text}{}\n{}\n{{\"text\":\"半", json!({ "text": "写到" }), json!({ "text": "一半" }));
         assert_eq!(replay(&more, &[]).last().unwrap()["content"], "写到一半");
