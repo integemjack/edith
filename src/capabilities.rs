@@ -743,10 +743,17 @@ impl Capability {
 
     /// 做成了的这件事让哪段会话变了、变了什么：告诉别的连接（自己改的自己知道）
     fn tell(&self, method: &str, params: &Value, reply: &Value) {
+        // 模型表不属于哪段会话：会话是空的
+        if matches!(method, "models.save" | "models.remove" | "models.default") || method == "sessions.touch" && params["what"] == "models"
+        {
+            return mind::emit("", "", CHANGED, json!({ "what": "models", "by": self.name }));
+        }
         let what = match method {
             "sessions.rename" | "sessions.pin" | "sessions.create" => "list",
             "sessions.fork" if params["hidden"] != true => "list",
             "sessions.dequeue" if reply["removed"] == true => "list",
+            // 停了，排着的也清掉了
+            "sessions.stop" if reply["stopping"] == true => "list",
             "sense" if reply["disposition"] == "queued" => "list",
             "sessions.prefs" if params.as_object().is_some_and(|params| params.len() > 1) => "prefs",
             "sessions.branch" | "sessions.select" | "sessions.truncate" | "sessions.copy" => "history",

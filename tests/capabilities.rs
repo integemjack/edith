@@ -979,7 +979,12 @@ fn a_change_in_one_client_reaches_the_other() {
     one.ask("sessions.rename", json!({ "id": id, "title": "干活时改的" })).unwrap();
     told(&mut two, "list");
     assert!(two.ask("sessions.list", json!({})).unwrap()[0]["working"] == true, "改名时已经做完了");
+    one.ask("sense", json!({ "text": "又排一句", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
+    told(&mut two, "list");
     one.ask("sessions.stop", json!({ "id": id })).unwrap();
+    // 排着的跟着清掉了，也要说
+    told(&mut two, "list");
+    assert!(two.ask("sessions.list", json!({})).unwrap()[0].get("queue").is_none(), "停了还排着");
     two.until("停下", |message| message["params"]["type"] == "done" && message["params"]["data"]["stopped"] == true);
     let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
     let until = Instant::now() + Duration::from_secs(10);
@@ -992,6 +997,9 @@ fn a_change_in_one_client_reaches_the_other() {
     told(&mut one, "history");
     two.ask("sessions.touch", json!({ "id": id, "what": "prefs" })).unwrap();
     told(&mut one, "prefs");
+    // 加了模型：不属于哪段会话
+    two.ask("models.save", json!({ "baseURL": "http://127.0.0.1:9/v1", "model": "多的一个" })).unwrap();
+    one.until("说模型变了", |message| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "models");
     two.ask("sessions.remove", json!({ "id": id })).unwrap();
     told(&mut one, "gone");
     for desk in [&mut one, &mut two] {
