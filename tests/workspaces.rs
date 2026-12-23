@@ -252,18 +252,23 @@ impl Bridge {
     }
 }
 
+/// 直接杀掉，不给它收尾
+fn kill(pid: &Value) {
+    let pid = pid.to_string();
+    let _ = if cfg!(windows) {
+        std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output()
+    } else {
+        std::process::Command::new("kill").args(["-9", &pid]).output()
+    };
+}
+
 /// 桥起的大脑脱离了测试进程：按登记的进程号结束
 struct Brains(std::path::PathBuf);
 
 impl Drop for Brains {
     fn drop(&mut self) {
         for entry in registry(&self.0) {
-            let pid = entry["pid"].to_string();
-            let _ = if cfg!(windows) {
-                std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output()
-            } else {
-                std::process::Command::new("kill").arg(&pid).output()
-            };
+            kill(&entry["pid"]);
         }
     }
 }
@@ -316,6 +321,41 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
     third.shake();
     assert_eq!(registry(&home)[0]["pid"], pid);
     third.close();
+}
+
+/// 大脑干到一半被杀：用户说的、写到一半的回答都还在，再说一句接得上
+#[test]
+fn a_turn_cut_short_is_kept() {
+    let (work, home) = scratch("cut");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _brains = Brains(home.clone());
+    let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    first.shake();
+    first.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": "慢慢说", "kind": "user", "session": "new" } }));
+    let reply = first.until(|message| message["id"] == 1 && message.get("result").is_some());
+    let session = reply["result"]["session"].as_str().unwrap().to_string();
+    first.until(|message| {
+        message["params"]["type"] == "text" && message["params"]["data"]["text"].as_str().is_some_and(|text| text.contains("12 "))
+    });
+    kill(&registry(&home)[0]["pid"]);
+    drop(first);
+    let mut second = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    second.shake();
+    second.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "sessions.get", "params": { "id": session } }));
+    let got = second.until(|message| message["id"] == 2);
+    let history = got["result"]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{got}");
+    assert!(history[0]["content"].as_str().unwrap().contains("慢慢说") && history[0]["x_edith_turn"] == 1, "{got}");
+    assert!(history[1]["content"].as_str().unwrap().starts_with("0 1 2 "), "{got}");
+    assert!(history[1]["x_edith_steps"][0]["error"].as_str().unwrap().contains("中途"), "{got}");
+    second
+        .send(json!({ "jsonrpc": "2.0", "id": 3, "method": "sense", "params": { "text": "只聊天", "kind": "user", "session": session } }));
+    second.until(|message| message["params"]["type"] == "done");
+    let request = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    assert!(request.lines().last().unwrap().contains("慢慢说"), "{request}");
+    let sessions = common::project_dir(&home, &work).join("sessions");
+    assert!(std::fs::read_dir(sessions).unwrap().flatten().all(|entry| entry.path().extension().is_some_and(|kind| kind == "jsonl")));
+    second.close();
 }
 
 #[test]

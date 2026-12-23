@@ -67,12 +67,18 @@ fn file(id: &str) -> PathBuf {
     dir().join(format!("{id}.jsonl"))
 }
 
+/// 正在做的那一轮（draft.rs）
+pub fn going(id: &str) -> PathBuf {
+    dir().join(format!("{id}.going"))
+}
+
 /// 删掉一段会话：存档、读过的文件、会话改动的基线、子 Agent 的运行记录（sessions.remove）
 pub fn remove(id: &str) -> bool {
     if !valid(id) {
         return false;
     }
     let removed = std::fs::remove_file(file(id)).is_ok();
+    let _ = std::fs::remove_file(going(id));
     let project = home::project_dir();
     let _ = std::fs::remove_file(project.join("reads").join(format!("{id}.json")));
     let _ = std::fs::remove_dir_all(project.join("agents").join(id));
@@ -117,10 +123,21 @@ impl Session {
             return None;
         }
         let path = file(id);
-        let session = match std::fs::read_to_string(&path) {
-            Ok(text) => Session::replay(id, &text, modified(&path)),
-            Err(_) => Session::convert_legacy(id)?,
+        let read = |path: &Path| Some(Session::replay(id, &std::fs::read_to_string(path).ok()?, modified(path)));
+        let mut session = match read(&path) {
+            Some(session) => session,
+            None => Session::convert_legacy(id)?,
         };
+        // 大脑中途没了、没做完的那一轮：接进来（拿到锁以后存档可能刚被写过，重新读）
+        if going(id).exists()
+            && let Some(left) = crate::draft::adopt(going(id), &session.history)
+        {
+            session = read(&path).unwrap_or(session);
+            session.history.extend(left.messages.iter().cloned());
+            if left.messages.is_empty() || session.save().is_ok() {
+                left.done();
+            }
+        }
         OWNERS.lock().unwrap().insert(session.id.clone(), session.owner.clone());
         Some(session)
     }

@@ -557,6 +557,13 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         }
         (state.asks, state.keys)
     };
+    let began = now_ms();
+    // 这一轮第一条用户消息上记的
+    let mut first = json!({ crate::folds::TURN: turn_number, AT: began });
+    if expanded.is_some() {
+        first[TYPED] = json!(input.text);
+    }
+    let draft = crate::draft::Draft::begin(crate::sessions::going(session_id), session.history.len(), first.clone()).map(Arc::new);
     let context = brain::Context {
         session: session_id.to_string(),
         prefs,
@@ -571,6 +578,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         history_turn: Some(turn_number),
         prior_calls: Some(Arc::new(brain::calls_with_folds(&session.history, &session.folds))),
         pending: Some(pending.clone()),
+        draft: draft.clone(),
         grants: expanded.as_ref().map(|command| command.grants.clone()).unwrap_or_default(),
     };
     let recorder = Mutex::new(crate::checks::Recorder::default());
@@ -580,6 +588,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": input.text });
         let outcome = crate::capabilities::run_hook("UserPromptSubmit", fields);
         if outcome.block || outcome.permission.as_deref() == Some("deny") {
+            if let Some(draft) = &draft {
+                draft.done();
+            }
             return failed(format!("用户配的钩子拦下了这条消息，没有发给智能体：{}", outcome.reason));
         }
         if !outcome.context.is_empty() {
@@ -591,7 +602,6 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     // offset = 它出现时这一轮已经写了多少字，网关按它插回文字中间）；同一个 id 后来的状态盖前面的
     let externals: Mutex<Vec<Value>> = Mutex::new(Vec::new());
     let written = std::sync::atomic::AtomicUsize::new(0);
-    let began = now_ms();
     let steps: Mutex<Vec<Value>> = Mutex::new(Vec::new());
     let stats: Mutex<Option<Value>> = Mutex::new(None);
     let mut on_event = |mut event: Event| {
@@ -604,6 +614,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         match &event {
             Event::Text(text) => {
                 written.fetch_add(text.chars().count(), Ordering::Relaxed);
+                if let Some(draft) = &draft {
+                    draft.text(text);
+                }
             }
             Event::External { id, name, input, status, output } => {
                 let mut list = externals.lock().unwrap();
@@ -689,11 +702,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     }
     // 存原样的：这一轮接上的全部（第一条是用户交来的那条，记上第几轮）
     let mut appended = std::mem::take(&mut *pending.lock().unwrap());
-    if let Some(first) = appended.first_mut().filter(|first| first["role"] == "user") {
-        first[crate::folds::TURN] = json!(turn_number);
-        first[AT] = json!(began);
-        if expanded.is_some() {
-            first[TYPED] = json!(input.text);
+    if let Some(message) = appended.first_mut().filter(|message| message["role"] == "user") {
+        for (key, value) in first.as_object().into_iter().flatten() {
+            message[key] = value.clone();
         }
     }
     // Claude Code 的工具活动记在这一轮最后那条回答上（x_ 开头的键存着、发给模型前去掉）
@@ -708,14 +719,12 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if turn.stopped || turn.error.is_some() {
         steps.push(json!({ "type": "end", "at": now_ms(), "stopped": turn.stopped, "error": turn.error }));
     }
-    if let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant") {
-        if !steps.is_empty() {
-            answer[STEPS] = json!(steps);
-        }
-        if let Some(stats) = stats.lock().unwrap().take() {
-            answer[STATS] = stats;
-        }
+    if let Some(stats) = stats.lock().unwrap().take()
+        && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
+    {
+        answer[STATS] = stats;
     }
+    close(&mut appended, steps);
     let start = session.history.len();
     session.history.extend(appended);
     let notes: Vec<String> = {
@@ -725,7 +734,20 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     session.history.extend(notes.into_iter().map(|note| json!({ "role": "user", "content": note })));
     forget(session_id);
     let saved = session.save().err();
+    if let Some(draft) = draft.filter(|_| saved.is_none()) {
+        draft.done();
+    }
     json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start })
+}
+
+/// 每一步记在这一轮最后那条回答上；一个字都没回的（出错、中途没了）记在用户那条上
+pub fn close(appended: &mut [Value], steps: Vec<Value>) {
+    let at = appended.iter().rposition(|message| message["role"] == "assistant").unwrap_or(0);
+    if !steps.is_empty()
+        && let Some(message) = appended.get_mut(at)
+    {
+        message[STEPS] = json!(steps);
+    }
 }
 
 /// 回答那条消息上记的 Claude Code 工具活动（[{id, name, input, status, output, offset}]；网关画成只显示的工具行）

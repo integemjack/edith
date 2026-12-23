@@ -17,6 +17,7 @@ mod deferred;
 mod defs;
 mod desk;
 mod downloads;
+mod draft;
 mod folds;
 mod history;
 mod home;

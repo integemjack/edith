@@ -86,6 +86,8 @@ pub struct Context {
     pub prior_calls: Option<std::sync::Arc<Vec<Value>>>,
     /// v2.86 这一轮前面几段（交付检查追的、钩子让接着做的）已经接上、还没存档的消息（read_history 看这一轮用）
     pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+    /// 边做边记的那份（draft.rs；子智能体的归运行记录管，None）
+    pub draft: Option<std::sync::Arc<crate::draft::Draft>>,
     /// 用户这一轮打的命令（allowed-tools）放开的调用：不用批准（子智能体不带）
     pub grants: Vec<crate::commands::Grant>,
 }
@@ -981,6 +983,12 @@ pub fn run(
         error,
         stopped,
     };
+    let before = context.pending.as_ref().map_or(0, |pending| pending.lock().unwrap().len());
+    let keep = |brain: &Loop| {
+        if let Some(draft) = &context.draft {
+            draft.keep(before, brain.appended());
+        }
+    };
     let mut answer = String::new();
     // 2026-11-26 这一轮带图用了能不能看图还没确认的模型、接口收了图（做完时等核对的结果，images_dropped）
     let mut unverified = false;
@@ -988,6 +996,7 @@ pub fn run(
         if cancel.load(Ordering::Relaxed) {
             return finish(&brain, answer, None, true);
         }
+        keep(&brain);
         let mut prepared = brain.prepare(None, None);
         if prepared["probe"].as_bool() == Some(true) {
             // 本地大模型先问上下文上限：EDITH 不问，按记下的 / 报错里的算
@@ -1077,6 +1086,7 @@ pub fn run(
                 return finish(&brain, answer, None, cancel.load(Ordering::Relaxed));
             }
         }
+        keep(&brain);
         let mut results = Vec::new();
         crate::tools::set_vision(sees(model));
         crate::tools::take_images();
