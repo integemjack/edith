@@ -651,7 +651,7 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
             }
         });
     }
-    let outcome = (|| {
+    let outcome = home::guarded(|| {
         let Some(_slot) = acquire(&cancel) else { return Err((State::Stopped, "还没开始就被停掉了".to_string())) };
         *agent.state.lock().unwrap() = State::Running;
         agent.started.lock().unwrap().get_or_insert_with(now);
@@ -734,7 +734,8 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
         let reply = friday_core::delivery::final_reply(blocks).trim().to_string();
         let hint = checks::review_hint(&agent.task, &reply, blocks).unwrap_or_default();
         Ok((reply, hint))
-    })();
+    })
+    .unwrap_or_else(|message| Err((State::Failed, message)));
     finished.store(true, Ordering::Relaxed);
     *agent.finished.lock().unwrap() = Some(now());
     *agent.activity.lock().unwrap() = Value::Null;

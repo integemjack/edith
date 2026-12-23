@@ -4,6 +4,34 @@
 //! 按目录工作（`edith .`）：数据在 <目录>/.edith；目录不加锁——这个目录已经有大脑在干活时，新起的大脑自动开一个
 //! git worktree 去那里干（worktree.rs，`--here` 不开）；想接到一个正在跑的大脑上用 `edith attach`。
 
+/// 后台的大脑往日志里打字：标准库的写不进去（盘满了）就 panic，正在做的那一轮跟着没了。这里的写不进就算了
+macro_rules! say {
+    ($to:ident, $($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::$to(), $($text)*);
+    }};
+}
+macro_rules! println {
+    () => { say!(stdout, "") };
+    ($($text:tt)*) => { say!(stdout, $($text)*) };
+}
+macro_rules! eprintln {
+    () => { say!(stderr, "") };
+    ($($text:tt)*) => { say!(stderr, $($text)*) };
+}
+macro_rules! print {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($text)*);
+    }};
+}
+macro_rules! eprint {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($text)*);
+    }};
+}
+
 mod approval;
 mod attach;
 mod brain;
@@ -451,8 +479,10 @@ fn prepare() -> Result<(), String> {
 fn run(options: Options) -> Result<(), String> {
     // --idle：没配模型也起来——界面连上来才好配（没配好时交来的那一轮自己会说）；配置写坏了的界面也改不了，直说
     let config = home::dir().join("config.json");
-    if options.idle && config.exists() && home::read_json(&config).is_none() {
-        return Err(format!("{} 读不懂（不是 JSON）", config.display()));
+    if options.idle
+        && let Some(broken) = home::broken(&config)
+    {
+        return Err(broken);
     }
     if !options.idle {
         home::Model::load()?;

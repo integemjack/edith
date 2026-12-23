@@ -452,7 +452,7 @@ fn stdio_says_why_the_brain_did_not_start() {
     std::fs::write(home.join("config.json"), "{坏的").unwrap();
     let output = command(&home, 1, &work, &["attach", "--stdio"]).output().unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && said.contains("起来就退了") && output.stdout.is_empty(), "{}", text(&output));
+    assert!(!output.status.success() && said.contains("大脑起不来") && output.stdout.is_empty(), "{}", text(&output));
     let missing = edith(&home, 1, &work, &["attach", "--stdio", "没有这个目录"]);
     assert!(String::from_utf8_lossy(&missing.stderr).contains("目录不存在"), "{}", text(&missing));
 }

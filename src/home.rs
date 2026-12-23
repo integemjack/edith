@@ -163,10 +163,36 @@ pub fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// 读写不成的原因：常碰到的说人话
+pub fn why(error: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+        StorageFull | QuotaExceeded => "磁盘满了".into(),
+        PermissionDenied => "没有权限".into(),
+        ReadOnlyFilesystem => "那个盘是只读的".into(),
+        _ => error.to_string(),
+    }
+}
+
+/// 文件在、但不是 JSON（多半是手改漏了个逗号）：说清在第几行
+pub fn broken(path: &Path) -> Option<String> {
+    let text = std::fs::read(path).ok()?;
+    let error = serde_json::from_slice::<Value>(&text).err()?;
+    Some(format!("{} 读不懂：第 {} 行附近不是正确的 JSON（多了、少了逗号或引号？）", path.display(), error.line()))
+}
+
+/// 做一件事，里面崩了（程序的毛病）也要有个交代：等着结果的不能一直等
+pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|cause| {
+        let said = cause.downcast_ref::<String>().map(String::as_str).or(cause.downcast_ref::<&str>().copied()).unwrap_or("");
+        format!("EDITH 自己出了错：{said}")
+    })
+}
+
 /// 写只有自己能读的（令牌）：先建好空的、收紧权限，再写内容
 pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    let failed = |error: std::io::Error| format!("写不了 {}：{error}", path.display());
+    let failed = |error: std::io::Error| format!("写不了 {}：{}", path.display(), why(&error));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -182,9 +208,9 @@ pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {
 pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("建不了 {}：{error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| format!("建不了 {}：{}", parent.display(), why(&error)))?;
     }
-    friday_core::writer::write_now(path, text.as_bytes()).map_err(|error| format!("写不了 {}：{error}", path.display()))
+    friday_core::writer::write_now(path, text.as_bytes()).map_err(|error| format!("写不了 {}：{}", path.display(), why(&error)))
 }
 
 /// 改几个进程都在写的文件时拿着（密钥库、模型配置、记忆、friday.json：各目录的大脑、edith-friday 网关都读回来、改、整个写回去），
@@ -339,6 +365,9 @@ impl Model {
     /// EDITH_MODEL）用顶层的 baseURL / apiKey / model，环境变量 EDITH_BASE_URL / EDITH_API_KEY / EDITH_MODEL 盖掉同名的
     pub fn load_engine(engine: Option<&str>) -> Result<Model, String> {
         let path = dir().join("config.json");
+        if let Some(broken) = broken(&path) {
+            return Err(broken);
+        }
         let config = read_json(&path).unwrap_or_else(|| json!({}));
         let overridden = std::env::var("EDITH_MODEL").is_ok_and(|value| !value.is_empty());
         let default = config.get("defaultEngine").and_then(Value::as_str).filter(|_| !overridden);
@@ -399,7 +428,10 @@ impl Model {
         let api_key = if secret_name.is_empty() || secret_name.eq_ignore_ascii_case("none") {
             String::new()
         } else {
-            secret(&secret_name).unwrap_or_default()
+            match secret(&secret_name) {
+                Some(key) => key,
+                None => broken(&secrets_path()).map_or(Ok(String::new()), Err)?,
+            }
         };
         Ok(Model {
             base_url: engine.base_url.trim_end_matches('/').to_string(),

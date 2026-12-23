@@ -62,8 +62,9 @@ pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
     // 每次读会话都来看一眼：平常没有这个文件
     let mut file = File::options().read(true).write(true).open(crate::sessions::ledger(session)).ok()?;
     file.try_lock().ok()?;
-    let mut text = String::new();
-    let _ = file.read_to_string(&mut text);
+    let mut text = Vec::new();
+    let _ = file.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
     let kept: Value = serde_json::from_str(&text).unwrap_or_default();
     let ids: Vec<String> = kept["out"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut messages: Vec<Value> =

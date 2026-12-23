@@ -495,7 +495,8 @@ fn work(session_id: String, first: Input) {
         };
         let turn = input.turn.clone();
         emit(&session_id, &turn, "turn.started", json!({ "text": input.text, "origin": input.origin.to_json() }));
-        let done = run_turn(&session_id, &input, &cancel);
+        let done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
+            .unwrap_or_else(|message| json!({ "answer": "", "stopped": false, "error": message }));
         forget(&session_id);
         emit(&session_id, &turn, "done", done);
         // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的
@@ -770,7 +771,10 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let noted = !notes.is_empty();
     session.history.extend(notes.into_iter().map(|note| json!({ "role": "user", "content": note })));
     forget(session_id);
-    let saved = session.save().err();
+    let saved = session.save().err().map(|error| {
+        session.keep();
+        format!("这一轮还没存下来：{error}。先在内存里留着，弄好以后再说一句就补上")
+    });
     if let Some(draft) = draft.filter(|_| saved.is_none()) {
         draft.done();
     }

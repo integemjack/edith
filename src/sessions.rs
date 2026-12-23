@@ -32,6 +32,19 @@ pub struct Session {
     pub folds: Map<String, Value>,
     /// 文件里已经有的（这个进程看到的）：存的时候只追加多出来的
     saved: Saved,
+    /// 上一轮没存成、在内存里留着的（keep）
+    kept: bool,
+}
+
+/// 没存成的（盘满了）：先在内存里留着，读这段会话就给它，之后哪次存成了补进文件
+static KEPT: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Mutex::default);
+
+/// 要退了：没存成的再试一次
+pub fn flush() {
+    let kept: Vec<Session> = KEPT.lock().unwrap().values().cloned().collect();
+    for mut session in kept {
+        let _ = session.save();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,6 +102,7 @@ pub fn remove(id: &str) -> bool {
     let _ = std::fs::remove_file(project.join("reads").join(format!("{id}.json")));
     let _ = std::fs::remove_dir_all(project.join("agents").join(id));
     crate::changes::remove(id);
+    KEPT.lock().unwrap().remove(id);
     OWNERS.lock().unwrap().remove(id);
     removed
 }
@@ -121,6 +135,7 @@ impl Session {
             instructions: String::new(),
             folds: Map::new(),
             saved: Saved::default(),
+            kept: false,
         }
     }
 
@@ -128,8 +143,12 @@ impl Session {
         if !valid(id) {
             return None;
         }
+        if let Some(kept) = KEPT.lock().unwrap().get(id) {
+            return Some(kept.clone());
+        }
         let path = file(id);
-        let read = |path: &Path| Some(Session::replay(id, &std::fs::read_to_string(path).ok()?, modified(path)));
+        // 坏了几个字节的只丢那一行，别整段读不出来
+        let read = |path: &Path| Some(Session::replay(id, &String::from_utf8_lossy(&std::fs::read(path).ok()?), modified(path)));
         let mut session = match read(&path) {
             Some(session) => session,
             None => Session::convert_legacy(id)?,
@@ -167,13 +186,23 @@ impl Session {
         Some(session)
     }
 
+    /// 没存成：在内存里留着
+    pub fn keep(&mut self) {
+        self.kept = true;
+        KEPT.lock().unwrap().insert(self.id.clone(), self.clone());
+    }
+
     /// 一行行放一遍（坏的行跳过：多半是写到一半断了的最后一行）
     fn replay(id: &str, text: &str, updated: Option<String>) -> Session {
         let mut session = Session::new("");
         session.id = id.to_string();
         session.created.clear();
+        let mut broken = false;
         for line in text.lines() {
-            let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                broken |= !line.trim().is_empty();
+                continue;
+            };
             let field = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
             match entry["type"].as_str() {
                 Some("meta") => {
@@ -199,6 +228,9 @@ impl Session {
                 Some("folds") => session.folds = entry["marks"].as_object().cloned().unwrap_or_default(),
                 _ => {}
             }
+        }
+        if broken {
+            mend(&mut session.history);
         }
         session.updated = updated.unwrap_or_else(|| session.created.clone());
         session.saved = Saved {
@@ -248,6 +280,14 @@ impl Session {
     /// 存：只把文件里还没有的追加上（历史整个换了的——上下文压缩——记一个 reset 再写全部）
     pub fn save(&mut self) -> Result<(), String> {
         self.updated = now();
+        let mut all = KEPT.lock().unwrap();
+        // 我手里这份是没存成的那份，别处已经替它存好了：照文件里现在有的接着追加，不然写两遍
+        if self.kept
+            && !all.contains_key(&self.id)
+            && let Ok(text) = std::fs::read(file(&self.id))
+        {
+            self.saved = Session::replay(&self.id, &String::from_utf8_lossy(&text), None).saved;
+        }
         if self.title.is_empty() {
             self.title = first_user_text(&self.history).chars().take(40).collect();
         }
@@ -289,16 +329,28 @@ impl Session {
             if !ends_with_newline(&file(&self.id)) {
                 text.insert(0, '\n');
             }
-            std::fs::create_dir_all(dir()).map_err(|error| format!("建不了 {}：{error}", dir().display()))?;
+            std::fs::create_dir_all(dir()).map_err(|error| format!("建不了 {}：{}", dir().display(), home::why(&error)))?;
             let path = file(&self.id);
             // 一次写完一整段（O_APPEND：几个进程一起追加也不会交错在一行里）
-            let mut handle = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|error| format!("写不了 {}：{error}", path.display()))?;
-            handle.write_all(text.as_bytes()).map_err(|error| format!("写不了 {}：{error}", path.display()))?;
+            let failed = |error: std::io::Error| format!("{} 写不进去，{}", home::dir().display(), home::why(&error));
+            let mut handle = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(failed)?;
+            let before = handle.metadata().map(|meta| meta.len());
+            if let Err(error) = handle.write_all(text.as_bytes()) {
+                // 只写进去一半（盘满了）：退回去，不然下次整段再写一遍，前一半就重复了
+                if let Ok(before) = before {
+                    let _ = handle.set_len(before);
+                }
+                return Err(failed(error));
+            }
         }
+        if std::mem::take(&mut self.kept) {
+            all.remove(&self.id);
+            // 没存成那轮的草稿用不着了（正在做的那一轮锁着，拿不到，不会动它）
+            if let Some(left) = crate::draft::adopt(going(&self.id), &self.history) {
+                left.done();
+            }
+        }
+        drop(all);
         self.saved = Saved {
             exists: true,
             history: self.history.clone(),
@@ -325,6 +377,27 @@ impl Session {
         value["history"] = Value::Array(self.history.clone());
         value
     }
+}
+
+/// 中间丢了几条：叫了没有结果的工具补一条、没人叫的结果去掉，不然接口不收，这段会话再也说不了话
+fn mend(history: &mut Vec<Value>) {
+    let mut waiting: Vec<Value> = Vec::new();
+    let mut whole = Vec::with_capacity(history.len());
+    let lost = |call: Value| json!({ "role": "tool", "tool_call_id": call["id"], "name": call["function"]["name"], "content": "（存档里这条结果坏了，读不出来）" });
+    for message in history.drain(..) {
+        if message["role"] == "tool" {
+            if let Some(at) = waiting.iter().position(|call| call["id"] == message["tool_call_id"]) {
+                waiting.remove(at);
+                whole.push(message);
+            }
+            continue;
+        }
+        whole.extend(waiting.drain(..).map(lost));
+        waiting = message["tool_calls"].as_array().cloned().unwrap_or_default();
+        whole.push(message);
+    }
+    whole.extend(waiting.into_iter().map(lost));
+    *history = whole;
 }
 
 /// 文件是空的、不存在，或者最后一个字节是换行
@@ -530,6 +603,56 @@ mod tests {
         let old = [said(false), answer.clone(), said(false), answer];
         assert_eq!(part(&old, None, None, Some(1)), 2..4);
         assert_eq!(part(&[], None, None, Some(5)), 0..0);
+    }
+
+    /// 存档中间坏了一行、有坏字节：别的照读，工具调用和结果仍然对得上
+    #[test]
+    fn a_broken_line_does_not_lose_the_session() {
+        let _one = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &root) };
+        home::set_workspace(root.join("work"));
+        let mut session = Session::new("/w");
+        let call = |id: &str| json!({ "id": id, "type": "function", "function": { "name": "run_shell", "arguments": "{}" } });
+        let result = |id: &str| json!({ "role": "tool", "tool_call_id": id, "name": "run_shell", "content": format!("结果{id}") });
+        session.history = vec![
+            json!({ "role": "user", "content": "甲" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [call("a"), call("b")] }),
+            result("a"),
+            result("b"),
+            json!({ "role": "assistant", "content": "", "tool_calls": [call("c")] }),
+            result("c"),
+            json!({ "role": "assistant", "content": "好了" }),
+        ];
+        session.save().unwrap();
+        // 坏掉 a 的结果、叫 c 的那条
+        let mut lines: Vec<Vec<u8>> = std::fs::read(file(&session.id)).unwrap().split(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
+        for wanted in ["结果a", "\"id\":\"c\""] {
+            let line = lines.iter_mut().find(|line| String::from_utf8_lossy(line).contains(wanted)).unwrap();
+            line.truncate(line.len() / 2);
+            line.push(0xff);
+        }
+        std::fs::write(file(&session.id), lines.join(&b'\n')).unwrap();
+        let mut loaded = Session::load(&session.id).unwrap();
+        let had: Vec<(&str, &str)> =
+            loaded.history.iter().map(|m| (m["role"].as_str().unwrap(), m["tool_call_id"].as_str().unwrap_or(""))).collect();
+        assert_eq!(had, [("user", ""), ("assistant", ""), ("tool", "b"), ("tool", "a"), ("assistant", "")]);
+        // 没存成的留着：读到的是留着的那份，之后存成了就补进文件，不重复
+        loaded.history.push(json!({ "role": "user", "content": "没存成的" }));
+        loaded.keep();
+        let mut stale = Session::load(&session.id).unwrap();
+        let mut again = Session::load(&session.id).unwrap();
+        assert_eq!(again.history.len(), 6);
+        again.save().unwrap();
+        stale.history.push(json!({ "role": "assistant", "content": "接着" }));
+        stale.save().unwrap();
+        assert!(KEPT.lock().unwrap().get(&session.id).is_none());
+        let text = std::fs::read(file(&session.id)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&text).matches("没存成的").count(), 1);
+        assert_eq!(Session::load(&session.id).unwrap().history.len(), 7);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

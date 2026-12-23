@@ -98,8 +98,9 @@ pub fn adopt(path: PathBuf, history: &[Value]) -> Option<Left> {
     // 每次读会话都来看一眼：平常没有这个文件
     let mut file = File::options().read(true).write(true).open(&path).ok()?;
     file.try_lock().ok()?;
-    let mut text = String::new();
-    let _ = file.read_to_string(&mut text);
+    let mut text = Vec::new();
+    let _ = file.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
     let messages = replay(&text, history);
     Some(Left { messages, path, file })
 }

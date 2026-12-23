@@ -342,6 +342,7 @@ pub fn stop_all() {
     let children: Vec<Child> = LAUNCHED.lock().unwrap().drain().map(|(_, child)| child).collect();
     finish(children);
     crate::mcp::stop_all();
+    crate::sessions::flush();
 }
 
 fn restarts(config: &Value) -> bool {
@@ -667,7 +668,8 @@ fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>
             Message::Request { id, method, params } => {
                 let (id, method, params) = (id.clone(), method.to_string(), params.clone());
                 std::thread::spawn(move || {
-                    let reply = match capability.handle(&method, &params) {
+                    let handled = home::guarded(|| capability.handle(&method, &params));
+                    let reply = match handled.unwrap_or_else(|message| Err((protocol::INTERNAL_ERROR, message))) {
                         Ok(result) => protocol::result(&id, result),
                         Err((code, message)) => protocol::error(&id, code, &message),
                     };

@@ -81,6 +81,10 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
         if let Ok(Some(status)) = child.try_wait() {
             let said = std::fs::read_to_string(&log).unwrap_or_default();
             let reason = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim_start_matches("edith：");
+            // 它自己说清了的（「edith：」开头）就这一句，别的才要去翻日志
+            if said.lines().rev().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("edith：")) {
+                return Err(format!("大脑起不来：{reason}"));
+            }
             return Err(format!("{} 里的大脑起来就退了（{status}）：{reason}（日志在 {}）", workspace.display(), log.display()));
         }
         std::thread::sleep(Duration::from_millis(100));
