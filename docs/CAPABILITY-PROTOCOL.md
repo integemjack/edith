@@ -499,7 +499,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `thinking` | `{text}` | 模型的思考（模型给了才有） |
 | `tool` | `{id, name, arguments}` | 开始用一个工具（自带的、能力的动作、MCP 服务的） |
 | `result` | `{id, name, ok, text, lines?}` | 用完；改文件、跑命令改了文件的带 `lines: {added, removed}`（增删了几行，界面卡片上的「+N −M」） |
-| `stats` | `{promptTokens, generatedTokens, cachedTokens, promptTime, generateTime, contextParts, contextLimit, contextCompactAt}` | 每段请求的用量（时间是秒；`contextParts` 是上下文各部分的 token：system / tools / user / replies / toolUse）。一轮里最后一次的记在存档那条回答的 `x_edith_stats` 上 |
+| `stats` | `{promptTokens, generatedTokens, cachedTokens, promptTime, generateTime, contextParts, contextLimit, contextCompactAt, turn}` | 每段请求的用量（时间是秒；`turn` 是这一轮到现在各段加起来的：`{model, requests, promptTokens, generatedTokens, cachedTokens, promptTime, generateTime, waits}`，`waits` = `promptTime` 是几段加起来的；`contextParts` 是上下文各部分的 token：system / tools / user / replies / toolUse）。一轮里最后一次的记在存档那条回答的 `x_edith_stats` 上 |
 | `usage` | `{observedKey, observed}` | 一段请求成功 / 额度用完了（同 Friday 的「顺手记」）：成功时间、响应头里的限流余量、额度用完的时间和恢复时间记在 `~/.edith/service-usage.json`（键 `observedKey` = 接口地址小写去掉末尾 `/` + `\|` + 密钥名）；`observed` 为真 = 额度刚用完、或用完后头一次成功。额度用完时这一轮不失败：等它恢复（服务说了几点就到点后 30 秒，没说按 10、20、30 分钟、之后每小时试，余额不足每 30 分钟），到点接着做，等的时候推一条 `notice`；停下就不等了 |
 | `notice` | `{text, call?, agent?}` | 顺带说一句：重试、压了上下文、收到补充、动作进度（带 `call`）、交付检查追了提醒、子智能体开始 / 交回 / 被打回（带 `agent`：子智能体的 id） |
 | `external` | `{id, name, input, status, output?}` | 别处执行的工具的活动，只显示（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，模型流里 chunk 顶层的 `x_friday.tool`）：同一个 `id` 先 `running`，再 `success` / `failed` / `waiting`（等用户确认：用户下一句回「允许」就放行）。这一轮的都记在回答那条消息的 `x_edith_tools`（`[{id, name, input, status, output, offset}]`，`offset` = 它出现时这一轮已写了几个字） |

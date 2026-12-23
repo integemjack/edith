@@ -576,7 +576,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let began = now_ms();
     let steps: Mutex<Vec<Value>> = Mutex::new(Vec::new());
     let stats: Mutex<Option<Value>> = Mutex::new(None);
-    let mut on_event = |event: Event| {
+    let mut on_event = |mut event: Event| {
+        if let Event::Stats(last) = &mut event {
+            let before = stats.lock().unwrap().take();
+            last["turn"] = whole_turn(before.as_ref().map_or(&Value::Null, |stats| &stats["turn"]), last, &model.model);
+        }
         recorder.lock().unwrap().on(&event);
         step(&mut steps.lock().unwrap(), &event);
         match &event {
@@ -712,8 +716,24 @@ pub const EXTERNAL_TOOLS: &str = "x_edith_tools";
 pub const AT: &str = "x_edith_at";
 /// 一轮最后那条回答上记的每一步：[{type: text / thinking / tool / end, at, ms, call?, ok?, lines?, stopped?, error?}]
 pub const STEPS: &str = "x_edith_steps";
-/// 同一条回答上记的最后一次请求的用量（stats 事件的内容）：重新打开会话时界面还看得到上下文用了多少
+/// 同一条回答上记的最后一次请求的用量（stats 事件的内容，`turn` 是这一轮各段请求加起来的）：重新打开会话时界面还看得到上下文用了多少、这一轮多快
 pub const STATS: &str = "x_edith_stats";
+
+/// 这一轮到现在各段请求加起来（stats 里的 `turn`）。waits：等首个 token 的时间分得出来的有几段（没真正流式输出的分不出）
+fn whole_turn(before: &Value, last: &Value, model: &str) -> Value {
+    let count = |key: &str| before[key].as_i64().unwrap_or(0) + last[key].as_i64().unwrap_or(0);
+    let seconds = |key: &str| before[key].as_f64().unwrap_or(0.0) + last[key].as_f64().unwrap_or(0.0);
+    json!({
+        "model": model,
+        "requests": before["requests"].as_i64().unwrap_or(0) + 1,
+        "promptTokens": count("promptTokens"),
+        "generatedTokens": count("generatedTokens"),
+        "cachedTokens": count("cachedTokens"),
+        "promptTime": seconds("promptTime"),
+        "generateTime": seconds("generateTime"),
+        "waits": before["waits"].as_i64().unwrap_or(0) + i64::from(last["promptTime"].as_f64().unwrap_or(0.0) > 0.0),
+    })
+}
 
 /// 打的是「/命令」时用户那条上记的原话（content 是展开的）
 pub const TYPED: &str = "x_edith_typed";
@@ -828,5 +848,20 @@ pub fn wait_idle(session: &str) {
     // 派出去的子智能体、工作流还没交回的也等（交回后会再干一轮验收）
     while working(session).is_some() || crate::team::busy(session) {
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_adds_up_its_requests() {
+        let one = |prompt: i64, wait: f64| json!({ "promptTokens": prompt, "generatedTokens": 30, "cachedTokens": 1000, "promptTime": wait, "generateTime": 2.0 });
+        let first = whole_turn(&Value::Null, &one(1200, 1.5), "a");
+        let both = whole_turn(&first, &one(1400, 0.0), "a");
+        assert_eq!((&first["requests"], &both["requests"], &both["waits"]), (&json!(1), &json!(2), &json!(1)));
+        assert_eq!((&both["promptTokens"], &both["generatedTokens"], &both["cachedTokens"]), (&json!(2600), &json!(60), &json!(2000)));
+        assert_eq!((&both["generateTime"], &both["promptTime"]), (&json!(4.0), &json!(1.5)));
     }
 }
