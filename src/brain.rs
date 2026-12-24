@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use friday_core::chat_stream::{self, Parser, StreamError};
 use friday_core::engine_loop::{self, Loop, Settings};
+use friday_core::gate::Outcome as Went;
 use friday_core::prompts::{self, Platform};
 use friday_core::quota::{self, Limit};
 use friday_core::{chat_request, tool_aliases};
@@ -806,13 +807,15 @@ fn request(
         body.extend(extra);
     }
     let mut parser = Parser::for_engine(show_reasoning, true, &engine_id);
-    let started = now_ms();
     let mut first: Option<i64> = None;
     let mut stream_error: Option<StreamError> = None;
     let mut in_reasoning = false;
     let mut finished = false;
     let mut headers: Vec<(String, String)> = Vec::new();
     let stop = || cancel.load(Ordering::Relaxed);
+    // 停下了：调用方会看到
+    let Some(lane) = crate::gate::enter(model, context, cancel, on) else { return Request::Retry };
+    let started = now_ms();
     let outcome = http::post_sse(&url, &api_key, &body, &mut headers, None, stop, |data| {
         if cancel.load(Ordering::Relaxed) {
             return false;
@@ -848,6 +851,17 @@ fn request(
         finished = feed.done;
         !feed.looped && !feed.done
     });
+    let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone());
+    let went = match (&outcome, &stream_error) {
+        (Ok(_), None) => Went::Ok,
+        (_, Some(StreamError::RateLimit { .. })) => Went::RateLimited,
+        // 额度用完的也回 429：那不是发得太快
+        (Err(Failure::Status { status: 429, body, .. }), _) if matches!(quota::classify(429, body), None | Some(Limit::RateLimit)) => {
+            Went::RateLimited
+        }
+        _ => Went::Failed,
+    };
+    lane.leave(went, header("X-Friday-Parallel").and_then(|n| n.trim().parse().ok()));
     let retry = |message: String, delay: f64, on: &mut dyn FnMut(Event)| {
         if attempt >= MAX_ATTEMPTS {
             return Request::Failed(message);
@@ -856,7 +870,6 @@ fn request(
         wait(delay, cancel);
         Request::Retry
     };
-    let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone());
     let now = chrono::Utc::now();
     let resume = |seconds: Option<f64>| seconds.map(|seconds| now + chrono::Duration::milliseconds((seconds * 1000.0).round() as i64));
     match outcome {

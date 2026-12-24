@@ -406,7 +406,7 @@ fn base64_of(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -440,7 +440,7 @@ mod tests {
         assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]), "IEND 的 CRC 对");
     }
 
-    fn model(online: bool, settled: bool) -> Model {
+    pub fn model(online: bool, settled: bool) -> Model {
         Model {
             id: String::new(),
             title: String::new(),
@@ -454,6 +454,7 @@ mod tests {
             vision_settled: settled,
             extra_body: String::new(),
             context_tokens: 0,
+            max_concurrency: None,
             secret_name: String::new(),
             stands_for: None,
         }

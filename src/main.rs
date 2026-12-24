@@ -49,6 +49,7 @@ mod desk;
 mod downloads;
 mod draft;
 mod folds;
+mod gate;
 mod history;
 mod home;
 mod http;

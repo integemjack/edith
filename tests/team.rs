@@ -3,7 +3,7 @@
 mod common;
 
 use common::{edith, fake_model, scratch, text};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// 存下来给界面看的子 Agent（<项目数据目录>/agents/<会话>/<id>.json），按派它的那一批里的先后
 fn agent_records(home: &std::path::Path, work: &std::path::Path) -> (String, Vec<Value>) {
@@ -98,13 +98,15 @@ fn delegated_work_comes_back_for_review() {
     assert!(!log.contains("x_edith"), "{log}");
 }
 
-/// 只有一个位置时，子智能体照样能往下派、等到结果：等的时候把自己的位置让出来
+/// 一次只能发一个请求时，子智能体照样能往下派、等到结果：等的时候不占着
 #[test]
 fn waiting_for_your_own_helpers_does_not_hold_a_place() {
     let (work, home) = scratch("nested");
     let model = fake_model(&home.join("requests.jsonl"));
+    let base = format!("http://127.0.0.1:{}/v1", model.port);
+    let config = json!({ "baseURL": base, "model": "fake", "apiKey": "none", "maxConcurrency": 1 });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
     let mut child = common::command(&home, model.port, &work, &["派活测试，再往下派"])
-        .env("EDITH_MAX_AGENTS", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()

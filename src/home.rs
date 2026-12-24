@@ -308,6 +308,8 @@ pub struct Model {
     pub extra_body: String,
     /// 用户填的上下文上限（limits.rs）；没填是 0
     pub context_tokens: i64,
+    /// 一开始同时发几个请求（gate.rs）；没填是 4
+    pub max_concurrency: Option<i64>,
     /// 密钥在密钥库里的名字（engines 里的 apiKeySecret；顶层的模型是空）：顺手记的服务用量按「地址|密钥名」记（usage.rs）
     pub secret_name: String,
     /// 是替哪个顶上的（那个额度用完了，standin.rs）
@@ -446,6 +448,7 @@ impl Model {
                 .map(|extra| if extra.is_string() { extra.as_str().unwrap().to_string() } else { extra.to_string() })
                 .unwrap_or_default(),
             context_tokens: config["contextTokens"].as_i64().unwrap_or(0),
+            max_concurrency: config["maxConcurrency"].as_i64(),
             base_url,
             id: crate::desk::TOP.to_string(),
             title: model.clone(),
@@ -481,6 +484,7 @@ impl Model {
             vision_settled: engine.vision_settled(),
             extra_body: engine.extra_body.clone(),
             context_tokens: engine.extra.get("contextTokens").and_then(Value::as_i64).unwrap_or(0),
+            max_concurrency: engine.max_concurrency,
             model: engine.model,
             secret_name,
             stands_for: None,
