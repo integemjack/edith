@@ -585,6 +585,120 @@ fn carries_a_conversation_to_another_place() {
     assert_ne!(one["id"], id);
 }
 
+/// 子会话跟着主会话走：那边也排在它下面；只带子会话的，后来带了主会话就排回去；同一台换了编号，对话里写着的也换
+#[test]
+fn carries_the_sessions_below() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    let (here, there) = scratch("carry-kids");
+    let edith = |home: &Path, args: &[&str], input: &[u8]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edith"));
+        command.args(args).env("EDITH_HOME", home.join(".edith")).current_dir(home).env("HOME", home).env("USERPROFILE", home);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let json = |out: Vec<u8>| serde_json::from_slice::<Value>(&out).unwrap();
+    let id = |n: u32| format!("{n:08x}-0000-4000-8000-000000000003");
+    let (work, dest) = (here.join("站点"), there.join("站点"));
+    std::fs::create_dir_all(work.join(".edith")).unwrap();
+    std::fs::write(work.join("a.txt"), "新").unwrap();
+    let said = |text: &str| json!([{ "role": "user", "content": text }, { "role": "assistant", "content": "好" }]);
+    // 主 › 甲 › 甲一，主 › 乙；再一段不相干的
+    let talk = |n: u32, parent: u32, title: &str, text: &str| {
+        let mut one = json!({ "id": id(n), "title": title, "created": "2026-12-24T00:00:00+08:00", "cwd": "/x", "history": said(text), "folds": {}, "agents": [] });
+        if parent > 0 {
+            (one["parent"], one["born"]) = (json!(id(parent)), json!(n));
+        }
+        one
+    };
+    let put = |home: &Path, dir: &Path, mut head: Value, kids: Vec<Value>| {
+        (head["root"], head["files"], head["stores"], head["kids"]) = (json!("/x"), json!([]), json!([]), json!(kids));
+        json(edith(home, &["--take", dir.to_str().unwrap()], format!("{head}\n{{\"end\":true}}\n").as_bytes()))
+    };
+    let kids = || vec![talk(2, 1, "甲", "一"), talk(3, 1, "乙", "二"), talk(4, 2, "甲一", "三")];
+    let main = format!("[会话「甲」（{}）回话了]", &id(2)[..8]);
+    assert_eq!(put(&here, &work, talk(1, 0, "主", &main), kids())["kids"], 3);
+    put(&here, &work, talk(9, 0, "不相干", "九"), vec![]);
+    // 甲改过一个文件
+    let projects =
+        |home: &Path| std::fs::read_dir(home.join(".edith/projects")).unwrap().flatten().map(|one| one.path()).collect::<Vec<_>>();
+    let real = std::fs::canonicalize(&work).unwrap().to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
+    let changes = projects(&here)[0].join("changes").join(id(2));
+    std::fs::create_dir_all(changes.join("blobs")).unwrap();
+    std::fs::write(changes.join("blobs/1"), "旧").unwrap();
+    let index = json!({ "next": 2, "files": [{ "path": format!("{real}/a.txt"), "existed": true, "blob": 1 }] });
+    std::fs::write(changes.join("index.json"), index.to_string()).unwrap();
+
+    // 标题 → (上级的标题, 编号, 整个文件)
+    let talks = |project: &Path| {
+        let read = |file: std::fs::DirEntry| {
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let find = |kind: &str, key: &str| {
+                lines
+                    .iter()
+                    .rev()
+                    .find(|line| line["type"] == kind && line[key].is_string())
+                    .map_or(String::new(), |line| line[key].as_str().unwrap().to_string())
+            };
+            (find("title", "title"), find("meta", "parent"), find("meta", "id"), text)
+        };
+        let all: Vec<_> = std::fs::read_dir(project.join("sessions")).unwrap().flatten().map(read).collect();
+        let up = |id: &str| all.iter().find(|one| one.2 == id).map_or(String::new(), |one| one.0.clone());
+        let mut all: Vec<_> = all.iter().map(|one| (one.0.clone(), up(&one.1), one.2.clone(), one.3.clone())).collect();
+        all.sort();
+        all
+    };
+    let shape =
+        |all: &[(String, String, String, String)]| all.iter().map(|one| format!("{}<{}", one.0, one.1)).collect::<Vec<_>>().join(" ");
+    let carry = |n: u32, list: bool| {
+        let (id, extra) = (id(n), if list { &["--list"][..] } else { &[] });
+        let out = edith(&here, &[&["--give", work.to_str().unwrap(), &id], extra].concat(), b"");
+        json(edith(&there, &[&["--take", dest.to_str().unwrap()], extra].concat(), &out))
+    };
+
+    // 先只带乙：上级不在，自己一段
+    assert_eq!((&carry(3, true)["kids"], carry(3, false)["kids"].clone()), (&json!({ "all": 0, "fresh": 0 }), 0.into()));
+    assert_eq!(shape(&talks(&projects(&there)[0])), "乙<");
+    // 带主会话：三段都跟着，乙已经在了；乙排回主会话下面
+    let found = carry(1, true);
+    assert_eq!((&found["state"], &found["kids"]), (&"new".into(), &json!({ "all": 3, "fresh": 2 })));
+    assert_eq!(found["need"].as_array().unwrap().iter().filter(|one| one["what"] == "changes").count(), 1, "{found}");
+    let done = carry(1, false);
+    assert_eq!((&done["id"], &done["kids"]), (&id(1).into(), &2.into()));
+    assert_eq!(shape(&talks(&projects(&there)[0])), "主< 乙<主 甲<主 甲一<甲");
+    // 甲改过的那个文件也能撤回
+    let changes = projects(&there)[0].join("changes").join(id(2));
+    let noted = json(std::fs::read(changes.join("index.json")).unwrap());
+    assert_eq!(noted["files"].as_array().unwrap().len(), 1, "{noted}");
+    assert_eq!(std::fs::read_to_string(changes.join("blobs").join(noted["files"][0]["blob"].to_string())).unwrap(), "旧");
+    let found = carry(1, true);
+    assert_eq!((&found["state"], &found["kids"]["fresh"], &found["need"]), (&"same".into(), &0.into(), &json!([])));
+    // 只有甲一又聊了几句：主会话一样，也接上
+    let mut more = talk(4, 2, "甲一", "三");
+    more["history"].as_array_mut().unwrap().push(json!({ "role": "user", "content": "又说" }));
+    assert_eq!(put(&here, &work, more, vec![])["state"], "more");
+    assert_eq!((carry(1, true)["kids"]["fresh"].clone(), carry(1, false)["kids"].clone()), (1.into(), 1.into()));
+    let there_now = talks(&projects(&there)[0]);
+    assert!(there_now.iter().any(|one| one.0 == "甲一" && one.3.contains("又说")) && there_now.len() == 4);
+
+    // 同一台的另一个目录：都换了编号，还是那个样子；再带一次不多出来
+    let twin = here.join("另一份");
+    for _ in 0..2 {
+        let out = edith(&here, &["--give", work.to_str().unwrap(), &id(1)], b"");
+        edith(&here, &["--take", twin.to_str().unwrap()], &out);
+    }
+    let other = projects(&here).into_iter().find(|project| talks(project).len() == 4).unwrap();
+    let all = talks(&other);
+    assert_eq!(shape(&all), "主< 乙<主 甲<主 甲一<甲");
+    let new = |title: &str| all.iter().find(|one| one.0 == title).unwrap().clone();
+    assert_ne!(new("甲").2, id(2));
+    assert!(new("主").3.contains(&format!("「甲」（{}）", &new("甲").2[..8])), "{}", new("主").3);
+}
+
 /// 改一条重发之前的那几支跟着会话走：那边还停在改之前的就换过去、不另存一段；来回带不多出来
 #[test]
 fn carries_the_other_branches() {
