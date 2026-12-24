@@ -2053,12 +2053,16 @@ fn a_family_stops_and_goes_together() {
     assert!(last.contains("没做完") && !last.contains("用户停下了它"), "{last}");
     let bottom = rows(&mut desk).iter().find(|row| row["title"] == "底下的").unwrap()["id"].as_str().unwrap().to_string();
 
+    // 置顶了的一段（和它下面的）单独列着：不跟着删
+    let kept = start(&mut desk, Some(&kid));
+    let below_kept = start(&mut desk, Some(&kept));
+    desk.ask("sessions.pin", json!({ "id": kept })).unwrap();
     desk.ask("sense", json!({ "session": deep, "text": "慢", "kind": "user" })).unwrap();
     let gone = desk.ask("sessions.remove", json!({ "id": top, "kids": true })).unwrap();
     assert_eq!(gone, json!({ "removed": true, "kids": [kid, deep, bottom] }));
     std::thread::sleep(Duration::from_millis(400));
-    let left: Vec<Value> = rows(&mut desk).into_iter().map(|row| row["id"].clone()).collect();
-    assert_eq!(left, [json!(other)], "停下的那轮又存了回来");
+    let left: Vec<String> = rows(&mut desk).into_iter().map(|row| row["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(sorted(left), sorted(vec![other, kept, below_kept]), "停下的那轮又存了回来，或者置顶的也删了");
 }
 
 /// 工作流半路停：没轮到的那步也告诉界面停了（不然一直「等着」）；单独停没轮到的那步，马上算数、到时候不跑

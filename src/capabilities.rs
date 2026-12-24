@@ -869,8 +869,8 @@ impl Capability {
     }
 
     /// 参数里写着连下面的几段一起（kids）：是哪几段
-    fn kids(&self, id: &str, params: &Value) -> Vec<String> {
-        let mut kids = if params["kids"] == true { sessions::below(id) } else { Vec::new() };
+    fn kids(&self, id: &str, params: &Value, besides: &[String]) -> Vec<String> {
+        let mut kids = if params["kids"] == true { sessions::below(id, besides) } else { Vec::new() };
         kids.retain(|kid| self.owns(kid));
         kids
     }
@@ -1165,7 +1165,7 @@ impl Capability {
                 }
                 // kids：连下面的几段一起停。先停上面的：下面的回话送上来就只记下了
                 let mut stopping = mind::stop(&id);
-                for kid in self.kids(&id, params) {
+                for kid in self.kids(&id, params, &[]) {
                     stopping |= mind::stop(&kid);
                 }
                 Ok(json!({ "stopping": stopping }))
@@ -1235,8 +1235,8 @@ impl Capability {
                 let session =
                     Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 // 停下后等这一轮收完（它结束时会存档，删早了又被写回来）；不等派出去的子 Agent（停了，交回时会话已经没了）
-                // kids：下面的几段一起删，都停下了再删
-                let kids = self.kids(&session.id, params);
+                // kids：下面的几段一起删，都停下了再删。自己置顶了的在列表里单独放着，留下
+                let kids = self.kids(&session.id, params, &crate::desk::pinned());
                 let all = || std::iter::once(&session.id).chain(&kids);
                 for id in all() {
                     mind::stop(id);

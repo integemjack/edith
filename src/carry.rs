@@ -396,7 +396,7 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
     let within = cwd.starts_with(&workspace) && !cwd.starts_with(home::workspace_data());
     let root = if within || !cwd.is_dir() { workspace } else { cwd };
     let mut talks = vec![session];
-    talks.extend(crate::sessions::below(id).iter().filter_map(|id| Session::load(id)));
+    talks.extend(crate::sessions::below(id, &[]).iter().filter_map(|id| Session::load(id)));
     let (mut said, mut all) = (String::new(), Vec::new());
     let mut heads: Vec<Value> = talks.iter().map(|session| talk(session, &mut said, &mut all)).collect();
     let mut listed = project(&root);
@@ -734,14 +734,14 @@ impl Coming {
                     new.id = self.id;
                 }
                 (new.title, new.created, new.instructions) =
-                    (text(&head, "title").into(), text(&head, "created").into(), text(&head, "instructions").into());
+                    (text(head, "title").into(), text(head, "created").into(), text(head, "instructions").into());
                 // 上级没带来：记着是谁，带来了就排到它下面
-                (new.parent, new.born) = match (above, text(&head, "parent")) {
+                (new.parent, new.born) = match (above, text(head, "parent")) {
                     ("", "") => (String::new(), 0),
                     ("", parent) => (named(parent), head["born"].as_i64().unwrap_or(0)),
                     (above, _) => (above.to_string(), head["born"].as_i64().unwrap_or(0)),
                 };
-                new.cwd = Some(text(&head, "cwd"))
+                new.cwd = Some(text(head, "cwd"))
                     .filter(|cwd| Path::new(cwd).starts_with(to) && Path::new(cwd).is_dir())
                     .map_or_else(|| shown(to), str::to_string);
                 new.folds = head["folds"].as_object().cloned().unwrap_or_default();

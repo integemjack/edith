@@ -112,10 +112,10 @@ pub fn remove(id: &str) -> bool {
     removed
 }
 
-/// 它下面的几段会话：先上后下，同一层先开的在前
-pub fn below(id: &str) -> Vec<String> {
+/// 它下面的几段会话：先上后下，同一层先开的在前。besides 里的和它们下面的不算
+pub fn below(id: &str, besides: &[String]) -> Vec<String> {
     let mut all = list();
-    all.retain(|session| session.owner.is_empty() && !session.parent.is_empty());
+    all.retain(|session| session.owner.is_empty() && !session.parent.is_empty() && !besides.contains(&session.id.to_lowercase()));
     all.sort_by_key(|session| session.born);
     let (mut order, mut at) = (vec![id.to_string()], 0);
     while at < order.len() {
