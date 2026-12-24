@@ -163,7 +163,10 @@ class Handler(BaseHTTPRequestHandler):
             return chunk({"role": "assistant", "content": text}, "stop")
         if "你是 EDITH 派出的临时子 Agent" in system:
             # 子智能体：打回的改好；工作流的第二步把前一步的结果带上；别的照格式交回
-            if "派活测试，慢一点" in first_user and "sleep" not in everything:
+            if "子任务：再往下派" in last_user and not tools_since:
+                # 还往下派两个，等它们做完
+                events.append(call("delegate_task", {"tasks": [{"task": "孙任务甲", "name": "孙甲"}, {"task": "孙任务乙", "name": "孙乙"}]}))
+            elif "派活测试，慢一点" in first_user and "sleep" not in everything:
                 # 先干一会儿，好在这时候给它补一句
                 events.append(call("run_shell", {"command": "sleep 2"}))
             elif "工作流测试，慢一点" in first_user and "sleep" not in everything:
@@ -198,7 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             elif "交回结果" in last_user:
                 events.append(say("验收通过：" + ("改好的也收到了" if "按意见改好了" in last_user else "子任务做完了")))
             else:
-                events.append(call("delegate_task", {"task": "子任务：把这件事做完", "name": "小助手"}))
+                task = "子任务：再往下派" if "再往下派" in first_user else "子任务：把这件事做完"
+                events.append(call("delegate_task", {"task": task, "name": "小助手"}))
         elif "并联测试" in first_user:
             if "都交回了" in last_user:
                 events.append(say("验收通过：%d 个一起回来了" % last_user.count("交回结果")))

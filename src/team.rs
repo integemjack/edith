@@ -7,7 +7,7 @@
 //! - read_agent_log、message_agent、stop_agent：看运行记录、追加指示、停掉。
 //!
 //! 子 Agent 交回之前自己查一遍（checks.rs：没写结果、只说下一步、只交方案、写完没验证 → 原地打回），交给上级的结果后面附验收提示。
-//! 同时跑几个有上限（EDITH_MAX_AGENTS，默认 4），多的排队。子 Agent 只在这个进程里活着（打回要它原来的上下文）；
+//! 同时跑几个有上限（EDITH_MAX_AGENTS，默认 4），多的排队；等下级交回时不占位置。子 Agent 只在这个进程里活着（打回要它原来的上下文）；
 //! 给界面看的（Friday 的 Agent 树、卡片里的运行记录）另外推事件、存一份：`agent`（谁、谁派的、哪个调用派的、在做什么）、
 //! `agent.event`（它的每一块字、每个工具），状态一变就把运行记录存进 `<项目数据目录>/agents/<会话>/<id>.json`；`agents.list` 列在跑的。
 
@@ -126,6 +126,8 @@ struct Agent {
     kind: &'static str,
     started: Mutex<Option<String>>,
     finished: Mutex<Option<String>>,
+    /// 正在等几次往下派的（等的时候不占位置，见 Aside）
+    waits: Mutex<usize>,
     /// 调过几次工具、现在在做什么（{kind: generating / tool / queued, title}）
     steps: AtomicUsize,
     activity: Mutex<Value>,
@@ -246,6 +248,39 @@ impl Drop for Slot {
         let (count, freed) = &*SLOTS;
         *count.lock().unwrap() -= 1;
         freed.notify_all();
+    }
+}
+
+/// 子智能体等它往下派的那几个：这段时间把自己的位置让出来，等完了再占回来。
+/// 一直占着的话，上级们把位置占满了，下级永远轮不到，谁都等不完
+struct Aside(Arc<Agent>);
+
+impl Aside {
+    fn step(context: &Context) -> Option<Aside> {
+        let agent = AGENTS.lock().unwrap().get(&context.me.as_ref()?.id).cloned()?;
+        let mut waits = agent.waits.lock().unwrap();
+        // 一步里能同时派几次：头一次让，最后一次占回来
+        if *waits == 0 {
+            drop(Slot);
+        }
+        *waits += 1;
+        drop(waits);
+        Some(Aside(agent))
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let mut waits = self.0.waits.lock().unwrap();
+        *waits -= 1;
+        if *waits == 0 {
+            let cancel = self.0.cancel.lock().unwrap().clone();
+            match acquire(&cancel) {
+                Some(slot) => std::mem::forget(slot),
+                // 停下了：不排队，它马上就完，记上数就行
+                None => *SLOTS.0.lock().unwrap() += 1,
+            }
+        }
     }
 }
 
@@ -419,6 +454,7 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
         kind,
         started: Mutex::new(None),
         finished: Mutex::new(None),
+        waits: Mutex::new(0),
         steps: AtomicUsize::new(0),
         activity: Mutex::new(json!({ "kind": "queued" })),
         transcript: Mutex::new(Vec::new()),
@@ -902,6 +938,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                     ),
                 }
             } else {
+                let _aside = Aside::step(context);
                 Outcome { ok: true, text: work(&agent, prompt, cancel) }
             }
         }
@@ -935,6 +972,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                 }
             } else {
                 // 子智能体往下派的：一起跑，都做完一起返回
+                let _aside = Aside::step(context);
                 let handles: Vec<_> = agents
                     .iter()
                     .cloned()
@@ -985,6 +1023,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                     ok: true, text: format!("已打回「{}」，它在后台接着改；这一轮打回的都改完会一起送回来。", agent.name)
                 }
             } else {
+                let _aside = Aside::step(context);
                 Outcome { ok: true, text: work(&agent, prompt, cancel) }
             }
         }

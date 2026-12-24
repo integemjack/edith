@@ -98,6 +98,35 @@ fn delegated_work_comes_back_for_review() {
     assert!(!log.contains("x_edith"), "{log}");
 }
 
+/// 只有一个位置时，子智能体照样能往下派、等到结果：等的时候把自己的位置让出来
+#[test]
+fn waiting_for_your_own_helpers_does_not_hold_a_place() {
+    let (work, home) = scratch("nested");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut child = common::command(&home, model.port, &work, &["派活测试，再往下派"])
+        .env("EDITH_MAX_AGENTS", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let from = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if from.elapsed().as_secs() > 30 {
+            child.kill().unwrap();
+            panic!("一直没做完：{}", requests(&home).lines().count());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let (_, records) = agent_records(&home, &work);
+    let mut done: Vec<_> =
+        records.iter().map(|record| (record["depth"].as_u64(), record["state"].as_str(), record["name"].as_str())).collect();
+    done.sort();
+    assert_eq!(
+        done,
+        [(Some(1), Some("done"), Some("小助手")), (Some(2), Some("done"), Some("孙乙")), (Some(2), Some("done"), Some("孙甲"))]
+    );
+}
+
 #[test]
 fn ready_made_subagents_bring_role_and_tools() {
     let (work, home) = scratch("subagent-type");
