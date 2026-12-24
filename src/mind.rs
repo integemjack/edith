@@ -129,18 +129,7 @@ impl Origin {
 
 /// 同 Friday v2.92：交来的话后面附上发出时间（edith.now；代替 get_current_time，存进历史、重建时逐字一致）；子智能体交回的不附
 pub fn now_note() -> String {
-    let now = chrono::Local::now();
-    let weekday = crate::tools::weekday(&now);
-    prompts::text(
-        "edith.now",
-        &[(
-            "now".to_string(),
-            format!("{}年{}月{}日 {weekday} {}", now.format("%Y"), now.format("%-m"), now.format("%-d"), now.format("%H:%M")),
-        )]
-        .into_iter()
-        .collect(),
-        None,
-    )
+    prompts::text("edith.now", &[("now".to_string(), crate::clock::said())].into_iter().collect(), None)
 }
 
 fn stamped(origin: &Origin, text: String) -> String {

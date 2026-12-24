@@ -994,7 +994,7 @@ pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, St
     Ok(reply)
 }
 
-/// 目录里的一层（界面翻目录用）：`{path, items: [{name, dir, size}], more}`，目录在前、按名字（不分大小写、数字按大小）排。
+/// 目录里的一层（界面翻目录用）：`{path, items: [{name, dir, size, modified}], more}`，目录在前、按名字（不分大小写、数字按大小）排。
 /// 指到目录的链接算目录；最多列 LISTED 个，more 是没列的有几个
 pub fn list_dir(path: &str) -> Result<Value, String> {
     const LISTED: usize = 2000;
@@ -1003,19 +1003,24 @@ pub fn list_dir(path: &str) -> Result<Value, String> {
         std::io::ErrorKind::NotFound => "没有这个目录".to_string(),
         _ => format!("打不开：{error}"),
     })?;
-    let mut items: Vec<(bool, String, u64)> = entries
+    let mut items: Vec<(bool, String, u64, u64)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             // 断了的链接：照文件列
             let metadata = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()).ok()?;
-            Some((metadata.is_dir(), name, if metadata.is_file() { metadata.len() } else { 0 }))
+            let modified =
+                metadata.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as u64);
+            Some((metadata.is_dir(), name, if metadata.is_file() { metadata.len() } else { 0 }, modified))
         })
         .collect();
-    items.sort_by_cached_key(|(dir, name, _)| (!dir, in_order(name), name.clone()));
+    items.sort_by_cached_key(|(dir, name, ..)| (!dir, in_order(name), name.clone()));
     let more = items.len().saturating_sub(LISTED);
     items.truncate(LISTED);
-    let items: Vec<Value> = items.into_iter().map(|(dir, name, size)| json!({ "name": name, "dir": dir, "size": size })).collect();
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|(dir, name, size, modified)| json!({ "name": name, "dir": dir, "size": size, "modified": modified }))
+        .collect();
     Ok(json!({ "path": path, "items": items, "more": more }))
 }
 
@@ -1052,6 +1057,7 @@ mod tests {
         let names: Vec<&str> = got["items"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
         assert_eq!(names, [".git", "源码", ".env", "a.txt", "B2.txt", "b10.txt"]);
         assert_eq!((&got["items"][1]["dir"], &got["items"][5]["size"], &got["more"]), (&json!(true), &json!(2), &json!(0)));
+        assert!(got["items"][5]["modified"].as_u64().unwrap() > 1_600_000_000_000);
         assert!(list_dir(&root.join("没有").to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -99,7 +99,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   调进来时换回细分的，权限、批准、钩子、执行都按它；旧名照样能调，限定工具的列表里写合并名也认。edith-friday 的管理类动作在网关那边合
   （`create_tool` 同名就是改、`manage_tools`、`manage_providers`、`manage_commands`）。
 - **系统提示不放会变的东西**：时间、记忆条数这类每轮都变的不写进去，前缀每轮一样，服务商的提示词缓存、本地模型的
-  KV 缓存才接得上。时间附在交来的每段话、派给子智能体的任务后面（`edith.now`：「（发出时间：2026年10月29日 星期四 15:40）」，存进历史）。
+  KV 缓存才接得上。时间附在交来的每段话、派给子智能体的任务后面（`edith.now`：「（发出时间：2026年10月29日 星期四 15:40）」，存进历史）；用户那边和这台机器不在一个时区时写用户的，带上机器的（`clock.rs`）。
 
 ## 交付检查
 
@@ -263,6 +263,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 | `memory.json` | 记忆库 |
 | `.writing` | 锁：改上面这几份和 `friday.json`、`mcp.json` 的程序（各目录的大脑、网关）读、改、写时拿着它，不互相盖掉。这几份有读不懂的（手改漏了逗号）一律不改，说出来 |
 | `friday.json` | edith-friday 网关自己记的：置顶、草稿、每段会话选的档位、分出去的各支、最近一轮怎么结束的（edith.tools 的 docs/FRIDAY.md） |
+| `utc-offset` | 用户那边比 UTC 快几分钟：界面握手时报的，和这台机器一样就没有这个文件（[协议 §3.1](CAPABILITY-PROTOCOL.md#31-initializeedith--能力请求)） |
 | `trust.json` | 信任了哪些目录的项目 / 本地配置（按内容哈希） |
 | `capabilities.json`、`mcp.json` | 全局那层的能力、MCP 服务（[协议 §8](CAPABILITY-PROTOCOL.md#8-配置capabilitiesjson)、[§9](CAPABILITY-PROTOCOL.md#9-mcp-服务)） |
 | `projects/<工作目录的路径，不是字母数字的换成 ->-<路径哈希前 8 位>/` | 这个目录的数据：`sessions/<id>.jsonl` 会话（只追加，一行一条；同一个会话几个大脑接着写也不互相盖掉；记在 `#branch` 名下的是分出去的另一支）、`reads/<id>.json` 会话读过的文件（先读后改用）、`changes/<id>/` 会话改动的基线、`agents/<会话>/<id>.json` 子 Agent 的运行记录、`logs/<能力名>.log` 能力的日志 |

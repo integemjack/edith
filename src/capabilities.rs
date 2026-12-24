@@ -614,6 +614,9 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         listener: Mutex::new(None),
         listed: Mutex::new(HashMap::new()),
     });
+    if let Some(minutes) = reply["utcOffset"].as_i64().filter(|_| capability.full()) {
+        crate::clock::told(minutes);
+    }
     *current.lock().unwrap() = Arc::downgrade(&capability);
     // 事件：订了的类型、它自己 ask 的那几轮
     let weak = Arc::downgrade(&capability);

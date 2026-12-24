@@ -324,10 +324,7 @@ pub fn run(
         Err(error) => Outcome::failed(error.message()),
     };
     Some(match name {
-        "get_current_time" => {
-            let now = chrono::Local::now();
-            Outcome::ok(format!("{}（{}，UTC{}）", now.format("%Y-%m-%d %H:%M:%S"), weekday(&now), now.format("%:z")))
-        }
+        "get_current_time" => Outcome::ok(crate::clock::said()),
         "list_directory" => output(tool_files::list_directory(&path("path"), &working)),
         "read_file" => {
             let target = path("path");
@@ -662,12 +659,6 @@ fn kill_tree(child: &mut std::process::Child) {
         let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output();
     }
     let _ = child.kill();
-}
-
-/// 星期几（中文）
-pub fn weekday(time: &chrono::DateTime<chrono::Local>) -> &'static str {
-    use chrono::Datelike;
-    ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][time.weekday().num_days_from_monday() as usize]
 }
 
 /// 平台的说法（提示词里的平台参数）

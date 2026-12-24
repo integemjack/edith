@@ -426,7 +426,7 @@ fn list(arguments: &Map<String, Value>, context: &Context) -> String {
         if words.iter().all(|word| title.contains(word)) {
             let own = if session.id == context.session { "（就是这段）" } else { "" };
             let when = chrono::DateTime::parse_from_rfc3339(&session.updated)
-                .map(|at| at.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                .map(|at| friday_core::clock::local(at).format("%m-%d %H:%M").to_string())
                 .unwrap_or_default();
             let title = if session.title.is_empty() { "没标题" } else { &session.title };
             lines.push(format!("{}- {}「{title}」{own} · {} · {when}", "  ".repeat(depth), short(&session.id), state(&session.id)));

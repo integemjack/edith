@@ -132,6 +132,7 @@ EDITH                                  能力
 | `endpoints` | 否 | 它对外开的入口：`[{kind, url}]`（比如 `{"kind": "websocket", "url": "ws://127.0.0.1:52731"}`），EDITH 登记进 `instances/`，`edith instances` 列得出来 |
 | `models` | 否 | 它能给出真地址的模型网址前缀（如 `["power://"]`）：`config.json` 里 `baseURL` 是这个开头的模型，每段请求前问它 `model.endpoint`（[§6.6](#66-modelendpoint请求)）。只认全权的连接 |
 | `hooks` | 否 | 要它管的钩子时机：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`，到时候问它 `hook`（[§6.7](#67-hook请求)）。只认全权的连接 |
+| `utcOffset` | 否 | 用户那边比 UTC 快几分钟（界面报的，比如北京 480）。和这台机器不一样时记进 `~/.edith/utc-offset`：告诉模型的现在几点、额度几点恢复、定时任务的钟点、免打扰时段都照它；命令、日志还是机器的时区。最后连上的说了算。只认全权的连接 |
 | `resident` | 否 | `true`：常驻、一直连着的（edith-friday 常驻的那份）：不算有人连着，`edith run --linger` 照样闲够了就退 |
 
 模型的系统提示里会列出每个能力：名字、标题、有哪些动作、会主动传来什么。
@@ -262,7 +263,7 @@ EDITH                                  能力
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活时也能改 |
 | `files.put` | `{id, name, offset?, data}` | `{path}`：传一个文件到大脑这台（`~/.edith/uploads/<id>/<name>`），`data` 是 base64，一块最多 1 MB，大的按 `offset` 接着传。传好的路径给 `sense` 的 `images`，或写在话里 |
 | `files.get` | `{path, offset?, limit?}` | `{size, data}`：读大脑这台的一个文件，`data` 是 base64，一块最多 1 MB，给了 `limit` 就最多给这么多字节：线路慢时要小一点，别的消息少等（界面显示对话里的图用） |
-| `files.list` | `{path}` | `{path, items: [{name, dir, size}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；最多 2000 个，`more` 是没列的有几个 |
+| `files.list` | `{path}` | `{path, items: [{name, dir, size, modified}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；`modified` 是什么时候改的（毫秒）；最多 2000 个，`more` 是没列的有几个 |
 | `space.list` | — | `{path, free?, items: [{id, bytes, spare}]}`：EDITH 的数据目录里各样东西占多少、能清掉多少。id：`talks`（对话和它们的改动记录）、`uploads`（传上来的图和附件）、`logs`、`trash`（删掉的技能、子智能体）、`powers`（本地能力、下载的工具）、`rest`；`free` 是那个盘还剩多少（Windows 不报） |
 | `space.clear` | `{id}` | `{freed}`：清掉没用的。只有 `uploads`（7 天前传的、对话和设置里都没提到的）、`logs`（7 天没再写的）、`trash`（全部）能清 |
 | `tools.switch` | `{name, on}` | 关掉 / 打开一个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |

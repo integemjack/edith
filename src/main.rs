@@ -42,6 +42,7 @@ mod carry;
 mod changes;
 mod charset;
 mod checks;
+mod clock;
 mod commands;
 mod deferred;
 mod defs;
@@ -262,6 +263,7 @@ fn main() {
         eprintln!("edith：{message}");
         std::process::exit(1);
     }
+    clock::load();
     if let Some(done) = pack::command(&arguments).or_else(|| carry::command(&arguments)) {
         return exit_on(done);
     }

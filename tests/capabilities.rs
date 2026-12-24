@@ -877,6 +877,11 @@ impl Desk {
     }
 
     fn attach_with(home: &Path, port: u16, work: &Path, change: impl FnOnce(&mut std::process::Command)) -> Desk {
+        Desk::attach_saying(home, port, work, change, json!({}))
+    }
+
+    /// more：握手的回话里另外带的
+    fn attach_saying(home: &Path, port: u16, work: &Path, change: impl FnOnce(&mut std::process::Command), more: Value) -> Desk {
         use std::io::{BufRead, BufReader};
         let mut command = command(home, port, work, &["--stdio", "--linger", "2", "attach", work.to_str().unwrap()]);
         change(&mut command);
@@ -898,7 +903,8 @@ impl Desk {
         });
         let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
-        let answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
+        let mut answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
+        answer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
         desk.until("握完手", |message| message["method"] == "initialized");
         desk
@@ -942,6 +948,42 @@ impl Desk {
         };
         event["params"]["data"].clone()
     }
+}
+
+/// 用户那边和这台机器不在一个时区（连着远程的 UTC 服务器）：告诉模型的是用户的钟点，下次没人说也记得；一样了就不用记
+#[test]
+fn clocks_follow_the_person_not_the_machine() {
+    let (work, home) = scratch("clock");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e8a";
+    let noted = home.join("utc-offset");
+    // 尼泊尔：哪台机器都不会碰巧一样
+    let zone = chrono::FixedOffset::east_opt(345 * 60).unwrap();
+    let clock = || chrono::Utc::now().with_timezone(&zone).format("%Y年%-m月%-d日 | %H:").to_string();
+    let last = || requests(&home).last().unwrap()["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    let told = |clock: &str| {
+        let said = last();
+        assert!(clock.split('|').all(|part| said.contains(part)) && said.contains("，用户那边的时间；这台机器是"), "{clock} {said}");
+    };
+    let before = clock();
+    let mut desk = Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "utcOffset": 345 }));
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "只聊天");
+    told(&before);
+    assert_eq!(std::fs::read_to_string(&noted).unwrap().trim(), "345");
+    drop(desk);
+    // 大脑闲够了退掉，再起来的没人说过
+    std::thread::sleep(Duration::from_secs(3));
+    let before = clock();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.say(id, "只聊天");
+    told(&before);
+    drop(desk);
+    let here = chrono::Local::now().offset().local_minus_utc() / 60;
+    let mut desk = Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "utcOffset": here }));
+    desk.say(id, "只聊天");
+    assert!(!last().contains("用户那边"), "一样的不多说：{}", last());
+    assert!(!noted.exists());
 }
 
 /// 模型什么也不回：再问两次，还是空的就说出来，历史里不留空话；一直做一模一样的一步：先拦下，再停下
