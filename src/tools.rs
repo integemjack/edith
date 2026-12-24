@@ -381,10 +381,15 @@ struct Spool {
     head: Vec<u8>,
     tail: Vec<u8>,
     dropped: u64,
+    /// 结果已经交了：再来的不留
+    closed: bool,
 }
 
 impl Spool {
     fn push(&mut self, data: &[u8]) {
+        if self.closed {
+            return;
+        }
         let (first, rest) = data.split_at(data.len().min(SPOOL - self.head.len()));
         self.head.extend_from_slice(first);
         self.tail.extend_from_slice(rest);
@@ -425,6 +430,14 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
     let timeout = Duration::from_secs(shell_rules::timeout_seconds(timeout) as u64);
     let mut process = shell_command(command);
     process.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("EDITH", "1");
+    // 没有人坐在终端前面：要编辑器的（git commit 不带说明、rebase -i）、要翻页的、要在终端里问密码的马上报错或直接打出来，不干等。
+    // 命令里自己写了的（EDITOR=… git …、-c core.editor）照它的
+    for (name, value) in [("GIT_TERMINAL_PROMPT", "0"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")] {
+        process.env(name, value);
+    }
+    for name in ["EDITOR", "VISUAL"] {
+        process.env(name, NO_EDITOR);
+    }
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -466,27 +479,62 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
         }));
     }
     let started = Instant::now();
+    // 为什么没有退出码
+    let mut why = String::new();
     let code = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.code().map(i64::from),
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                    why = format!("（被信号 {signal} 结束了）");
+                }
+                break status.code().map(i64::from);
+            }
             Ok(None) => {}
             Err(_) => break None,
         }
-        if started.elapsed() >= timeout || cancel.load(Ordering::Relaxed) {
+        let stopped = cancel.load(Ordering::Relaxed);
+        if stopped || started.elapsed() >= timeout {
+            why = if stopped {
+                "（用户停下了）".into()
+            } else {
+                let longer = if timeout.as_secs() < 600 { "要更久就把 timeout_seconds 调大（最多 600），" } else { "" };
+                format!("（跑了 {} 秒还没完，已经结束它。{longer}一直开着的用 run_in_terminal）", timeout.as_secs())
+            };
             kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(30));
     };
-    for reader in readers {
-        let _ = reader.join();
+    // 命令自己完了，它放到后台的（`服务 &`）可能还占着输出，等它放手就没有头了：再收一小会儿就走。
+    // 读的线程留着接着读（读了就扔）：不读的话后台那个写满了会卡住，关掉的话它一写就死
+    let settled = Instant::now();
+    while readers.iter().any(|reader| !reader.is_finished())
+        && settled.elapsed() < Duration::from_millis(500)
+        && !cancel.load(Ordering::Relaxed)
+    {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let text = output.lock().unwrap().text();
+    let left = readers.iter().any(|reader| !reader.is_finished());
+    let text = {
+        let mut output = output.lock().unwrap();
+        output.closed = true;
+        output.text()
+    };
     let mut result = shell_rules::result(code, &text);
+    if !why.is_empty() {
+        result = result.replacen("（超时或被终止）", &why, 1);
+    }
+    if left && code.is_some() {
+        result.push_str("\n（它放到后台的还在跑，后面的输出这里看不到：要看输出、要能停，用 run_in_terminal 开）");
+    }
     result.push_str(&shell_rules::hint(command, "edith"));
     Outcome { ok: code == Some(0), text: result }
 }
+
+/// 当编辑器用的：说一声就失败（git 会接着说提交没做成）
+const NO_EDITOR: &str = "sh -c 'echo 这里开不了编辑器：提交说明用 -m 写在命令里，不改说明就加 -c core.editor=true >&2; exit 1'";
 
 fn shell_command(command: &str) -> Command {
     if cfg!(windows) {
@@ -538,6 +586,27 @@ pub fn shell_title() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 放到后台的不拖住：命令自己完了就回来，后台那个照样活着；没人坐在终端前面，编辑器马上失败
+    #[cfg(unix)]
+    #[test]
+    fn a_background_child_does_not_hold_the_command() {
+        let root = std::env::temp_dir().join(format!("edith-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let shell = |command: &str, seconds: i64| run_shell(command, Some(seconds), &root, &AtomicBool::new(false));
+        let started = Instant::now();
+        let done = shell("(sleep 1.5; echo 晚了; echo 活着 > 活着) & echo 起来了", 30);
+        assert!(done.ok && done.text.contains("起来了") && done.text.contains("放到后台的还在跑"), "{}", done.text);
+        assert!(started.elapsed() < Duration::from_millis(1400), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(1800));
+        assert!(root.join("活着").exists(), "没人读它的输出，它也不该死");
+        let done = shell("echo 开头; sleep 30", 1);
+        assert!(!done.ok && done.text.contains("跑了 1 秒还没完") && done.text.contains("开头"), "{}", done.text);
+        let done = shell("$EDITOR x", 30);
+        assert!(!done.ok || done.text.contains("开不了编辑器"), "{}", done.text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn nothing_is_done_when_the_directory_is_gone() {
