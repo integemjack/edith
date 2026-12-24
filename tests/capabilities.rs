@@ -1968,6 +1968,17 @@ fn other_tools_can_be_imported() {
         command.env("HERMES_HOME", theirs.join(".hermes"));
     });
     let found = desk.ask("import.list", json!({})).unwrap()["items"].clone();
+    // 自己找的那次：链到桌面的不碰（Mac），人点的照列
+    #[cfg(target_os = "macos")]
+    {
+        put("Desktop/站/z.md", "---\ntype: user\n---\n桌面上的");
+        std::fs::create_dir_all(theirs.join(".claude/projects/-desk")).unwrap();
+        std::os::unix::fs::symlink(theirs.join("Desktop/站"), theirs.join(".claude/projects/-desk/memory")).unwrap();
+        let count =
+            |desk: &mut Desk, quiet: bool| desk.ask("import.list", json!({ "quiet": quiet })).unwrap()["items"].as_array().unwrap().len();
+        assert_eq!((count(&mut desk, true), count(&mut desk, false)), (8, 9));
+        std::fs::remove_file(theirs.join(".claude/projects/-desk/memory")).unwrap();
+    }
     let found = found.as_array().unwrap();
     let of = |from: &str, kind: &str| found.iter().filter(|item| item["from"] == from && item["kind"] == kind).count();
     assert_eq!((of("Claude Code", "memory"), of("Claude Code", "mcp")), (3, 1), "{found:#?}");

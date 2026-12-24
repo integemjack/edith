@@ -552,7 +552,7 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
             book.change(id, words, params["pinned"].as_bool()).map(done)
         }
         "memory.remove" => book.remove(need("id")?).map(done),
-        "import.list" => Ok(crate::import::list()),
+        "import.list" => Ok(crate::import::list(params["quiet"] == true)),
         "import.take" => crate::import::take(params),
         other => Err(format!("没有这个方法：{other}")),
     }

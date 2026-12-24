@@ -7,8 +7,9 @@
 //!
 //! 只列这里还没有的，同名的不盖。记忆里认出来的密钥不带值；MCP 服务的 env、请求头原样写进 mcp.json（只有自己能读），列的时候不给出来。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use sha2::Digest;
@@ -66,13 +67,50 @@ pub fn memory_key(text: &str, project: &str) -> String {
     format!("memory|{letters}|{project}")
 }
 
+thread_local! {
+    /// 自己找的那次（不是人点的）：不碰 Mac 上要用户允许才读得了的文件夹，免得凭空弹出系统的询问
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 桌面、文稿、下载、iCloud 里的，或者链到那里的（Claude Code 的 memory 文件夹可以是个链接）：照链接写的认，不去碰它
+fn guarded(path: &Path) -> bool {
+    fn within(path: &Path, home: &Path, depth: usize) -> bool {
+        if ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].iter().any(|dir| path.starts_with(home.join(dir))) {
+            return true;
+        }
+        let mut at = PathBuf::new();
+        for part in path.components() {
+            if part == Component::ParentDir {
+                at.pop();
+                continue;
+            }
+            at.push(part);
+            if depth > 0
+                && let Ok(to) = std::fs::read_link(&at)
+            {
+                let to = at.parent().unwrap_or(Path::new("/")).join(to);
+                let rest = path.strip_prefix(&at).unwrap_or(Path::new(""));
+                return within(&if rest.as_os_str().is_empty() { to } else { to.join(rest) }, home, depth - 1);
+            }
+        }
+        false
+    }
+    cfg!(target_os = "macos") && QUIET.get() && within(path, &home::user_home(), 8)
+}
+
 fn read(path: &Path) -> String {
+    if guarded(path) {
+        return String::new();
+    }
     std::fs::read_to_string(path).unwrap_or_default().trim_start_matches('\u{feff}').replace("\r\n", "\n")
 }
 
 /// 文件夹里的东西，按名字排；点开头的不要
 pub fn children(dir: &Path) -> Vec<PathBuf> {
     let hidden = |path: &PathBuf| path.file_name().is_none_or(|name| name.to_string_lossy().starts_with('.'));
+    if guarded(dir) {
+        return Vec::new();
+    }
     let mut all: Vec<PathBuf> =
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|p| !hidden(p)).collect();
     all.sort();
@@ -171,7 +209,9 @@ impl Found {
     fn skills(&mut self, from: &'static str, dir: &Path, depth: usize, skip: &HashSet<String>) {
         for folder in children(dir) {
             let file = folder.join("SKILL.md");
-            if file.is_file() {
+            if guarded(&folder) {
+                continue;
+            } else if file.is_file() {
                 let name = file_name(&folder);
                 if !skip.contains(&name.to_lowercase()) {
                     let (header, _) = split_header(&read(&file));
@@ -323,13 +363,17 @@ fn scan() -> Vec<Item> {
     found.0
 }
 
-pub fn list() -> Value {
+/// quiet：自己找的那次（见 QUIET）
+pub fn list(quiet: bool) -> Value {
+    QUIET.set(quiet);
+    let all = scan();
+    QUIET.set(false);
     let one = |item: &Item| {
         let project = if let What::Memory { project, .. } = &item.what { project.as_str() } else { "" };
         json!({ "id": item.id(), "from": item.from, "kind": item.kind(), "name": item.name, "text": item.text, "project": project,
             "file": item.path.display().to_string() })
     };
-    json!({ "items": scan().iter().map(one).collect::<Vec<_>>() })
+    json!({ "items": all.iter().map(one).collect::<Vec<_>>() })
 }
 
 /// 拷进来：`{ids}` → `{memory, mcp, skill（各几个）, failed: [没成的，为什么]}`
@@ -408,6 +452,26 @@ mod tests {
             entries(text),
             ["开头一段\n接着", "提交：用中文\n  - 一行说清", "提交：不加署名", "提交：```\ncargo test\n```", "提交：先测\n嗯"]
         );
+    }
+
+    /// 自己找的时候不碰桌面、文稿里的，链过去的也不碰；人点的照读
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quiet_look_stays_out_of_guarded_folders() {
+        let home = home::user_home();
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("edith-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("own")).unwrap();
+        // 指着的那头不存在也认得出来：只看链接写的是哪
+        std::os::unix::fs::symlink(home.join("Desktop/没有这个/memory"), dir.join("linked")).unwrap();
+        std::os::unix::fs::symlink("linked", dir.join("twice")).unwrap();
+        let of = |name: &str| guarded(&dir.join(name));
+        assert!(!of("linked/x.md"));
+        QUIET.set(true);
+        assert_eq!([of("own/x.md"), of("linked"), of("linked/x.md"), of("twice/x.md")], [false, true, true, true]);
+        assert!(guarded(&home.join("Documents/a")) && !guarded(&home.join(".claude/CLAUDE.md")));
+        QUIET.set(false);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
