@@ -192,12 +192,14 @@ fn install_from(index: &Value, name: &str) -> Result<String, String> {
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
     let archive = staging.join(&file);
     std::fs::write(&archive, &bytes).map_err(|error| error.to_string())?;
-    extract(&archive, &staging)?;
     let program = staging.join(executable(name));
-    if !program.is_file() {
+    let unpacked = extract(&archive, &staging)
+        .map_err(|why| format!("解不开 {file}：{why}"))
+        .and_then(|()| if program.is_file() { Ok(()) } else { Err(format!("{file} 里没有 {}", executable(name))) });
+    if unpacked.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("{file} 里没有 {}", executable(name)));
     }
+    unpacked?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -223,15 +225,17 @@ fn install_from(index: &Value, name: &str) -> Result<String, String> {
 
 /// tar.gz / zip 都交给系统的 tar（macOS、Linux 自带；Windows 10 起的 tar.exe 也认 zip）
 fn extract(archive: &Path, into: &Path) -> Result<(), String> {
-    let output = std::process::Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .output()
-        .map_err(|error| format!("跑不了 tar：{error}"))?;
+    let mut tar = std::process::Command::new("tar");
+    if cfg!(windows) {
+        // 它的 tar 打不开系统语言写不出的路径（英文系统上的中文用户名）：到里面去解，包从标准输入给
+        let archive = std::fs::File::open(archive).map_err(|error| error.to_string())?;
+        tar.args(["-xf", "-"]).current_dir(into).stdin(archive);
+    } else {
+        tar.arg("-xf").arg(archive).arg("-C").arg(into);
+    }
+    let output = tar.output().map_err(|error| format!("跑不了 tar：{error}"))?;
     if !output.status.success() {
-        return Err(format!("解不开 {}：{}", archive.display(), String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     Ok(())
 }
@@ -273,4 +277,24 @@ pub fn list() -> Result<Vec<(String, String, String, String)>, String> {
         return Err(error);
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 装在中文目录里（Windows 自带的 tar 认不得系统语言以外的字）
+    #[test]
+    fn unpacks_into_any_folder() {
+        let root = std::env::temp_dir().join(format!("edith-解包-{}", std::process::id()));
+        let into = root.join("家");
+        std::fs::create_dir_all(&into).unwrap();
+        std::fs::write(root.join("a.txt"), "在").unwrap();
+        let made = std::process::Command::new("tar").args(["-czf", "p.tar.gz", "a.txt"]).current_dir(&root).status();
+        assert!(made.unwrap().success());
+        std::fs::rename(root.join("p.tar.gz"), root.join("包.tar.gz")).unwrap();
+        extract(&root.join("包.tar.gz"), &into).unwrap();
+        assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -364,7 +364,11 @@ pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path) -> Optio
         }
         "run_shell" => {
             let command = text(arguments, "command");
-            Some(need(command.clone(), format!("跑命令：{}（在 {}）", clip(&command, 300), cwd.display()), format!("run_shell({command})")))
+            Some(need(
+                command.clone(),
+                format!("跑命令：{}（在 {}）", clip(&command, 300), crate::tools::strip_verbatim(cwd).display()),
+                format!("run_shell({command})"),
+            ))
         }
         "fetch_url" => {
             let url = text(arguments, "url");

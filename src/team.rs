@@ -434,16 +434,16 @@ fn meta(agent: &Agent) -> Value {
     })
 }
 
-/// 状态变了：推 agent 事件、存运行记录（界面重新打开时读）
+/// 状态变了：存运行记录（界面重新打开时读）、推 agent 事件。先存：说了做完的，这就没了也查得到
 fn publish(agent: &Agent) {
     let turn = agent.turn.lock().unwrap().clone();
     let data = meta(agent);
-    mind::emit(&agent.session, &turn, "agent", data.clone());
-    let mut stored = data;
+    let mut stored = data.clone();
     stored["transcript"] = Value::Array(agent.transcript.lock().unwrap().clone());
     let dir = home::project_dir().join("agents").join(&agent.session);
     let _ = std::fs::create_dir_all(&dir);
     let _ = home::write_json(&dir.join(format!("{}.json", agent.id)), &stored);
+    mind::emit(&agent.session, &turn, "agent", data);
 }
 
 /// 它干活时的一步：记进运行记录、推 agent.event；开始 / 用完一个工具时状态也推一下

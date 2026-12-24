@@ -1231,6 +1231,10 @@ fn a_change_in_one_client_reaches_the_other() {
     one.ask("sessions.prefs", json!({ "id": id })).unwrap();
     one.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
     told(&mut two, "prefs");
+    let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    let idle = |desk: &mut Desk| assert!(wait_until(10, || row(desk)["working"] != true), "一直在干活");
+    // 上一轮说完了还要收尾：这时发的会先排一下，多说一次变了
+    idle(&mut one);
     // 干活时：排一句、拿掉、改名（做完还是新名字）
     one.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
     let queued = one.ask("sense", json!({ "text": "排着的", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
@@ -1252,11 +1256,7 @@ fn a_change_in_one_client_reaches_the_other() {
     if !two.events.iter().any(halted) {
         two.until("停下", halted);
     }
-    let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
-    let until = Instant::now() + Duration::from_secs(10);
-    while row(&mut two)["working"] == true && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    idle(&mut two);
     assert_eq!(row(&mut two)["title"], "干活时改的");
     // 另一边改，这边也知道；没经过大脑改的（网关直接写了文件）也能来说一声
     two.ask("sessions.branch", json!({ "id": id, "at": 0 })).unwrap();
