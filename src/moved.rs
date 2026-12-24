@@ -135,8 +135,54 @@ fn merge(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 路径在 from 里面的换到 to 里面
+/// 路径在 from 里面的换到 to 里面。同一个地方有几种写法（Windows 的 `\\?\` 和短名、macOS 的 /tmp）：照字面对不上的，按真正的位置再对一次
 pub fn within(path: &str, from: &str, to: &str) -> Option<String> {
-    let rest = path.strip_prefix(from)?;
-    (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| format!("{to}{rest}"))
+    let inside = |path: &str, from: &str| {
+        let rest = path.strip_prefix(from)?;
+        (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| rest.to_string())
+    };
+    let rest = inside(plain(path), plain(from)).or_else(|| {
+        let rest = inside(&real(path)?, &real(from)?)?;
+        Some(if path.contains('\\') { rest.replace('/', "\\") } else { rest })
+    })?;
+    Some(format!("{}{rest}", if plain(path) == path { plain(to) } else { to }))
+}
+
+/// 去掉 Windows 的 `\\?\`（斜杠写法的是 `//?/`）
+fn plain(path: &str) -> &str {
+    [r"\\?\", "//?/"].iter().find_map(|mark| path.strip_prefix(mark)).filter(|rest| !rest.starts_with("UNC")).unwrap_or(path)
+}
+
+/// 真正的位置，写成斜杠的：没了的那几层照抄，还在的那层以上按系统说的
+fn real(path: &str) -> Option<String> {
+    let path = Path::new(plain(path));
+    let have = path.ancestors().find(|at| at.is_absolute() && at.exists())?;
+    let real = std::fs::canonicalize(have).ok()?.join(path.strip_prefix(have).ok()?);
+    Some(plain(&tools::slash_path(&real)).trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_place_has_several_spellings() {
+        let moved = |path: &str| within(path, r"\\?\C:\x\旧的", r"\\?\C:\x\新的");
+        assert_eq!(moved(r"C:\x\旧的\a").as_deref(), Some(r"C:\x\新的\a"));
+        assert_eq!(moved(r"\\?\C:\x\旧的").as_deref(), Some(r"\\?\C:\x\新的"));
+        assert_eq!(moved(r"C:\x\旧的2"), None);
+        assert_eq!(within("C:/x/旧的/a", "//?/C:/x/旧的", "//?/C:/x/新的").as_deref(), Some("C:/x/新的/a"));
+        #[cfg(unix)]
+        {
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("edith-moved-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("真的")).unwrap();
+            std::os::unix::fs::symlink(base.join("真的"), base.join("别名")).unwrap();
+            let at = |tail: &str| base.join(tail).to_string_lossy().into_owned();
+            assert_eq!(within(&at("别名/旧的/a"), &at("真的/旧的"), &at("真的/新的")), Some(at("真的/新的/a")));
+            assert_eq!(within(&at("别名/旧的"), &at("真的/旧的"), &at("真的/新的")), Some(at("真的/新的")));
+            assert_eq!(within(&at("别的/旧的"), &at("真的/旧的"), &at("真的/新的")), None);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
 }

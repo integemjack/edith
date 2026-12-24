@@ -863,12 +863,42 @@ fn sessions_fork_truncate_and_copy() {
 }
 
 /// 桌面客户端那一头：`edith --stdio attach 目录`，发一条、等它的回话
+/// 等得最久：命令在 GitHub 的 Windows 机器上（32 位、arm64）光起一个 PowerShell 就要十几秒
+const SLOW: Duration = Duration::from_secs(90);
+
 struct Desk {
     _child: Running,
     writer: std::process::ChildStdin,
     messages: std::sync::mpsc::Receiver<Value>,
     events: Vec<Value>,
     next: i64,
+    /// 来回说了什么、什么时候（毫秒）：没过的时候打出来看卡在哪
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    began: Instant,
+    /// 它写到标准错误的
+    said: std::path::PathBuf,
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let (log, said) = (self.log.lock().unwrap(), std::fs::read_to_string(&self.said).unwrap_or_default());
+            eprintln!("---- 和大脑的来回（最后 80 条）\n{}\n---- 它自己说的\n{said}", log[log.len().saturating_sub(80)..].join("\n"));
+        }
+    }
+}
+
+fn note(log: &std::sync::Mutex<Vec<String>>, began: Instant, way: &str, message: &Value) {
+    let text: String = message.to_string().chars().take(300).collect();
+    let mut log = log.lock().unwrap();
+    // 反复问同一句的只留最近一次：不然全是它
+    if let Some(method) = message["method"].as_str().filter(|_| way == ">") {
+        let asked = |line: &String| line.contains(" > ") && line.contains(&format!("\"{method}\""));
+        if let Some(at) = log.len().checked_sub(2).filter(|at| asked(&log[*at])) {
+            log.truncate(at);
+        }
+    }
+    log.push(format!("{:>7} {way} {text}", began.elapsed().as_millis()));
 }
 
 impl Desk {
@@ -888,20 +918,24 @@ impl Desk {
         let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::options().create(true).append(true).open(home.join("said.txt")).unwrap())
             .spawn()
             .unwrap();
         let (writer, reader) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let (sender, messages) = std::sync::mpsc::channel();
+        let (log, began) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), Instant::now());
+        let heard = log.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
                 let Ok(message) = serde_json::from_str(&line) else { continue };
+                note(&heard, began, "<", &message);
                 if sender.send(message).is_err() {
                     break;
                 }
             }
         });
-        let mut desk = Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1 };
+        let mut desk =
+            Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1, log, began, said: home.join("said.txt") };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
         let mut answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
         answer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -911,6 +945,7 @@ impl Desk {
     }
 
     fn write(&mut self, message: Value) {
+        note(&self.log, self.began, ">", &message);
         writeln!(self.writer, "{message}").unwrap();
         self.writer.flush().unwrap();
     }
@@ -918,7 +953,7 @@ impl Desk {
     /// 等到想要的那条。大脑自己起不来的时限是 30 秒：多等一会儿，好让它把原因说出来
     fn until(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         loop {
-            let message = match self.messages.recv_timeout(Duration::from_secs(90)) {
+            let message = match self.messages.recv_timeout(SLOW) {
                 Ok(message) => message,
                 Err(error) => panic!("等不到大脑{what}（{error}）；之前说的：{:?}", self.events),
             };
@@ -1070,6 +1105,12 @@ fn undoing_one_session_leaves_the_rest() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n6\n7\n8\n九\n");
 }
 
+/// 换个名字：Windows 上有程序在里面时换不了，等它退
+fn moved(from: &Path, to: &Path) {
+    let done = wait_until(if cfg!(windows) { 20 } else { 0 }, || std::fs::rename(from, to).is_ok());
+    assert!(done || std::fs::rename(from, to).is_ok(), "{} 换不了名字", from.display());
+}
+
 /// 项目目录改了名：会话、只对这个项目的记忆、改动的基线跟到新目录；挪到别的盘上（认不准）的问一句再接
 #[test]
 fn sessions_follow_a_renamed_directory() {
@@ -1094,7 +1135,7 @@ fn sessions_follow_a_renamed_directory() {
     std::fs::File::options().append(true).open(&archive).unwrap().set_modified(long_ago).unwrap();
 
     let new = work.join("新的");
-    std::fs::rename(&old, &new).unwrap();
+    moved(&old, &new);
     std::fs::write(new.join("a.txt"), "x\n").unwrap();
     let mut desk = Desk::attach(&home, model.port, &new);
     let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
@@ -1109,28 +1150,30 @@ fn sessions_follow_a_renamed_directory() {
     desk.say(id, "只聊天");
     drop(desk);
 
-    // 那边还在干活时改名：先不接，停了再开就接过来
-    let mut busy = Desk::attach(&home, model.port, &new);
-    busy.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
-    busy.until("写起来", |message| message["params"]["type"] == "text");
-    let newer = work.join("更新的");
-    std::fs::rename(&new, &newer).unwrap();
-    let mut desk = Desk::attach(&home, model.port, &newer);
-    assert_eq!(desk.ask("sessions.list", json!({})).unwrap(), json!([]));
-    busy.ask("sessions.stop", json!({ "id": id })).unwrap();
-    busy.until("停下", |message| message["params"]["type"] == "done");
-    drop((busy, desk));
-    std::thread::sleep(Duration::from_secs(4));
-    let mut desk = Desk::attach(&home, model.port, &newer);
-    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["id"], id);
-    drop(desk);
-    std::fs::rename(&newer, &new).unwrap();
-    drop(Desk::attach(&home, model.port, &new));
+    // 那边还在干活时改名：先不接，停了再开就接过来（Windows 不让改正用着的目录）
+    if !cfg!(windows) {
+        let mut busy = Desk::attach(&home, model.port, &new);
+        busy.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
+        busy.until("写起来", |message| message["params"]["type"] == "text");
+        let newer = work.join("更新的");
+        std::fs::rename(&new, &newer).unwrap();
+        let mut desk = Desk::attach(&home, model.port, &newer);
+        assert_eq!(desk.ask("sessions.list", json!({})).unwrap(), json!([]));
+        busy.ask("sessions.stop", json!({ "id": id })).unwrap();
+        busy.until("停下", |message| message["params"]["type"] == "done");
+        drop((busy, desk));
+        std::thread::sleep(Duration::from_secs(4));
+        let mut desk = Desk::attach(&home, model.port, &newer);
+        assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["id"], id);
+        drop(desk);
+        std::fs::rename(&newer, &new).unwrap();
+        drop(Desk::attach(&home, model.port, &new));
+    }
 
     // 挪到别处（换了一个目录，内容抄过去）：不自己接，问的时候给出来
     let far = work.join("别处").join("新的");
     std::fs::create_dir_all(far.join(".git")).unwrap();
-    std::fs::remove_dir_all(&new).unwrap();
+    assert!(wait_until(20, || std::fs::remove_dir_all(&new).is_ok() || !new.exists()));
     let mut desk = Desk::attach(&home, model.port, &far);
     assert_eq!(desk.ask("sessions.list", json!({})).unwrap(), json!([]));
     let strays = desk.ask("sessions.strays", json!({})).unwrap();
@@ -1142,6 +1185,7 @@ fn sessions_follow_a_renamed_directory() {
 
 /// 工作目录、放数据的地方没了（改名、拔盘）：不换到别处干活，不在原处另建一份；放回来接着干
 #[test]
+#[cfg_attr(windows, ignore = "Windows 不让改正用着的目录的名字")]
 fn nothing_happens_elsewhere_when_a_directory_is_gone() {
     let (work, home) = scratch("dir-gone");
     let model = fake_model(&home.join("requests.jsonl"));
@@ -1252,8 +1296,14 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     desk.ask("models.default", json!({ "id": saved["id"] })).unwrap();
     let done = desk.say(id, "只聊天");
     assert!(done["error"].is_null() && !done["answer"].as_str().unwrap().is_empty(), "{done}");
+    let archive =
+        std::fs::read_dir(home.join("projects")).unwrap().flatten().map(|entry| entry.path().join(format!("sessions/{id}.jsonl")));
+    let archive = std::fs::File::options().append(true).open(archive.into_iter().find(|path| path.exists()).unwrap()).unwrap();
+    archive.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+    let was = desk.ask("sessions.list", json!({})).unwrap()[0]["updated"].clone();
     assert_eq!(desk.ask("sessions.rename", json!({ "id": id, "title": " 新 名字\n" })).unwrap()["title"], "新 名字");
-    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["title"], "新 名字");
+    let now = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    assert_eq!((&now["title"], &now["updated"]), (&json!("新 名字"), &was), "改名不算动过");
     // 带 delta：第一次全给，之后只给变了的、没了的
     assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap()["sessions"][0]["title"], "新 名字");
     assert_eq!(desk.ask("sessions.list", json!({ "delta": true })).unwrap(), json!({ "sessions": [], "gone": [] }));
@@ -1379,8 +1429,11 @@ fn sessions_in_other_directories_are_listed() {
     assert!(edith(&home, model.port, &shop, &["只聊天：换接口"]).status.success());
     let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
     assert_eq!(list[0]["sessions"].as_array().unwrap().len(), 2, "{list}");
-    // 头一轮还在跑的也有名字
+    // 头一轮还在跑的也有名字；在那边置顶的，这边也写着
     let mut there = Desk::attach(&home, model.port, &shop);
+    there.ask("sessions.pin", json!({ "id": list[0]["sessions"][1]["id"] })).unwrap();
+    let list = desk.ask("sessions.elsewhere", json!({})).unwrap();
+    assert_eq!([0, 1].map(|n| list[0]["sessions"][n]["pinned"] == true), [false, true], "{list}");
     let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e83";
     there.ask("sessions.create", json!({ "id": id, "cwd": shop })).unwrap();
     let text = r#"调用工具 run_shell 参数 {"command":"sleep 3"}"#;
@@ -1747,7 +1800,13 @@ fn waiting_words_follow_the_choice_and_come_back() {
     assert_eq!(desk.ask("sessions.dequeue", json!({ "id": id, "turn": row["adding"][0]["turn"] })).unwrap()["removed"], true);
     // 只改了模型：思考还是交来时给的
     desk.ask("sessions.prefs", json!({ "id": id, "engine": "second" })).unwrap();
-    let idle = |desk: &mut Desk| wait_until(20, || desk.ask("sessions.list", json!({})).unwrap()[0]["working"] != true);
+    // 上一句刚完、排着的还没开始的那一下不算闲
+    let idle = |desk: &mut Desk| {
+        wait_until(SLOW.as_secs(), || {
+            let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+            row["working"] != true && texts(&row, "queue").is_empty()
+        })
+    };
     assert!(idle(&mut desk));
     let sent = std::fs::read_to_string(&log).unwrap();
     assert!(!sent.contains("补错了"), "撤回了还是给了模型");
@@ -2246,7 +2305,7 @@ fn a_session_opens_others_and_talks_to_them() {
             if told && got["working"].is_null() {
                 return desk.events.clear();
             }
-            assert!(since.elapsed() < Duration::from_secs(20), "没送到：{got}");
+            assert!(since.elapsed() < SLOW, "没送到：{got}");
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -2341,7 +2400,7 @@ fn a_finished_turn_is_not_listed_as_working() {
         wrong += !desk.ask("sessions.get", json!({ "id": kid })).unwrap()["working"].is_null() as usize;
         let since = std::time::Instant::now();
         while desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().iter().any(|row| row["working"] == true) {
-            assert!(since.elapsed() < Duration::from_secs(5));
+            assert!(since.elapsed() < SLOW);
             std::thread::sleep(Duration::from_millis(20));
         }
     }

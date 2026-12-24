@@ -201,7 +201,8 @@ fn rework_sends_it_back() {
     let model = fake_model(&home.join("requests.jsonl"));
     let output = edith(&home, model.port, &work, &["打回测试"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("已打回「小助手」"), "{}", text(&output));
+    // 小助手改得快的，结果先到，主会话就不再说「已打回」了：看工具的那一行
+    assert!(text(&output).contains("已打回「小助手」"), "{}", text(&output));
     assert!(stdout.contains("验收通过：改好的也收到了"), "{}", text(&output));
     // 打回的带着它原来的上下文接着改
     let log = requests(&home);

@@ -55,6 +55,9 @@ def read_probe(url):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self):
+        # 老式回复（HTTP/1.0）答完就断：说一声，不然对面留着这条连接再用，慢一点的机器上正好撞上它断
+        self.send_header("Connection", "close"); super().end_headers()
     def log_message(self, *args):
         pass
 
@@ -290,6 +293,9 @@ class Handler(BaseHTTPRequestHandler):
             # 先一步慢的，再一步写东西的
             command = ["sleep 1 && touch one", "touch two"][len(tools_since)]
             events.append(chunk({"tool_calls": [{"index": 0, "id": f"two_{len(tools)}", "type": "function", "function": {"name": "run_shell", "arguments": json.dumps({"command": command})}}]}, "tool_calls"))
+        elif "回话了]" in last_user:
+            # 别的会话送回来的话：看过就完
+            events.append(say("知道了"))
         elif "只聊天" in last_user:
             events.append(chunk({"role": "assistant", "content": "你好，"}))
             events.append(chunk({"content": "我是 EDITH。"}, "stop"))

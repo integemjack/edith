@@ -235,8 +235,13 @@ mod tests {
             let port = server.local_addr().unwrap().port();
             let served = std::thread::spawn(move || {
                 let (mut stream, _) = server.accept().unwrap();
-                let mut buffer = [0; 4096];
-                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                // 请求收完了再回：没收完就关，Windows 上那边收到的是「连接被重置」
+                let (mut buffer, mut got) = ([0; 4096], Vec::new());
+                while !got.ends_with(b"\r\n\r\nnull") {
+                    let n = std::io::Read::read(&mut stream, &mut buffer).unwrap();
+                    assert!(n > 0, "请求没发完");
+                    got.extend(&buffer[..n]);
+                }
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
                 std::io::Write::write_all(&mut stream, &[head.as_bytes(), reply].concat()).unwrap();
             });

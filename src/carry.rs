@@ -107,8 +107,8 @@ fn walk(value: &mut Value, each: &mut dyn FnMut(&mut String)) {
     }
 }
 
-/// 换掉一个路径打头的：前后得是断开的（/a/b 不算 /a/bc、/x/a/b 里的）
-fn swap(text: &str, from: &str, to: &str) -> String {
+/// 换掉一个路径打头的：前后得是断开的（/a/b 不算 /a/bc、/x/a/b 里的）。turn：后面那截的反斜杠也换成斜杠
+fn swap(text: &str, from: &str, to: &str, turn: bool) -> String {
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     let (mut out, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(at) = rest.find(from) {
@@ -129,8 +129,7 @@ fn swap(text: &str, from: &str, to: &str) -> String {
         }
         out.push_str(to);
         rest = after;
-        // Windows 带到别处的：后面那截的反斜杠也换
-        if from.contains('\\') && !to.contains('\\') {
+        if turn {
             let end = rest.find(|c: char| c.is_whitespace() || "\"'`)）」<>|*?".contains(c)).unwrap_or(rest.len());
             out.push_str(&rest[..end].replace("\\\\", "/").replace('\\', "/"));
             rest = &rest[end..];
@@ -149,8 +148,11 @@ fn rewrite(value: &mut Value, pairs: &[(String, String)]) {
     pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     // 先换成记号再换成新的：换出来的不会又被下一对换掉
     walk(value, &mut |text| {
-        for (i, (from, _)) in pairs.iter().enumerate().filter(|(_, (from, _))| text.contains(from.as_str())).collect::<Vec<_>>() {
-            *text = swap(text, from, &format!("\u{1}{i}\u{2}"));
+        for (i, (from, to)) in pairs.iter().enumerate() {
+            if text.contains(from.as_str()) {
+                // Windows 带到别处的才换斜杠；两边都是 Windows 的不动
+                *text = swap(text, from, &format!("\u{1}{i}\u{2}"), from.contains('\\') && !to.contains('\\'));
+            }
         }
         if text.contains('\u{1}') {
             for (i, (_, to)) in pairs.iter().enumerate() {
@@ -296,7 +298,8 @@ fn mentioned(said: &str) -> Vec<Value> {
 /// 贴进来的附件里在别处的（桌面上的图）：放进那边的附件目录。(原来的路径, 在附件目录里叫什么)
 fn attached(history: &[Value], root: &Path) -> Vec<(String, String)> {
     use sha2::Digest;
-    let known: Vec<PathBuf> = std::iter::once(root.to_path_buf()).chain(stores().into_iter().map(|(_, path)| path)).collect();
+    let known = std::iter::once(root.to_path_buf()).chain(stores().into_iter().map(|(_, path)| path));
+    let known: Vec<PathBuf> = known.map(|path| crate::tools::strip_verbatim(&path)).collect();
     let mut found: Vec<(String, String)> = Vec::new();
     for said in history.iter().filter(|entry| entry["role"] == "user").map(crate::folds::text_of) {
         let Some((_, rest)) = said.split_once("（附件，在这台机器上：") else { continue };
@@ -1006,7 +1009,7 @@ mod tests {
 
     #[test]
     fn swaps_whole_paths_only() {
-        let swap = |text: &str| swap(text, "/a/b", "/新/地方");
+        let swap = |text: &str| swap(text, "/a/b", "/新/地方", false);
         assert_eq!(swap("看 /a/b/c.rs、/a/b。/a/b"), "看 /新/地方/c.rs、/新/地方。/新/地方");
         for other in ["/a/bc", "/a/b-2/x", "/a/b.bak", "/x/a/b", "~/a/b", "/a/b_1"] {
             assert_eq!(swap(other), other);
@@ -1017,6 +1020,10 @@ mod tests {
         rewrite(&mut entry, &pairs);
         let want = json!({ "content": "改 /home/p/src/a.rs 和 /up/1", "arguments": r#"{"path":"/home/p/src/a.rs"}"#, "reasoning_content": "C:\\p" });
         assert_eq!(entry, want);
+        // 两边都是 Windows：后面那截照旧
+        let mut same = json!({ "content": "改 C:\\p\\src\\a.rs", "arguments": r#"{"path":"C:\\p\\src\\a.rs"}"# });
+        rewrite(&mut same, &[("C:\\p".into(), "D:\\q".into())]);
+        assert_eq!(same, json!({ "content": "改 D:\\q\\src\\a.rs", "arguments": r#"{"path":"D:\\q\\src\\a.rs"}"# }));
         // 互相换的不会换两次
         let mut both = json!("/a/b /c");
         rewrite(&mut both, &[("/a/b".into(), "/c".into()), ("/c".into(), "/a/b".into())]);

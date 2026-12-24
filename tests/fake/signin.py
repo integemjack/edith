@@ -8,6 +8,9 @@ CLIENTS, CODES, TOKENS, REFRESH = {}, {}, set(), set()
 ISSUED = [0]
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self):
+        # 老式回复（HTTP/1.0）答完就断：说一声，不然对面留着这条连接再用，慢一点的机器上正好撞上它断
+        self.send_header("Connection", "close"); super().end_headers()
     def log_message(self, *_): pass
     def reply(self, status, body=None, headers=()):
         data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()

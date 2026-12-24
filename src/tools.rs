@@ -634,12 +634,16 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
 /// 当编辑器用的：说一声就失败（git 会接着说提交没做成）
 const NO_EDITOR: &str = "sh -c 'echo 这里开不了编辑器：提交说明用 -m 写在命令里，不改说明就加 -c core.editor=true >&2; exit 1'";
 
+/// PowerShell 跑命令前先做的：
+/// - 自带的两个模块（cat、ls、echo 都在里面）写明加载。不写它用到时自己挨个翻装过的模块找，装了 Azure 那种大包的机器上每条命令要十几秒，写明了不到 0.1 秒；
+/// - 输出用 UTF-8。不说的话按系统的老代码页，中文不是问号就是乱码（下面当 UTF-8 读）
+const POWERSHELL_FIRST: &str = "Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction SilentlyContinue\n\
+    try { [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}\n";
+
 fn shell_command(command: &str) -> Command {
     if cfg!(windows) {
         let mut process = Command::new("powershell.exe");
-        // 不说的话按系统的老代码页输出，中文不是问号就是乱码（下面当 UTF-8 读）
-        let utf8 = "try { [Console]::OutputEncoding = $OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}\n";
-        process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{utf8}{command}")]);
+        process.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{POWERSHELL_FIRST}{command}")]);
         process
     } else {
         let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/sh".into());
