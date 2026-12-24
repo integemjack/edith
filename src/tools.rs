@@ -176,7 +176,7 @@ fn flag(arguments: &Map<String, Value>, key: &str) -> bool {
 
 /// 读过的文件：(会话, 路径) → 读的时候文件内容的 SHA-256。改已有的文件之前要读过、而且读完之后没被别人动过
 /// （同 Claude Code：不加锁，撞上了才要它重读）
-/// 会话读过的文件：会话 → {路径: 读到 / 写完时的 SHA-256}；也存在 `<项目数据>/reads/<会话>.json`，-c / -r 接着时还认
+/// 会话读过的文件：会话 → {路径: 读到 / 写完时的 SHA-256}（只看过几段的后面跟着「 1-100,301-400/6000」：哪几行、一共多少行）；也存在 `<项目数据>/reads/<会话>.json`，-c / -r 接着时还认
 static SEEN: LazyLock<Mutex<HashMap<String, HashMap<String, String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn digest(path: &str) -> Option<String> {
@@ -198,27 +198,80 @@ fn seen(session: &str, path: &str) -> Option<String> {
     entry.get(path).cloned()
 }
 
-/// 记下这个会话看到的样子（读完、自己写完之后）
-fn remember(session: &str, path: &str) {
+/// 记下这个会话看到的样子。span：这次看全了的是哪几行；自己写完之后不给（原来只看过几段的，改完还是只看过几段）
+fn remember(session: &str, path: &str, span: Option<[usize; 3]>) {
     let Some(hash) = digest(path) else { return };
-    let _ = seen(session, path);
+    let before = seen(session, path).unwrap_or_default();
+    let (had, parts) = before.split_once(' ').unwrap_or((&before, ""));
+    let part = match span {
+        None if parts.is_empty() => String::new(),
+        None => format!(" {parts}"),
+        // 已经看全了、没变过：再看一段还是看全了
+        Some(_) if had == hash && parts.is_empty() => String::new(),
+        Some([start, end, total]) => covered(if had == hash { parts } else { "" }, start, end, total),
+    };
     let mut all = SEEN.lock().unwrap();
     let entry = all.entry(session.to_string()).or_default();
-    entry.insert(path.to_string(), hash);
+    entry.insert(path.to_string(), hash + &part);
     if !session.is_empty() {
         let _ = home::write_json(&reads_path(session), &serde_json::json!(entry));
     }
 }
 
+/// 看过的几段加上这一段（写成「 1-100,301-400/6000」）；从头到尾都看过了是空的
+fn covered(parts: &str, start: usize, end: usize, total: usize) -> String {
+    let mut all: Vec<(usize, usize)> = parts
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|part| part.split_once('-'))
+        .filter_map(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))
+        .collect();
+    if end >= start {
+        all.push((start, end));
+    }
+    all.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in all {
+        match merged.last_mut() {
+            Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    if total == 0 || merged.first().is_some_and(|first| first.0 == 1 && first.1 >= total) {
+        return String::new();
+    }
+    let list: Vec<String> = merged.iter().map(|(from, to)| format!("{from}-{to}")).collect();
+    format!(" {}/{total}", list.join(","))
+}
+
+/// 同一个文件一次只有一个在改：检查没被动过、读出来、写回去是一整件事，两个子智能体同时改不会盖掉一个
+fn turn_for(path: &str) -> std::sync::Arc<Mutex<()>> {
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let mut turns = TURNS.lock().unwrap();
+    // 没人在用的不留着
+    turns.retain(|_, turn| std::sync::Arc::strong_count(turn) > 1);
+    turns.entry(real).or_default().clone()
+}
+
 /// 改之前：文件已经存在的，这个会话要读过、读完之后没变过；不行返回说明
-fn stale(session: &str, path: &str) -> Option<String> {
+/// whole：整份重写的，要看全了
+fn stale(session: &str, path: &str, whole: bool) -> Option<String> {
     let current = digest(path)?;
-    match seen(session, path) {
+    let seen = seen(session, path);
+    let (hash, parts) = seen.as_deref().map(|seen| seen.split_once(' ').unwrap_or((seen, ""))).unzip();
+    match hash {
         None => Some(format!("{path} 已经存在，还没读过：先 read_file 看一遍再改")),
         Some(seen) if seen != current => {
             Some(format!("{path} 在你上次读过之后被改过（可能是别的大脑、命令或用户）：先 read_file 重读，再在新内容上改"))
         }
-        Some(_) => None,
+        Some(_) => parts.filter(|parts| whole && !parts.is_empty()).map(|parts| {
+            let (lines, total) = parts.split_once('/').unwrap_or((parts, "?"));
+            let shown = if lines.is_empty() { "只看了开头".to_string() } else { format!("只看过第 {lines} 行") };
+            format!("{path} 一共 {total} 行，{shown}，没有写：整份重写会丢掉没看过的。改几处用 edit_file；真要整份换掉，先把其余的读完")
+        }),
     }
 }
 
@@ -239,9 +292,15 @@ pub fn run(
     if !BUILTINS.contains(&name) {
         return None;
     }
-    // 必填参数缺了：照 Friday 的说法告诉模型
+    // 工具名对、参数用的是别家的叫法（file_path、old_string）
+    let arguments = &friday_core::tool_aliases::canonical_arguments(name, arguments);
+    // 必填参数缺了：照 Friday 的说法告诉模型。建一个空文件（__init__.py）不算缺
     let spec = specs().into_iter().find(|spec| spec["function"]["name"] == name)?;
-    let missing = tool_defs::missing_required(&spec, arguments);
+    let mut missing = tool_defs::missing_required(&spec, arguments);
+    if name == "write_file" && arguments.get("content").is_some_and(Value::is_string) {
+        let target = resolve(text(arguments, "path").unwrap_or("."), cwd);
+        missing.retain(|key| key != "content" || std::fs::metadata(&target).is_ok_and(|info| info.len() > 0));
+    }
     if !missing.is_empty() {
         return Some(Outcome::failed(format!("缺少参数：{}", missing.join("、"))));
     }
@@ -275,27 +334,36 @@ pub fn run(
             if crate::pictures::named(&target) && Path::new(&target).is_file() {
                 return Some(read_image(&target));
             }
-            let outcome = output(tool_files::read_file(&target, int(arguments, "offset"), int(arguments, "limit"), &working));
-            if outcome.ok {
-                remember(session, &target);
+            let read = tool_files::read_file(&target, int(arguments, "offset"), int(arguments, "limit"), &working);
+            if let Ok(read) = &read {
+                remember(session, &target, read.span);
             }
-            outcome
+            output(read)
         }
         "write_file" | "edit_file" => {
             let target = path("path");
-            if let Some(refusal) = stale(session, &target) {
+            let turn = turn_for(&target);
+            let _turn = turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let whole = name == "write_file";
+            if whole && Path::new(&target).is_dir() {
+                return Some(Outcome::failed(format!("{target} 是个目录：path 要写到里面的文件名")));
+            }
+            if let Some(refusal) = tool_files::special(&target).or_else(|| stale(session, &target, whole)) {
                 return Some(Outcome::failed(refusal));
+            }
+            let edit = if whole { None } else { Some(change(arguments)) };
+            if let Some(Err(error)) = edit {
+                return Some(Outcome::failed(format!("{error}。没有改")));
             }
             // 会话改动：第一次动它之前的样子记成基线（changes.rs）
             crate::changes::before_write(session, &target);
             let before = text_of(&target);
-            let outcome = if name == "write_file" {
-                output(tool_files::write_file(&target, text(arguments, "content").unwrap_or("")))
-            } else {
-                output(tool_files::edit_file(&target, &change(arguments), &working))
+            let outcome = match edit {
+                Some(Ok(edit)) => output(tool_files::edit_file(&target, &edit, &working)),
+                _ => write_whole(&target, &arguments["content"]),
             };
             if outcome.ok {
-                remember(session, &target);
+                remember(session, &target, if whole { Some([1, usize::MAX, usize::MAX]) } else { None });
                 crate::changes::after_write(session, &target);
                 // 同时跑着的命令（并行的子智能体）不把它算成命令改的
                 friday_core::file_changes::note_written(&target, &tool_files::slash(&home::user_home()));
@@ -347,30 +415,63 @@ pub fn run(
     })
 }
 
-fn change(arguments: &Map<String, Value>) -> Change {
-    let edits: Vec<Edit> = arguments
-        .get("edits")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_object)
-                .map(|item| Edit {
-                    old_text: text(item, "old_text").unwrap_or("").to_string(),
-                    new_text: text(item, "new_text").unwrap_or("").to_string(),
-                    replace_all: flag(item, "replace_all"),
-                })
-                .collect()
+/// write_file：content 该是文字，有的模型写 .json 时直接给了对象——照它的意思存，别存成空的
+fn write_whole(path: &str, content: &Value) -> Outcome {
+    let (content, note) = match content {
+        Value::String(content) => (content.clone(), ""),
+        Value::Object(_) | Value::Array(_) => (
+            serde_json::to_string_pretty(content).unwrap_or_default() + "\n",
+            "（content 给的是 JSON 不是文字：按键名排序、两格缩进存的；在意顺序和样子就把它写成文字再写一次）",
+        ),
+        other => (other.to_string(), ""),
+    };
+    match tool_files::write_file(path, &content) {
+        Ok(output) => Outcome::ok(output.text + note),
+        Err(error) => Outcome::failed(error.message()),
+    }
+}
+
+/// edit_file 要改什么。少给一段的不猜：少了 new_text 当成空的就把那段删了
+fn change(arguments: &Map<String, Value>) -> Result<Change, String> {
+    let piece = |item: &Map<String, Value>, key: &str| match item.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(value @ (Value::Number(_) | Value::Bool(_))) => Ok(value.to_string()),
+        Some(Value::Object(_) | Value::Array(_)) => Err(format!("{key} 要是文字")),
+        _ if key == "new_text" => Err("少了 new_text（要删掉这段就写空的 \"\"）".to_string()),
+        _ => Err(format!("少了 {key}")),
+    };
+    let one = |item: &Map<String, Value>| -> Result<Edit, String> {
+        Ok(Edit { old_text: piece(item, "old_text")?, new_text: piece(item, "new_text")?, replace_all: flag(item, "replace_all") })
+    };
+    // 有的模型把数组写成了一段文字、只有一处时不套数组
+    let edits = match arguments.get("edits") {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let parsed: Value =
+                serde_json::from_str(text).map_err(|error| format!("edits 要是数组，给的这段文字也读不成 JSON（{error}）"))?;
+            let wrapped = Map::from_iter([("edits".to_string(), parsed)]);
+            friday_core::tool_aliases::canonical_arguments("edit_file", &wrapped)["edits"].clone()
+        }
+        Some(value) => value.clone(),
+        None => Value::Null,
+    };
+    let edits = match edits {
+        Value::Array(items) => items,
+        item @ Value::Object(_) => vec![item],
+        _ => Vec::new(),
+    };
+    if edits.is_empty() {
+        let one = one(arguments)?;
+        return Ok(Change::One { old_text: one.old_text, new_text: one.new_text, replace_all: one.replace_all });
+    }
+    let several: Result<Vec<Edit>, String> = edits
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let item = item.as_object().ok_or("要是 {old_text, new_text}".to_string());
+            item.and_then(one).map_err(|error| format!("edits 第 {} 处{error}", index + 1))
         })
-        .unwrap_or_default();
-    if !edits.is_empty() {
-        return Change::Several(edits);
-    }
-    Change::One {
-        old_text: text(arguments, "old_text").unwrap_or("").to_string(),
-        new_text: text(arguments, "new_text").unwrap_or("").to_string(),
-        replace_all: flag(arguments, "replace_all"),
-    }
+        .collect();
+    several.map(Change::Several)
 }
 
 /// 命令打的字：开头和结尾各留这么多字节，中间的不留（几十 MB 的输出全攒着要一两 GB 内存，反正最后也只交开头和结尾）
@@ -586,6 +687,75 @@ pub fn shell_title() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 改文件：几个子智能体同时改一个文件谁也不盖掉谁；只看过一段的不让整份重写；少给一段的不猜
+    #[test]
+    fn edits_do_not_lose_anything() {
+        let _home = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-edits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", root.join("h")) };
+        let does = |session: &str, name: &str, arguments: Value| {
+            run(name, arguments.as_object().unwrap(), &root, &AtomicBool::new(false), session, false).unwrap()
+        };
+        let lines = |mark: &str| (0..8).map(|n| format!("{mark}{n}\n")).collect::<String>();
+        std::fs::write(root.join("a.txt"), lines("旧")).unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let does = &does;
+                scope.spawn(move || {
+                    let me = format!("edits-{n}");
+                    for _ in 0..200 {
+                        does(&me, "read_file", json!({ "path": "a.txt" }));
+                        let edit = json!({ "path": "a.txt", "old_text": format!("旧{n}"), "new_text": format!("新{n}") });
+                        if does(&me, "edit_file", edit).ok {
+                            return;
+                        }
+                    }
+                    panic!("第 {n} 个一直没改成");
+                });
+            }
+        });
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), lines("新"));
+        // 看过两段、中间没看：不让整份重写；补上就行
+        let me = "edits-part";
+        let whole = || does(me, "write_file", json!({ "path": "a.txt", "content": "短\n" }));
+        does(me, "read_file", json!({ "path": "a.txt", "offset": 1, "limit": 3 }));
+        does(me, "read_file", json!({ "path": "a.txt", "offset": 6 }));
+        assert!(whole().text.contains("只看过第 1-3,6-8 行"), "{}", whole().text);
+        // 改一处不受影响；改完还是没看全
+        assert!(does(me, "edit_file", json!({ "file_path": "a.txt", "old_string": "新0", "new_string": "0" })).ok);
+        assert!(!whole().ok);
+        does(me, "read_file", json!({ "path": "a.txt", "offset": 4, "limit": 2 }));
+        assert!(whole().ok);
+        let kept = || std::fs::read_to_string(root.join("a.txt")).unwrap();
+        for (name, arguments) in [
+            ("edit_file", json!({ "path": "a.txt", "old_text": "短" })),
+            ("edit_file", json!({ "path": "a.txt", "edits": [{ "old_text": "短", "new_text": "长" }, { "old_text": "长" }] })),
+            ("write_file", json!({ "path": "a.txt", "content": "" })),
+            ("write_file", json!({ "path": ".", "content": "x" })),
+        ] {
+            assert!(!does(me, name, arguments).ok && kept() == "短\n");
+        }
+        assert!(does(me, "edit_file", json!({ "path": "a.txt", "edits": r#"[{"old_text":"短","new_text":1}]"# })).ok && kept() == "1\n");
+        assert!(does(me, "write_file", json!({ "path": "b.json", "content": { "a": 1 } })).ok);
+        assert_eq!(std::fs::read_to_string(root.join("b.json")).unwrap(), "{\n  \"a\": 1\n}\n");
+        assert!(does(me, "write_file", json!({ "path": "__init__.py", "content": "" })).ok && root.join("__init__.py").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b.json", root.join("link")).unwrap();
+            does(me, "read_file", json!({ "path": "link" }));
+            assert!(does(me, "write_file", json!({ "path": "link", "content": "真的\n" })).ok);
+            assert!(root.join("link").is_symlink());
+            assert_eq!(std::fs::read_to_string(root.join("b.json")).unwrap(), "真的\n");
+            assert!(Command::new("mkfifo").arg(root.join("pipe")).status().unwrap().success());
+            for (name, arguments) in [("read_file", json!({ "path": "pipe" })), ("write_file", json!({ "path": "pipe", "content": "x" }))] {
+                assert!(does(me, name, arguments).text.contains("不是普通文件"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// 放到后台的不拖住：命令自己完了就回来，后台那个照样活着；没人坐在终端前面，编辑器马上失败
     #[cfg(unix)]

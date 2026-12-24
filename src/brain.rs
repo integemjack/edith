@@ -431,7 +431,7 @@ fn run_tool(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, 
     let mut ran = Ran { outcome: Outcome { ok: false, text: String::new() }, ran: true, input: changed.clone() };
     // 改东西、往外发、碰敏感的：先批准（approval.rs）；名字写走样的按认回来的那个审
     let checked = if tools::BUILTINS.contains(&name) { name } else { canonical.as_str() };
-    let checked_arguments = if checked == name { arguments.clone() } else { tool_aliases::canonical_arguments(checked, arguments) };
+    let checked_arguments = tool_aliases::canonical_arguments(checked, arguments);
     let private_ok = match crate::approval::check(call, checked, &checked_arguments, cwd, context, cancel, &verdict) {
         Ok(private_ok) => private_ok,
         Err(text) => return refused(text),

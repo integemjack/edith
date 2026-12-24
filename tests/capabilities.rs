@@ -1161,7 +1161,11 @@ fn a_change_in_one_client_reaches_the_other() {
     // 排着的跟着清掉了，也要说
     told(&mut two, "list");
     assert!(two.ask("sessions.list", json!({})).unwrap()[0].get("queue").is_none(), "停了还排着");
-    two.until("停下", |message| message["params"]["type"] == "done" && message["params"]["data"]["stopped"] == true);
+    // 可能前面问列表时就到了
+    let halted = |message: &Value| message["params"]["type"] == "done" && message["params"]["data"]["stopped"] == true;
+    if !two.events.iter().any(halted) {
+        two.until("停下", halted);
+    }
     let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
     let until = Instant::now() + Duration::from_secs(10);
     while row(&mut two)["working"] == true && Instant::now() < until {
