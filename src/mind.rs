@@ -462,6 +462,10 @@ pub fn submit(
     // 命令自己是一件事：正在干时排到后面，不塞进这一轮
     let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
     let mut origin = origin;
+    // 用户的会话（助手自己想事的那段不算，它带着 toolRounds）聊过就定在一个模型上
+    if origin.kind == "user" && origin.prefs.tool_rounds.is_none() && origin.prefs.engine.is_none() {
+        origin.prefs.engine = crate::desk::settled_engine(session);
+    }
     if origin.kind != "agent" {
         origin.prefs.chosen = Some(Arc::new(crate::desk::chosen_prefs(session)));
     }

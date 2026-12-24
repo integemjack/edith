@@ -7,6 +7,7 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use friday_core::{model_news, model_traits};
 use serde_json::{Map, Value, json};
 
 use crate::home;
@@ -84,6 +85,7 @@ pub fn models(details: bool) -> Value {
                     "contextTokens": engine.extra.get("contextTokens").and_then(Value::as_i64).unwrap_or(0),
                     "context": crate::limits::known(&engine.base_url, &engine.model),
                 });
+                entry["new"] = json!(engine.extra.get("fresh") == Some(&json!(true)));
                 let own = engine.id == TOP;
                 // 只报叫什么名字（问额度用），密钥不出这台
                 entry["secret"] = json!(secret);
@@ -411,6 +413,97 @@ pub fn set_default_model(id: &str) -> Result<(), String> {
     })
 }
 
+/// 套餐里的（付过钱、里面的模型随便用）对话模型
+pub fn is_plan(engine: &friday_core::engines::EngineConfig) -> bool {
+    let billing = engine.billing.as_deref().unwrap_or_else(|| model_traits::infer_billing(&engine.base_url, &engine.title, &engine.model));
+    billing == "plan" && engine.base_url.starts_with("http") && model_traits::is_chat_model(&engine.model)
+}
+
+/// 一家套餐服务报了它的模型列表：以前没见过的对话模型接进来、标上「新」（fresh，和 Friday 同一个标记），新对话默认的换成同系列的新版本。
+/// 头一回问到的只记下（seen-models.json）。返回接进来几个
+pub fn adopt_new(url: &str, offered: &[String]) -> Result<usize, String> {
+    let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
+    let here = |engine: &friday_core::engines::EngineConfig| engine.base_url.trim_end_matches('/') == url;
+    let mine: Vec<_> = listed(&config).into_iter().filter(here).collect();
+    let Some(like) = mine.iter().find(|engine| is_plan(engine)) else { return Ok(0) };
+    let new = {
+        let _hold = home::hold();
+        let path = home::dir().join("seen-models.json");
+        let mut seen = home::read_json(&path).unwrap_or_default();
+        let before = seen.clone();
+        let have = mine.iter().map(|engine| engine.model.clone());
+        let all: Vec<String> = offered.iter().filter(|name| model_traits::is_chat_model(name)).cloned().chain(have).collect();
+        let new = model_news::unseen(&mut seen, url, &all);
+        if seen != before {
+            home::write_json(&path, &seen)?;
+        }
+        new
+    };
+    let new: Vec<String> = new.into_iter().filter(|name| mine.iter().all(|engine| engine.model != *name)).collect();
+    if new.is_empty() {
+        return Ok(0);
+    }
+    // 照这家的另一个配；顶层那个的密钥不在密钥库里，存一份进去
+    let mut template = json!({ "supportsTools": true, "baseURL": like.base_url, "apiKeySecret": "none", "extraBody": like.extra_body });
+    if like.id != TOP {
+        template = json!(like);
+    } else {
+        if let Some(thinking) = &like.thinking {
+            template["thinking"] = json!(thinking);
+        }
+        let key = variable("EDITH_API_KEY").or_else(|| config["apiKey"].as_str().map(str::to_string)).unwrap_or_default();
+        if !key.is_empty() && key != "none" {
+            let name = free_name(secret_name(url, ""), &key);
+            store_secret(&name, &key)?;
+            template["apiKeySecret"] = json!(name);
+        }
+    }
+    for key in ["visionChecked", "supportsVision", "tier", "contextTokens", "summary", "group"] {
+        template.as_object_mut().unwrap().remove(key);
+    }
+    // 几个模型都叫服务的名字：新的也这么叫；不然叫模型名
+    let shared = mine.iter().filter(|engine| engine.title == like.title).count() > 1;
+    template["fresh"] = json!(true);
+    configure(|config| {
+        if !config["engines"].is_array() {
+            config["engines"] = json!([]);
+        }
+        // 排在这家别的模型后面
+        let engines = config["engines"].as_array_mut().unwrap();
+        let same = |entry: &Value| entry["baseURL"].as_str().is_some_and(|old| old.trim_end_matches('/') == url);
+        let mut at = engines.iter().rposition(same).map_or(engines.len(), |last| last + 1);
+        let mut all: Vec<(String, String, bool)> = mine.iter().map(|engine| (engine.id.clone(), engine.model.clone(), false)).collect();
+        for name in &new {
+            let mut entry = template.clone();
+            let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+            (entry["id"], entry["model"]) = (json!(id), json!(name));
+            entry["title"] = json!(if shared { &like.title } else { name });
+            engines.insert(at, entry);
+            at += 1;
+            all.push((id, name.clone(), true));
+        }
+        let now = config["defaultEngine"].as_str().unwrap_or(TOP).to_string();
+        if let Some((_, was, _)) = all.iter().find(|one| one.0 == now) {
+            let all: Vec<_> = all.iter().map(|(id, name, fresh)| model_news::Listed { id, name, fresh: *fresh }).collect();
+            if let Some(next) = model_news::next_default(&now, was, &all, None) {
+                config["defaultEngine"] = json!(next);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(new.len())
+}
+
+/// 打开模型菜单看过了：不再标「新」
+pub fn seen_new() -> Result<(), String> {
+    configure(|config| {
+        for entry in config["engines"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            entry.remove("fresh");
+        }
+        Ok(())
+    })
+}
+
 /// 额度用完时换一个能用的接着做（config.json 的 quotaFallback，和 Friday 设置里的「额度用完时」是同一份）；不是就等恢复
 pub fn switches(config: &Value) -> bool {
     config["quotaFallback"] != "wait"
@@ -642,6 +735,15 @@ pub fn chosen_prefs(id: &str) -> crate::brain::Prefs {
         out["team"] = json!("default");
     }
     crate::brain::Prefs::from_params(&out)
+}
+
+/// 这段会话用哪个模型：选过的，没选过就定在现在默认的上——默认以后换了（手动换的、出了新版本自动换的）只管新对话
+pub fn settled_engine(id: &str) -> Option<String> {
+    chosen_prefs(id).engine.or_else(|| {
+        let engine = models(false)["default"].as_str().filter(|engine| !engine.is_empty())?.to_string();
+        let _ = set_prefs(id, &json!({ "engine": engine }));
+        Some(engine)
+    })
 }
 
 /// 改选的（给了哪几样改哪几样）

@@ -2694,3 +2694,61 @@ fn asks_once_how_long_a_model_can_hold() {
     assert_eq!((&tune["contextTokens"], &tune["context"]), (&json!(64_000), &json!(300_000)));
     assert_eq!(std::fs::read_to_string(beside(".asked")).unwrap().lines().count(), 1, "一个接口只问一次");
 }
+
+/// 套餐出了新模型：没见过的接进来、标「新」，新对话默认的换成同系列的新版本；聊过的对话还用原来的；看过菜单就不标了
+#[test]
+fn a_plan_with_a_newer_model_moves_only_new_conversations() {
+    let (work, home) = scratch("newer");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let offer = |names: &[&str]| {
+        let all: Vec<Value> = names.iter().map(|name| json!({ "id": name })).collect();
+        std::fs::write(format!("{}.models", log.display()), json!({ "data": all }).to_string()).unwrap();
+    };
+    offer(&["qwen3.8-max", "text-embedding-v4"]);
+    let base = format!("http://127.0.0.1:{}/v1", model.port);
+    let engine = json!({ "id": "E1", "title": "套餐", "baseURL": base, "model": "qwen3.8-max", "apiKeySecret": "none", "billing": "plan", "extraBody": "{\"top_p\":0.9}" });
+    std::fs::write(home.join("config.json"), json!({ "defaultEngine": "E1", "engines": [engine] }).to_string()).unwrap();
+    let plain = |command: &mut std::process::Command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL").env_remove("EDITH_API_KEY");
+    };
+    let mut desk = Desk::attach_with(&home, model.port, &work, plain);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e91";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    assert!(desk.say(id, "只聊天")["error"].is_null());
+    let seen = home.join("seen-models.json");
+    for _ in 0..100 {
+        if seen.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let list = |desk: &mut Desk, look: bool| desk.ask("models.list", json!({ "details": true, "look": look })).unwrap();
+    assert_eq!(list(&mut desk, true)["models"].as_array().unwrap().len(), 1, "头一回问到的只记下");
+    drop(desk);
+    // 过了一阵出了新的（等这个大脑走了，重新起来的没问过，会再问）
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    offer(&["qwen3.8-max", "qwen3.9-max", "qwen3.9-flash", "text-embedding-v5"]);
+    let mut desk = Desk::attach_with(&home, model.port, &work, plain);
+    list(&mut desk, true);
+    desk.until("模型表变了", |message| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "models");
+    let all = list(&mut desk, false);
+    let new: Vec<_> = all["models"].as_array().unwrap().iter().filter(|m| m["new"] == true).map(|m| m["model"].as_str().unwrap()).collect();
+    assert_eq!(new, ["qwen3.9-max", "qwen3.9-flash"], "向量模型不算");
+    let default = all["models"].as_array().unwrap().iter().find(|m| m["id"] == all["default"]).unwrap();
+    assert_eq!((&default["model"], &default["tune"]["extraBody"]), (&json!("qwen3.9-max"), &json!("{\"top_p\":0.9}")));
+    // 聊过的还用原来的，新开的用新的
+    let used = |home: &std::path::Path| requests(home).last().unwrap()["model"].clone();
+    assert!(desk.say(id, "只聊天")["error"].is_null());
+    assert_eq!(
+        (used(&home), desk.ask("sessions.prefs", json!({ "id": id })).unwrap()["engine"].clone()),
+        (json!("qwen3.8-max"), json!("E1"))
+    );
+    let other = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e92";
+    desk.ask("sessions.create", json!({ "id": other, "cwd": work })).unwrap();
+    assert!(desk.say(other, "只聊天")["error"].is_null());
+    assert_eq!(used(&home), "qwen3.9-max");
+    // 看过一眼就不标了
+    let marks = |all: Value| all["models"].as_array().unwrap().iter().filter(|m| m["new"] == true).count();
+    assert_eq!((marks(list(&mut desk, true)), marks(list(&mut desk, false))), (2, 0));
+}

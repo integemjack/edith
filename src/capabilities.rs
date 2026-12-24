@@ -691,6 +691,11 @@ fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>
 
 type Failure = (i64, String);
 
+/// 模型表里有没有标着「新」的
+fn any_new(all: &Value) -> bool {
+    all["models"].as_array().into_iter().flatten().any(|model| model["new"] == true)
+}
+
 fn invalid(message: impl Into<String>) -> Failure {
     (protocol::INVALID_PARAMS, message.into())
 }
@@ -748,6 +753,7 @@ impl Capability {
         // 模型表不属于哪段会话：会话是空的
         if matches!(method, "models.save" | "models.remove" | "models.default" | "models.fallback")
             || method == "sessions.touch" && params["what"] == "models"
+            || method == "models.list" && params["look"] == true && any_new(reply)
         {
             return mind::emit("", "", CHANGED, json!({ "what": "models", "by": self.name }));
         }
@@ -904,7 +910,17 @@ impl Capability {
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
             }
-            "models.list" => Ok(crate::desk::models(params["details"].as_bool().unwrap_or(false))),
+            "models.list" => {
+                let all = crate::desk::models(params["details"].as_bool().unwrap_or(false));
+                // 打开了模型菜单：看过就不再标「新」，顺便看看各家有没有又出新的
+                if params["look"] == true {
+                    if any_new(&all) {
+                        crate::desk::seen_new().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                    }
+                    crate::limits::look();
+                }
+                Ok(all)
+            }
             "models.save" => Ok(json!({ "id": crate::desk::save_model(params).map_err(invalid)? })),
             "models.remove" | "models.default" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;

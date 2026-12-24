@@ -1,5 +1,6 @@
 //! 模型一次装得下多长（上下文上限）。来路按可信程度：超长时报错里写的（内核记着）、用户在模型那张表里填的（config.json 的
 //! `contextTokens`）、服务商在模型列表（GET /models）里报的——这里每个接口后台问一次。都没有时按 100 万显示，不提前压。
+//! 问到的列表顺便看套餐里有没有出新模型（desk::adopt_new）。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,8 +27,12 @@ const KEYS: [&str; 9] = [
 const LEAST: i64 = 8_000;
 const MOST: i64 = 100_000_000;
 
-/// 接口地址 → 这之前不用再问（问到了一天，没问到 10 分钟）
-static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// 接口地址 → 上回什么时候问的、问到了没有
+static ASKED: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
+/// 隔多久再问（分钟）：在用的、打开了模型菜单时、上回没问到
+const USED: u64 = 6 * 60;
+const LOOKED: u64 = 30;
+const FAILED: u64 = 10;
 
 /// 模型列表里的一项写的长度：先看它自己的键，再看下一层（OpenRouter 的 top_provider 等）
 fn length(item: &Value) -> Option<i64> {
@@ -45,22 +50,39 @@ pub fn remember(url: &str, items: &[Value]) {
 
 /// 要用这个模型了：没问过它家就在后台问一次，不等它
 pub fn ask(model: &Model) {
+    ask_if_older(model, USED);
+}
+
+/// 打开了模型菜单：套餐类的各家看看有没有出新的
+pub fn look() {
+    let config = crate::home::read_json(&crate::home::dir().join("config.json")).unwrap_or_default();
+    for engine in crate::desk::listed(&config).iter().filter(|engine| crate::desk::is_plan(engine)) {
+        if let Ok(model) = Model::load_engine(Some(&engine.id)) {
+            ask_if_older(&model, LOOKED);
+        }
+    }
+}
+
+fn ask_if_older(model: &Model, minutes: u64) {
     let url = model.base_url.trim_end_matches('/').to_string();
     if !url.starts_with("http") || crate::brain::is_agent_power(model) {
         return;
     }
-    let wait = |minutes: u64| Instant::now() + Duration::from_secs(minutes * 60);
     let mut asked = ASKED.lock().unwrap();
     let asked = asked.get_or_insert_default();
-    if asked.get(&url).is_some_and(|until| Instant::now() < *until) {
+    if asked.get(&url).is_some_and(|(at, ok)| at.elapsed() < Duration::from_secs(60 * if *ok { minutes } else { FAILED })) {
         return;
     }
-    asked.insert(url.clone(), wait(10));
+    asked.insert(url.clone(), (Instant::now(), false));
     let key = model.api_key.clone();
     std::thread::spawn(move || {
         if let Ok(items) = crate::desk::list_models(&url, &key) {
             remember(&url, &items);
-            ASKED.lock().unwrap().get_or_insert_default().insert(url, wait(24 * 60));
+            ASKED.lock().unwrap().get_or_insert_default().insert(url.clone(), (Instant::now(), true));
+            let names: Vec<String> = items.iter().filter_map(|item| item["id"].as_str().map(str::to_string)).collect();
+            if crate::desk::adopt_new(&url, &names).is_ok_and(|added| added > 0) {
+                crate::mind::emit("", "", crate::capabilities::CHANGED, serde_json::json!({ "what": "models", "by": "" }));
+            }
         }
     });
 }

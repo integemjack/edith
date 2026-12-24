@@ -172,7 +172,7 @@ EDITH                                  能力
 | `session` | 否 | 交给哪个会话：会话 id（写开头几位也行，要唯一）、`"focus"`（默认）、`"new"`（在焦点会话的工作目录新开一个；没有焦点——`run --idle` 起的——在大脑的工作目录） |
 | `mode` | 否 | 这一轮的权限模式（同 Friday）：`auto` 删除类、改系统的才问；`plan` 先给计划、照 EDITH 的规则问；`full` 都不问。读敏感的文件、访问本机 / 内网什么模式都问。不写照 EDITH 的规则（[§6.5](#65-approve请求)） |
 | `thinking` | 否 | 思考档位：`off` / `low` / `medium` / `high` / `ultra`（按 high 发）；不写照 `config.json` |
-| `engine` | 否 | 用哪个模型：`config.json` 的 `engines` 里的 id（[EDITH.md](EDITH.md#模型)）；不写用默认的 |
+| `engine` | 否 | 用哪个模型：`config.json` 的 `engines` 里的 id（[EDITH.md](EDITH.md#模型)）；不写用会话上选过的，没选过用默认的（`kind` 是 `user`、没给 `toolRounds` 时这段会话就定在它上面） |
 | `team` | 否 | 工作方式：`workflow`（工作流；Friday 的 `ultra` 也认）或 `default`（原来的，需要时派子智能体）；不写照 `edith --workflow`，没有就是原来的（[EDITH.md](EDITH.md#子智能体与工作流)） |
 | `toolRounds` | 否 | 这一轮主智能体最多连着调几轮工具（1–10，别的值不认）：到了就不带工具再请求一次、交付已有的结果（同 Friday 助手设置「每次最多调用工具几轮」，edith-friday 的助手会话用）；派的子智能体不受它管。不写照 EDITH 自己的上限 |
 | `images` | 否 | 附的图片（这台上的路径）：模型能看图时随这段话一起给它（历史里只记路径，发请求时才读成 base64），看不了图的换成一句话 |
@@ -246,7 +246,7 @@ EDITH                                  能力
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
-| `models.list` | `{details?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（细项现在是什么：`vision` auto / yes / no，`known` 能不能看图试过或定了没有，`thinking` auto / none / toggle / effort / thinkingType，`usual` 是 auto 时猜的哪种，`extraBody` 每次请求额外带的 JSON，`contextTokens` 填的上下文上限（0 是没填），`context` 没填时按多少算：服务报的、学来的，不知道是 null）、`auto`（额度用完时能不能自动换到它）、`standin`（它的额度用完了，现在由谁顶着：`{id, until}`，没有就不带），外面多一个 `fallback`（额度用完时 `switch` 换一个 / `wait` 等恢复）——设置页用。关掉的、现在没有能力提供的不列 |
+| `models.list` | `{details?, look?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（细项现在是什么：`vision` auto / yes / no，`known` 能不能看图试过或定了没有，`thinking` auto / none / toggle / effort / thinkingType，`usual` 是 auto 时猜的哪种，`extraBody` 每次请求额外带的 JSON，`contextTokens` 填的上下文上限（0 是没填），`context` 没填时按多少算：服务报的、学来的，不知道是 null）、`new`（套餐、Claude Code 新出的，还没看过；`look` 为真是打开了模型菜单：看过了，以后不再标，顺便在后台问各家套餐又出了新的没有，有会报 `changed`）、`auto`（额度用完时能不能自动换到它）、`standin`（它的额度用完了，现在由谁顶着：`{id, until}`，没有就不带），外面多一个 `fallback`（额度用完时 `switch` 换一个 / `wait` 等恢复）——设置页用。关掉的、现在没有能力提供的不列 |
 | `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?, vision?, thinking?, extraBody?, contextTokens?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。`vision`、`thinking`、`extraBody`、`contextTokens` 是细项，取值同 `models.list` 的 `tune`，没给的不动；`contextTokens` 写数字、`"256K"`、`"1M"` 都行，空的是不填。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
 | `models.fallback` | `{mode?, id?, auto?}` | 额度用完时：`mode` 是 `switch`（换一个能用的接着做，默认）或 `wait`（等它恢复）；`id` + `auto` 定能不能自动换到那个模型。记在 `config.json` 的 `quotaFallback`、`disallowedSubAgentEngines`，和 Friday 是同一份 |
