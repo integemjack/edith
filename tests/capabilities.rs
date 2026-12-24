@@ -2657,3 +2657,40 @@ fn attaching_while_the_brain_leaves_gets_a_new_one() {
         }
     });
 }
+
+/// 最多装多长：头一回用这个模型时后台问一次服务商，下一轮起按它报的算；自己填的盖过它
+#[test]
+fn asks_once_how_long_a_model_can_hold() {
+    let (work, home) = scratch("limits");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let beside = |end: &str| std::path::PathBuf::from(format!("{}{end}", log.display()));
+    std::fs::write(beside(".models"), r#"{"data": [{"id": "别的", "context_length": 9}, {"id": "fake", "max_model_len": "300000"}]}"#)
+        .unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e90";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let limit = |desk: &mut Desk| {
+        assert!(desk.say(id, "只聊天")["error"].is_null());
+        let saved = common::read_sessions(&home, &work).remove(0);
+        saved["history"].as_array().unwrap().iter().rev().find_map(|m| m.get("x_edith_stats")).cloned().unwrap()
+    };
+    limit(&mut desk);
+    for _ in 0..100 {
+        if beside(".asked").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let stats = limit(&mut desk);
+    assert_eq!(stats["contextLimit"], json!({ "tokens": 300_000, "guessed": false }));
+    assert!(stats["contextCompactAt"].as_i64().is_some_and(|at| at < 300_000), "{stats}");
+    let base = format!("http://127.0.0.1:{}/v1", model.port);
+    desk.ask("models.save", json!({ "id": "edith", "baseURL": base, "model": "fake", "contextTokens": "64K" })).unwrap();
+    assert_eq!(limit(&mut desk)["contextLimit"], json!({ "tokens": 64_000, "guessed": false }));
+    let listed = desk.ask("models.list", json!({ "details": true })).unwrap();
+    let tune = &listed["models"][0]["tune"];
+    assert_eq!((&tune["contextTokens"], &tune["context"]), (&json!(64_000), &json!(300_000)));
+    assert_eq!(std::fs::read_to_string(beside(".asked")).unwrap().lines().count(), 1, "一个接口只问一次");
+}

@@ -1048,8 +1048,9 @@ fn out_of_quota(
     }
 }
 
-/// 循环要的：这个模型的地址、名字、能做什么
+/// 循环要的：这个模型的地址、名字、能做什么；顺便问一次它家装得下多长
 fn loop_config(model: &Model) -> engine_loop::Config {
+    crate::limits::ask(model);
     engine_loop::Config {
         engine_id: model.engine_id(),
         model: model.model.clone(),
@@ -1059,6 +1060,7 @@ fn loop_config(model: &Model) -> engine_loop::Config {
         supports_tools: !is_agent_power(model),
         thinking: model.thinking.clone(),
         extra_body: model.extra_body.clone(),
+        context_tokens: Some(model.context_tokens),
     }
 }
 

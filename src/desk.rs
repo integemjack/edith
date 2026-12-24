@@ -81,6 +81,8 @@ pub fn models(details: bool) -> Value {
                     "thinking": engine.thinking.as_deref().unwrap_or("auto"),
                     "usual": friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking),
                     "extraBody": engine.extra_body,
+                    "contextTokens": engine.extra.get("contextTokens").and_then(Value::as_i64).unwrap_or(0),
+                    "context": crate::limits::known(&engine.base_url, &engine.model),
                 });
                 let own = engine.id == TOP;
                 // 只报叫什么名字（问额度用），密钥不出这台
@@ -129,6 +131,7 @@ pub fn listed(config: &Value) -> Vec<friday_core::engines::EngineConfig> {
             entry["thinking"] = json!(thinking);
         }
         entry["extraBody"] = json!(extra_text(&config["extraBody"]));
+        entry["contextTokens"] = json!(config["contextTokens"].as_i64().unwrap_or(0));
         list.push(entry);
     }
     list.extend(config["engines"].as_array().into_iter().flatten().filter(|entry| entry["id"].is_string()).cloned());
@@ -211,7 +214,7 @@ fn extra_text(value: &Value) -> String {
 }
 
 /// 模型的细项，没给的不动：`vision`（auto 自己认 / yes / no）、`thinking`（auto 照接口地址猜 / none / toggle / effort / thinkingType）、
-/// `extraBody`（JSON 对象，每次请求都带上）。写法和 Friday 一样，两边改的互相认
+/// `extraBody`（JSON 对象，每次请求都带上）、`contextTokens`（最多装多长，「256K」这样写也行，空着是不填）。写法和 Friday 一样，两边改的互相认
 fn tune(entry: &mut Map<String, Value>, params: &Value, url: &str, model: &str) -> Result<(), String> {
     if let Some(vision) = params["vision"].as_str() {
         match vision {
@@ -247,6 +250,12 @@ fn tune(entry: &mut Map<String, Value>, params: &Value, url: &str, model: &str) 
             return Err(r#"额外参数要写成 JSON 对象，如 {"top_p": 0.9}"#.into());
         }
         entry.insert("extraBody".into(), json!(text));
+    }
+    if !params["contextTokens"].is_null() {
+        match crate::limits::typed(&params["contextTokens"])? {
+            0 => entry.remove("contextTokens"),
+            tokens => entry.insert("contextTokens".into(), json!(tokens)),
+        };
     }
     Ok(())
 }
@@ -291,7 +300,7 @@ pub fn save_model(params: &Value) -> Result<String, String> {
         let moved = entry["baseURL"].as_str().is_none_or(|old| old.trim_end_matches('/') != url);
         if moved || entry["model"] != model.as_str() {
             // 换了模型：以前确认过的能不能看图、思考怎么开都不算数，重新认
-            for key in ["visionChecked", "supportsVision", "thinking", "effortLevels", "sendsEnableThinking"] {
+            for key in ["visionChecked", "supportsVision", "thinking", "effortLevels", "sendsEnableThinking", "contextTokens"] {
                 entry.as_object_mut().unwrap().remove(key);
             }
         }
@@ -375,7 +384,7 @@ pub fn adopt_model(data: &Value) -> Result<(), String> {
 pub fn remove_model(id: &str) -> Result<(), String> {
     configure(|config| {
         if id == TOP {
-            for key in ["baseURL", "model", "apiKey", "supportsVision", "visionChecked", "thinking", "extraBody"] {
+            for key in ["baseURL", "model", "apiKey", "supportsVision", "visionChecked", "thinking", "extraBody", "contextTokens"] {
                 config.as_object_mut().unwrap().remove(key);
             }
         } else if let Some(all) = config["engines"].as_array_mut() {
@@ -572,6 +581,16 @@ pub fn offered_models(params: &Value) -> Result<Vec<String>, String> {
             key = config["apiKey"].as_str().unwrap_or("").to_string();
         }
     }
+    let items = list_models(&url, &key)?;
+    crate::limits::remember(&url, &items);
+    let mut names: Vec<String> = items.iter().filter_map(|model| model["id"].as_str()).map(str::to_string).collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() { Err("这个接口没报出模型：直接填模型名".into()) } else { Ok(names) }
+}
+
+/// GET /models 回的那一串
+pub fn list_models(url: &str, key: &str) -> Result<Vec<Value>, String> {
     let mut request =
         crate::http::agent().get(format!("{url}/models")).config().timeout_global(Some(std::time::Duration::from_secs(20))).build();
     if !key.is_empty() && key != "none" {
@@ -587,11 +606,7 @@ pub fn offered_models(params: &Value) -> Result<Vec<String>, String> {
         _ => return Err(format!("HTTP {status}：{}", body.chars().take(200).collect::<String>())),
     }
     let answer: Value = serde_json::from_str(&body).map_err(|_| "回的不是 JSON：接口地址可能少了 /v1".to_string())?;
-    let mut names: Vec<String> =
-        answer["data"].as_array().into_iter().flatten().filter_map(|model| model["id"].as_str()).map(str::to_string).collect();
-    names.sort();
-    names.dedup();
-    if names.is_empty() { Err("这个接口没报出模型：直接填模型名".into()) } else { Ok(names) }
+    Ok(answer["data"].as_array().cloned().unwrap_or_default())
 }
 
 // MARK: - 会话上选的
@@ -979,7 +994,7 @@ mod tests {
             params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             save_model(&params)
         };
-        let usual = json!({ "vision": "auto", "known": false, "thinking": "auto", "usual": "effort", "extraBody": "" });
+        let usual = json!({ "vision": "auto", "known": false, "thinking": "auto", "usual": "effort", "extraBody": "", "contextTokens": 0, "context": null });
         assert_eq!((detail(&id)["tune"].clone(), detail(&id)["vision"].clone()), (usual.clone(), json!(true)));
         change(&id, json!({ "vision": "no", "thinking": "toggle", "extraBody": r#"{"top_p": 0.9}"# })).unwrap();
         change(&id, json!({})).unwrap();
@@ -992,7 +1007,21 @@ mod tests {
         let before = config();
         assert!(change(&id, json!({ "extraBody": "[1]" })).unwrap_err().contains("JSON") && change(&id, json!({ "vision": "?" })).is_err());
         assert_eq!(config(), before, "写错了什么都不改");
-        change(&id, json!({ "vision": "auto", "thinking": "effort", "extraBody": "" })).unwrap();
+        // 最多装多长：填的存成数；服务商报的另外给
+        change(&id, json!({ "contextTokens": "256K" })).unwrap();
+        change(&id, json!({})).unwrap();
+        crate::limits::remember("https://api.x.com/v1", &[json!({ "id": "M3", "context_length": 128_000 })]);
+        assert_eq!(
+            (config()["engines"][0]["contextTokens"].clone(), home::Model::load_engine(Some(&id)).unwrap().context_tokens),
+            (json!(256_000), 256_000)
+        );
+        assert_eq!(
+            (detail(&id)["tune"]["contextTokens"].clone(), detail(&id)["tune"]["context"].clone()),
+            (json!(256_000), json!(128_000))
+        );
+        assert!(change(&id, json!({ "contextTokens": "很长" })).is_err());
+        friday_core::context::reset(false, true);
+        change(&id, json!({ "vision": "auto", "thinking": "effort", "extraBody": "", "contextTokens": "" })).unwrap();
         change(&id, json!({ "thinking": "auto" })).unwrap();
         assert_eq!(detail(&id)["tune"], usual);
         // 试出来看不了的，留在自动不会忘

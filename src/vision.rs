@@ -185,6 +185,7 @@ fn ask(model: &Model, prompt: &str, image: Option<&str>) -> Result<String, Asked
         supports_tools: false,
         thinking: model.thinking.clone(),
         extra_body: model.extra_body.clone(),
+        context_tokens: None,
     };
     let mut brain = Loop::new(config, Vec::new());
     brain.begin(Settings {
@@ -452,6 +453,7 @@ mod tests {
             supports_vision: true,
             vision_settled: settled,
             extra_body: String::new(),
+            context_tokens: 0,
             secret_name: String::new(),
             stands_for: None,
         }

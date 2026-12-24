@@ -159,8 +159,9 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   （后面第一条用户消息前面写一句说明和用户在这些轮里说过的话：第一条和像要求的）。
 
 一轮里越跑越长由 friday-core 的对话循环管：会话折叠（预算 9.6 万，主智能体只折这一轮自己的步骤，子智能体整段折）+ 已折叠步骤的上限
-（2.4 万，最早的整步去掉）。被服务商说超长时记下报错里的上限、压完重发一次；知道上限的（报错里的、服务商报的）发之前就压——
-以前在线模型撞上上限这一轮就停了。按需工具按原样历史里调过的算（较早的轮次折成骨架、省略了，取回过的工具照样给）。
+（2.4 万，最早的整步去掉）。被服务商说超长时记下报错里的上限、压完重发一次；知道上限的发之前就压——以前在线模型撞上上限这一轮就停了。
+上限从哪来（`src/limits.rs`）：用户在模型上填的（`contextTokens`，报错里学来的更小就按小的）→ 报错里学来的 → 服务商在模型列表
+（GET /models）里报的，每个接口后台问一次、一天内不再问。都没有时按 100 万显示，不提前压。按需工具按原样历史里调过的算（较早的轮次折成骨架、省略了，取回过的工具照样给）。
 `read_history`（只给主智能体）：不带参数列各轮、`turn` 看某一轮的原文（完整参数和结果）、`query` 按关键词找、`offset` 分页。
 
 ## 会话改动
@@ -244,7 +245,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 管道送进来的也算要做的事（`cat 报错.log | edith "看看怎么回事"`）：给了参数时最多等 1.5 秒（从脚本、定时任务、别的智能体里起的 edith，
 标准输入常常是一直不关的管子），没给参数就读到底。
 
-大脑用哪个模型：`~/.edith/config.json`（`{"baseURL", "apiKey", "model", "thinking"?, "temperature"?, "enableThinking"?, "supportsVision"?, "visionChecked"?, "extraBody"?}`；
+大脑用哪个模型：`~/.edith/config.json`（`{"baseURL", "apiKey", "model", "thinking"?, "temperature"?, "enableThinking"?, "supportsVision"?, "visionChecked"?, "extraBody"?, "contextTokens"?}`；
 `supportsVision` 没确认过时在线模型先当能看，见[模型、记忆、设置](#模型记忆设置)的「能不能看图」），
 环境变量 `EDITH_BASE_URL` / `EDITH_API_KEY` / `EDITH_MODEL` 盖掉同名的；几个模型、密钥库见[模型、记忆、设置](#模型记忆设置)。
 

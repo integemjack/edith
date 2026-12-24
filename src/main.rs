@@ -55,6 +55,7 @@ mod http;
 mod import;
 mod instance;
 mod ledger;
+mod limits;
 mod mcp;
 mod mcp_auth;
 mod memory;

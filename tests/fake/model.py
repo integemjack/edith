@@ -69,7 +69,14 @@ class Handler(BaseHTTPRequestHandler):
             "/baidu": '<div class="result c-container" mu="https://baidu.example/c"><h3><a href="x">百度的结果</a></h3>'
                       '<span class="content-right_x">百度摘要</span></div>',
         }
-        if path == "/page":
+        # 服务商报的模型列表（放了这个文件才报）；问过几次记在旁边
+        if path.endswith("/models") and os.path.exists(LOG + ".models"):
+            with open(LOG + ".asked", "a") as f:
+                f.write(self.headers.get("Authorization", "") + "\n")
+            with open(LOG + ".models", encoding="utf-8") as f:
+                body = f.read().encode("utf-8")
+            content_type = "application/json"
+        elif path == "/page":
             body = '<html><head><meta charset="gbk"><title>中文页</title></head><body><h1>标题一</h1><p>正文段落，<a href="/next">下一页</a></p></body></html>'.encode("gbk")
             content_type = "text/html"
         elif path in pages:

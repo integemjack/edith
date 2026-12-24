@@ -306,6 +306,8 @@ pub struct Model {
     pub vision_settled: bool,
     /// 额外请求参数（JSON 对象的文本，盖掉同名的）
     pub extra_body: String,
+    /// 用户填的上下文上限（limits.rs）；没填是 0
+    pub context_tokens: i64,
     /// 密钥在密钥库里的名字（engines 里的 apiKeySecret；顶层的模型是空）：顺手记的服务用量按「地址|密钥名」记（usage.rs）
     pub secret_name: String,
     /// 是替哪个顶上的（那个额度用完了，standin.rs）
@@ -443,6 +445,7 @@ impl Model {
                 .get("extraBody")
                 .map(|extra| if extra.is_string() { extra.as_str().unwrap().to_string() } else { extra.to_string() })
                 .unwrap_or_default(),
+            context_tokens: config["contextTokens"].as_i64().unwrap_or(0),
             base_url,
             id: crate::desk::TOP.to_string(),
             title: model.clone(),
@@ -477,6 +480,7 @@ impl Model {
             supports_vision: engine.supports_vision,
             vision_settled: engine.vision_settled(),
             extra_body: engine.extra_body.clone(),
+            context_tokens: engine.extra.get("contextTokens").and_then(Value::as_i64).unwrap_or(0),
             model: engine.model,
             secret_name,
             stands_for: None,
@@ -485,8 +489,12 @@ impl Model {
 
     /// 记「不接受的参数」、上下文上限用的键
     pub fn engine_id(&self) -> String {
-        format!("edith|{}|{}", self.base_url, self.model)
+        engine_id(&self.base_url, &self.model)
     }
+}
+
+pub fn engine_id(base_url: &str, model: &str) -> String {
+    format!("edith|{base_url}|{model}")
 }
 
 /// 2026-11-26 顶层那个模型能不能看图：和 engines 里的一样按 friday-core 的规则（同 Friday 的 EngineConfig::applyingVisionDefault）——
