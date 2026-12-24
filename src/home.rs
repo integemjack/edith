@@ -403,8 +403,9 @@ impl Model {
         let overridden = std::env::var("EDITH_MODEL").is_ok_and(|value| !value.is_empty());
         let default = config.get("defaultEngine").and_then(Value::as_str).filter(|_| !overridden);
         let engines = config.get("engines").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let find = |id: &str| engines.iter().find(|entry| entry["id"] == id);
-        // 选的删了就用默认的，默认的也没了用顶层的，再没有就列表里头一个：同模型菜单上显示的（desk::models、客户端）
+        // 关掉的就当没有
+        let find = |id: &str| engines.iter().find(|entry| entry["id"] == id && entry["disabled"] != true);
+        // 选的删了、关了就用默认的，默认的也没了用顶层的，再没有就列表里头一个：同模型菜单上显示的（desk::models、客户端）
         let top = overridden || config.get("model").and_then(Value::as_str).is_some_and(|model| !model.is_empty());
         let wanted = [engine, default].into_iter().flatten().find(|id| find(id).is_some() || top && *id == crate::desk::TOP);
         let usable = |entry: &&Value| {

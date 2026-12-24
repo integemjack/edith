@@ -85,7 +85,7 @@ fn reason(status: u16, said: &str) -> &'static str {
 }
 
 /// 连不上、断了：怎么回事 + 原话
-fn network(url: &str, error: &str) -> String {
+pub fn network(url: &str, error: &str) -> String {
     let lower = error.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     let host = url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url);

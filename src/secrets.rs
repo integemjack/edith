@@ -195,6 +195,12 @@ fn users(name: &str, config: &Value, servers: &Value, providers: &Value) -> Vec<
     found
 }
 
+/// 这个密钥还有没有谁在用
+pub fn used(name: &str) -> bool {
+    let read = |file: &str| home::read_json(&home::dir().join(file)).unwrap_or_default();
+    !users(name, &read("config.json"), &read("mcp.json"), &read("friday/capabilities.json")).is_empty()
+}
+
 /// 界面用的：secrets.list / set / remove / release / scan / sweep
 pub fn serve(method: &str, params: &Value) -> Result<Value, String> {
     if method == "secrets.scan" {
