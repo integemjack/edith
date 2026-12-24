@@ -581,14 +581,16 @@ fn refuse_images(brain: &mut Loop, model: &Model) {
     brain.drop_images(None);
 }
 
-/// 请求体里有没有真发出去的图（inline_images 读成了 base64 的；chat 的 image_url、Responses 的 input_image）
-fn carries_images(body: &Value) -> bool {
+/// 请求体里真发出去的图各多大（inline_images 读成了 base64 的；chat 的 image_url、Responses 的 input_image）
+fn image_sizes(body: &Value) -> Vec<u64> {
     ["messages", "input"]
         .iter()
         .flat_map(|key| body[*key].as_array().into_iter().flatten())
         .filter_map(|message| message["content"].as_array())
         .flatten()
-        .any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+        .map(|part| part["image_url"]["url"].as_str().or(part["image_url"].as_str()).map_or(0, |url| url.len() as u64))
+        .collect()
 }
 
 /// 2026-11-26 第一次带图用这个模型、接口收了图，这一轮做完时等后台核对的结果（同 Friday 的 checkImagesDelivered）：
@@ -652,12 +654,12 @@ fn images_dropped(brain: &mut Loop, model: &Model, context: &Context, cancel: &A
 }
 
 /// 图片读出来放进请求（整理成各家接口都收的样子，见 pictures.rs）；发不了的换成一句话，不然整个请求被打回来
-fn inline_images(mut body: Value, vision: bool) -> Value {
+fn inline_images(mut body: Value, vision: bool, room: crate::pictures::Room) -> Value {
     fn path_of(part: &Value) -> Option<&str> {
         part["image_url"]["url"].as_str()?.strip_prefix(IMAGE_PREFIX)
     }
     let all = body["messages"].as_array().into_iter().flatten().filter_map(|message| message["content"].as_array()).flatten();
-    let from = if vision { crate::pictures::first(&all.filter_map(path_of).collect::<Vec<_>>()) } else { 0 };
+    let from = if vision { crate::pictures::first(&all.filter_map(path_of).collect::<Vec<_>>(), room) } else { 0 };
     let mut at = 0;
     for message in body["messages"].as_array_mut().into_iter().flatten() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
@@ -668,10 +670,13 @@ fn inline_images(mut body: Value, vision: bool) -> Value {
             if !vision && Path::new(path).is_file() {
                 return said(format!("（附了一张图片：{path}；这个模型看不了图）"));
             }
+            if room.none() && Path::new(path).is_file() {
+                return said(format!("（附了一张图片：{path}。这个服务收不下图，没给你看到）"));
+            }
             if at <= from {
                 return said(format!("（之前的一张图片：{path}。图太多，这次没带上；要再看就用 read_file 读它）"));
             }
-            crate::pictures::parts(path).unwrap_or_else(|why| said(format!("（附过一张图片：{path}，没给你看到：{why}）")))
+            crate::pictures::parts(path, room).unwrap_or_else(|why| said(format!("（附过一张图片：{path}，没给你看到：{why}）")))
         };
         *parts = std::mem::take(parts).into_iter().flat_map(ready).collect();
     }
@@ -693,6 +698,16 @@ fn endpoint(model: &Model, context: &Context) -> Result<(String, String, Map<Str
     Ok((base.trim_end_matches('/').to_string(), key, endpoint["body"].as_object().cloned().unwrap_or_default()))
 }
 
+/// 对话太长了：压短重发；(这次多少 token, 最多多少)，报错里没写的是 0
+fn shorten(brain: &mut Loop, (asked, most): (i64, i64), attempt: i64, on: &mut dyn FnMut(Event)) -> Request {
+    if brain.overflow(asked, most)["retry"] == true && attempt < MAX_ATTEMPTS {
+        on(Event::Notice("上下文太长，压短了重发".into()));
+        return Request::Retry;
+    }
+    let most = if most > 0 { format!("（{most}）") } else { String::new() };
+    Request::Failed(format!("上下文超过了模型的上限{most}：开个新会话，或把要做的拆小"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn request(
     brain: &mut Loop,
@@ -712,7 +727,7 @@ fn request(
     // OpenAI 专有的接口：模型的报错点名要它才换（chat_request::refused 记下，见下面）
     let responses = chat_request::uses_responses(&engine_id);
     let url = format!("{base}/{}", if responses { "responses" } else { "chat/completions" });
-    let mut body = inline_images(brain.body(include_tools, None, false), sees(model));
+    let mut body = inline_images(brain.body(include_tools, None, false), sees(model), crate::pictures::Room::of(&engine_id));
     if responses {
         body = friday_core::responses::body(body, &engine_id);
     }
@@ -782,12 +797,22 @@ fn request(
                         None => Request::Failed(format!("额度用完了：{message}")),
                     };
                 }
-                Some(StreamError::Failed { message }) => return Request::Failed(message),
+                Some(StreamError::Failed { message }) => {
+                    let said = json!({ "error": { "message": message } }).to_string();
+                    return match chat_request::context_overflow(400, &said).filter(|_| first.is_none()) {
+                        Some(found) => shorten(brain, found, attempt, on),
+                        None => Request::Failed(message),
+                    };
+                }
                 None => {}
             }
             let result = parser.result();
             let empty = Map::new();
             let object = result.as_object().unwrap_or(&empty);
+            // 智谱：太长了不报错，一个字不出就停
+            if first.is_none() && object.get("finishReason").and_then(Value::as_str) == Some("model_context_window_exceeded") {
+                return shorten(brain, (0, 0), attempt, on);
+            }
             if !cancel.load(Ordering::Relaxed)
                 && let Some((transient, message)) = chat_stream::interrupted(
                     object.get("finishReason").and_then(Value::as_str),
@@ -805,19 +830,20 @@ fn request(
             }
             let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
             note_usage(model, context, recovered);
-            Request::Done { pass: engine_loop::pass_from(object), started, finished: now_ms(), first, images: carries_images(&body) }
+            Request::Done {
+                pass: engine_loop::pass_from(object),
+                started,
+                finished: now_ms(),
+                first,
+                images: !image_sizes(&body).is_empty(),
+            }
         }
         Err(Failure::Network(message)) if first.is_none() => retry(message, chat_request::retry_delay(attempt, None), on),
         Err(failure @ Failure::Network(_)) => Request::Failed(failure.message()),
         Err(Failure::Status { status, body: reply, retry_after }) => {
             let status_code = status as i64;
-            if let Some((prompt_tokens, context_tokens)) = chat_request::context_overflow(status_code, &reply) {
-                let decision = brain.overflow(prompt_tokens, context_tokens);
-                if decision["retry"].as_bool() == Some(true) && attempt < MAX_ATTEMPTS {
-                    on(Event::Notice("上下文太长，压短了重发".into()));
-                    return Request::Retry;
-                }
-                return Request::Failed(format!("上下文超过了模型的上限（{context_tokens}）：开个新会话，或把要做的拆小"));
+            if let Some(found) = chat_request::context_overflow(status_code, &reply) {
+                return shorten(brain, found, attempt, on);
             }
             // 改了什么记在引擎上，重发时请求体、地址按记下的拼
             if attempt < MAX_ATTEMPTS
@@ -836,6 +862,18 @@ fn request(
                     (None, None) => "模型要用 Responses 接口，换过去重发".into(),
                 }));
                 return Request::Retry;
+            }
+            if attempt < MAX_ATTEMPTS {
+                let images = image_sizes(&body);
+                let size = if images.is_empty() { 0 } else { body.to_string().len() as u64 };
+                if let Some(note) = crate::pictures::refused(&engine_id, status, &reply, &images, size) {
+                    on(Event::Notice(note));
+                    return Request::Retry;
+                }
+                // 没带图还说整个请求太大：只能是话太多
+                if crate::pictures::oversized(status, &reply) {
+                    return shorten(brain, (0, 0), attempt, on);
+                }
             }
             match quota::classify(status_code, &reply) {
                 Some(limit @ (Limit::Usage | Limit::Balance)) => {
@@ -1142,8 +1180,11 @@ mod tests {
         std::fs::write(&bad, "<html>404</html>").unwrap();
         let url = |path: &str| json!({ "type": "image_url", "image_url": { "url": format!("{IMAGE_PREFIX}{path}") } });
         let content = json!([{ "type": "text", "text": "看看" }, url(&bad.to_string_lossy()), url("/没有的.png")]);
-        let body =
-            inline_images(json!({ "messages": [{ "role": "user", "content": content }, { "role": "user", "content": "好" }] }), true);
+        let body = inline_images(
+            json!({ "messages": [{ "role": "user", "content": content }, { "role": "user", "content": "好" }] }),
+            true,
+            crate::pictures::Room::of("x"),
+        );
         let parts = body["messages"][0]["content"].as_array().unwrap();
         assert!(parts.len() == 3 && parts.iter().all(|part| part["type"] == "text"), "{parts:?}");
         assert!(parts[1]["text"].as_str().unwrap().contains("没给你看到") && parts[2]["text"].as_str().unwrap().contains("已经不在了"));
