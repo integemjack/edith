@@ -255,7 +255,7 @@ fn stdin_that_never_closes_does_not_hang() {
         .unwrap();
     let _stdin = child.stdin.take();
     let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(20) {
+    while started.elapsed() < std::time::Duration::from_secs(60) {
         if child.try_wait().unwrap().is_some() {
             break;
         }

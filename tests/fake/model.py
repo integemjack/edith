@@ -312,7 +312,8 @@ class Handler(BaseHTTPRequestHandler):
             events.append(chunk({"role": "assistant", "content": "四肢说：" + tools[-1]["content"]}, "stop"))
         elif "慢" in last_user:
             import time
-            for i in range(30):
+            # 「慢很久」：半分钟，等人来停；机器再慢也不会自己先说完
+            for i in range(150 if "慢很久" in last_user else 30):
                 events.append(chunk({"content": f"{i} "}))
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             for event in events:

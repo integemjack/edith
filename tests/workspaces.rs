@@ -10,7 +10,8 @@ use common::{command, edith, fake, fake_model, python, scratch, session_files, t
 use serde_json::{Value, json};
 
 fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    // 打包那几台机器有时慢好几倍：多等只在真没等到时才费时间
+    let deadline = Instant::now() + Duration::from_secs(seconds * 3);
     while Instant::now() < deadline {
         if condition() {
             return true;

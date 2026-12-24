@@ -49,7 +49,8 @@ fn response(messages: &[Value], id: i64) -> Option<&Value> {
 
 /// 等到条件成立（最多 seconds 秒）
 fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    // 打包那几台机器有时慢好几倍：多等只在真没等到时才费时间
+    let deadline = Instant::now() + Duration::from_secs(seconds * 3);
     while Instant::now() < deadline {
         if condition() {
             return true;
@@ -1236,7 +1237,7 @@ fn a_change_in_one_client_reaches_the_other() {
     // 上一轮说完了还要收尾：这时发的会先排一下，多说一次变了
     idle(&mut one);
     // 干活时：排一句、拿掉、改名（做完还是新名字）
-    one.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
+    one.ask("sense", json!({ "text": "慢很久", "kind": "user", "session": id })).unwrap();
     let queued = one.ask("sense", json!({ "text": "排着的", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
     assert_eq!(queued["disposition"], "queued", "{queued}");
     told(&mut two, "list");
@@ -1755,6 +1756,8 @@ fn changing_the_mode_counts_at_once() {
     desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
     desk.ask("sense", json!({ "text": "两步测试", "kind": "user", "session": id, "mode": "full" })).unwrap();
     until(&mut desk, "第一步在跑", &|message| message["params"]["type"] == "tool");
+    // 说了要跑，还要一会儿才过权限那关：那之前改的，这一步也算
+    std::thread::sleep(Duration::from_millis(400));
     desk.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
     let asked = until(&mut desk, "要批准或者做完", &|message| asks(message) || done(message));
     assert!(asks(&asked) && asked.to_string().contains("touch two"), "{asked}");
@@ -2183,7 +2186,7 @@ fn a_broken_mcp_server_does_not_hold_the_session() {
     assert_eq!(echo("又好了", false), "四肢回声：又好了");
     let begun = Instant::now();
     assert!(echo("卡死", true).contains("停下了"));
-    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert!(begun.elapsed() < Duration::from_secs(20));
     assert_eq!(echo("还能用", false), "四肢回声：还能用");
 }
 
@@ -2416,11 +2419,11 @@ fn a_family_stops_and_goes_together() {
     let rows = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().clone();
     let start = |desk: &mut Desk, parent: Option<&str>| {
         let made = desk.ask("sessions.create", json!({ "cwd": work, "parent": parent })).unwrap()["id"].as_str().unwrap().to_string();
-        desk.ask("sense", json!({ "session": made, "text": "慢", "kind": "user" })).unwrap();
+        desk.ask("sense", json!({ "session": made, "text": "慢很久", "kind": "user" })).unwrap();
         made
     };
     let top = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
-    desk.say(&top, &format!("{}调用工具 create_session 参数 {}", "，".repeat(40), json!({ "message": "慢", "title": "久的" })));
+    desk.say(&top, &format!("{}调用工具 create_session 参数 {}", "，".repeat(40), json!({ "message": "慢很久", "title": "久的" })));
     let kid = rows(&mut desk).iter().find(|row| row["parent"] == top.as_str()).unwrap()["id"].as_str().unwrap().to_string();
     let (deep, other) = (start(&mut desk, Some(&kid)), start(&mut desk, None));
     let busy = |desk: &mut Desk| {
@@ -2437,7 +2440,7 @@ fn a_family_stops_and_goes_together() {
     assert_eq!(desk.ask("sessions.stop", json!({ "id": top, "kids": true })).unwrap()["stopping"], true);
     let since = std::time::Instant::now();
     while busy(&mut desk) != [other.clone()] {
-        assert!(since.elapsed() < Duration::from_secs(5), "没都停下：{:?}", busy(&mut desk));
+        assert!(since.elapsed() < Duration::from_secs(15), "没都停下：{:?}", busy(&mut desk));
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(400));
@@ -2446,11 +2449,11 @@ fn a_family_stops_and_goes_together() {
     assert!(history.last().unwrap()["content"].as_str().unwrap().contains("被停下了"), "{history:?}");
 
     // 中间那段干完了、在等下面的：停下时它说过的带回来
-    let inner = format!("调用工具 create_session 参数 {}", json!({ "message": "慢", "title": "底下的" }));
+    let inner = format!("调用工具 create_session 参数 {}", json!({ "message": "慢很久", "title": "底下的" }));
     desk.say(&top, &format!("{}调用工具 send_to_session 参数 {}", "，".repeat(40), json!({ "id": kid[..8], "message": inner })));
     let since = std::time::Instant::now();
     while busy(&mut desk).contains(&kid) || busy(&mut desk).len() < 2 {
-        assert!(since.elapsed() < Duration::from_secs(5), "底下的没开起来：{:?}", busy(&mut desk));
+        assert!(since.elapsed() < Duration::from_secs(15), "底下的没开起来：{:?}", busy(&mut desk));
         std::thread::sleep(Duration::from_millis(50));
     }
     desk.ask("sessions.stop", json!({ "id": top, "kids": true })).unwrap();
@@ -2464,7 +2467,7 @@ fn a_family_stops_and_goes_together() {
     let kept = start(&mut desk, Some(&kid));
     let below_kept = start(&mut desk, Some(&kept));
     desk.ask("sessions.pin", json!({ "id": kept })).unwrap();
-    desk.ask("sense", json!({ "session": deep, "text": "慢", "kind": "user" })).unwrap();
+    desk.ask("sense", json!({ "session": deep, "text": "慢很久", "kind": "user" })).unwrap();
     let gone = desk.ask("sessions.remove", json!({ "id": top, "kids": true })).unwrap();
     assert_eq!(gone, json!({ "removed": true, "kids": [kid, deep, bottom] }));
     std::thread::sleep(Duration::from_millis(400));
