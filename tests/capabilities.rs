@@ -1522,7 +1522,7 @@ fn commands_and_skills_that_plugins_bring() {
     std::fs::create_dir_all(home.join("skills")).unwrap();
     std::os::unix::fs::symlink(plugins.join("ant/skills/cli"), home.join("skills/ant-cli")).unwrap();
     write(home.join("skills/.friday-plugins.json"), r#"{"links":["ant-cli"]}"#);
-    let mut desk = Desk::attach_with(&home, model.port, &work, |command| drop(command.env_remove("EDITH_PERMISSION_MODE")));
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| _ = command.env_remove("EDITH_PERMISSION_MODE"));
     let names = |desk: &mut Desk| -> Vec<String> {
         let list = desk.ask("commands.list", json!({})).unwrap();
         list.as_array().unwrap().iter().map(|c| format!("{}｜{}", c["name"].as_str().unwrap(), c["source"].as_str().unwrap())).collect()
@@ -1534,7 +1534,7 @@ fn commands_and_skills_that_plugins_bring() {
     desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
     let over =
         |message: &Value| message["method"] == "approve" || message["params"]["type"] == "done" && message["params"]["session"] == id;
-    let mut say = |desk: &mut Desk, said: &str| {
+    let say = |desk: &mut Desk, said: &str| {
         desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "commands": true })).unwrap();
         let last = desk.until("做完或者要批准", over);
         if last["method"] == "approve" {
@@ -1647,7 +1647,7 @@ fn slash_commands_and_files_from_the_desktop() {
 fn changing_the_mode_counts_at_once() {
     let (work, home) = scratch("mode-now");
     let model = fake_model(&home.join("requests.jsonl"));
-    let mut desk = Desk::attach_with(&home, model.port, &work, |command| drop(command.env_remove("EDITH_PERMISSION_MODE")));
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| _ = command.env_remove("EDITH_PERMISSION_MODE"));
     let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
     let asks = |message: &Value| message["method"] == "approve";
     let done = |message: &Value| message["params"]["type"] == "done";
