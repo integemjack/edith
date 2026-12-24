@@ -1945,7 +1945,7 @@ fn sense_brings_mode_thinking_engine_team_and_images() {
     });
     std::fs::write(home.join("config.json"), json!({ "engines": [engine] }).to_string()).unwrap();
     std::fs::write(home.join("secrets.json"), json!({ "SECOND_KEY": "k" }).to_string()).unwrap();
-    std::fs::write(work.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(work.join("shot.png"), common::PNG).unwrap();
     // 完全模式：写文件不问（这个能力不能批准，照 EDITH 的规则就没人能批、不做）
     let params = json!({
         "text": r#"调用工具 write_file 参数 {"path":"made.txt","content":"x\n"}"#, "kind": "user",
@@ -1964,7 +1964,7 @@ fn sense_brings_mode_thinking_engine_team_and_images() {
     assert!(first["messages"][0]["content"].as_str().unwrap().contains("## 工作方式：工作流"), "{first}");
     // 图片随这段话给模型（存档里只记路径，发的时候才读成 base64）
     let user = first["messages"].as_array().unwrap().iter().find(|message| message["role"] == "user").unwrap();
-    assert!(user["content"].to_string().contains("data:image/png;base64,iVBORw=="), "{user}");
+    assert!(user["content"].to_string().contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"), "{user}");
     // 一轮做完才存档：等存下来再看
     let stored =
         || common::read_sessions(&home, &work).first().map(|session| session["history"][0]["content"].to_string()).unwrap_or_default();
@@ -1989,7 +1989,7 @@ fn dropped_images_are_described_before_the_turn_continues() {
     // 这一轮做完时先用看图能力（能力的 analyze_image）把图描述成文字，按 vision.dropped 接着做、让它按描述核对
     let (work, home) = scratch("image-dropped-described");
     let model = fake_model(&home.join("requests.jsonl"));
-    std::fs::write(work.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(work.join("shot.png"), common::PNG).unwrap();
     let params = json!({ "text": "丢图测试：看看这张图", "kind": "user", "images": [work.join("shot.png")] });
     configure_cap(&home, json!([{ "delay": 0.3, "send": { "jsonrpc": "2.0", "method": "sense", "params": params } }]), "done");
     let mut config: Value = serde_json::from_str(&std::fs::read_to_string(home.join("capabilities.json")).unwrap()).unwrap();

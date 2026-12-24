@@ -78,14 +78,11 @@ pub fn set_vision(vision: bool) {
     VISION.with(|cell| cell.set(vision));
 }
 
-/// 能直接给模型看的图片（brain 发请求时认得的几种）
-fn is_image(path: &str) -> bool {
-    let extension = Path::new(path).extension().and_then(|extension| extension.to_str()).map(str::to_lowercase);
-    matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"))
-}
-
 /// v2.96 read_file 读到图片（同 Friday）：模型能看图就跟在工具结果后面交给它，看不了才叫它用 analyze_image
 fn read_image(path: &str) -> Outcome {
+    if let Err(why) = crate::pictures::check(path) {
+        return Outcome::failed(format!("这张图看不了：{why}"));
+    }
     if VISION.with(std::cell::Cell::get) {
         note_image(path);
         Outcome::ok("这是图片文件，图片跟在后面给你看了。")
@@ -275,7 +272,7 @@ pub fn run(
         "list_directory" => output(tool_files::list_directory(&path("path"), &working)),
         "read_file" => {
             let target = path("path");
-            if is_image(&target) && Path::new(&target).is_file() {
+            if crate::pictures::named(&target) && Path::new(&target).is_file() {
                 return Some(read_image(&target));
             }
             let outcome = output(tool_files::read_file(&target, int(arguments, "offset"), int(arguments, "limit"), &working));

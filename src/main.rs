@@ -63,6 +63,7 @@ mod mind;
 mod moved;
 mod pack;
 mod permissions;
+mod pictures;
 mod protocol;
 mod question;
 mod secrets;
@@ -248,6 +249,12 @@ fn main() {
     if matches!(arguments.first().map(String::as_str), Some("-V" | "--version")) {
         println!("edith {}", home::VERSION);
         return;
+    }
+    // 自己叫自己来整理一张大图（pictures.rs）
+    if let [flag, path] = arguments.as_slice()
+        && flag == "--picture"
+    {
+        return pictures::main(path);
     }
     charset::install();
     if let Err(message) = home::settle() {

@@ -651,34 +651,19 @@ fn images_dropped(brain: &mut Loop, model: &Model, context: &Context, cancel: &A
     true
 }
 
-fn image_type(path: &str) -> &'static str {
-    match Path::new(path).extension().and_then(|extension| extension.to_str()).map(str::to_lowercase).as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
-        _ => "image/png",
-    }
-}
-
+/// 图片读出来放进请求（整理成各家接口都收的样子，见 pictures.rs）；发不了的换成一句话，不然整个请求被打回来
 fn inline_images(mut body: Value, vision: bool) -> Value {
-    use base64::Engine;
     for message in body["messages"].as_array_mut().into_iter().flatten() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
-        for part in parts.iter_mut() {
-            let Some(path) = part["image_url"]["url"].as_str().and_then(|url| url.strip_prefix(IMAGE_PREFIX)).map(str::to_string) else {
-                continue;
-            };
-            let bytes = std::fs::read(&path).ok().filter(|bytes| bytes.len() <= 20 * 1024 * 1024);
-            *part = match bytes {
-                Some(bytes) if vision => {
-                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{data}", image_type(&path)) } })
-                }
-                Some(_) => json!({ "type": "text", "text": format!("（附了一张图片：{path}；这个模型看不了图）") }),
-                None => json!({ "type": "text", "text": format!("（附过一张图片：{path}，已经不在了或太大）") }),
-            };
-        }
+        let said = |text: String| vec![json!({ "type": "text", "text": text })];
+        let ready = |part: Value| {
+            let Some(path) = part["image_url"]["url"].as_str().and_then(|url| url.strip_prefix(IMAGE_PREFIX)) else { return vec![part] };
+            if !vision && Path::new(path).is_file() {
+                return said(format!("（附了一张图片：{path}；这个模型看不了图）"));
+            }
+            crate::pictures::parts(path).unwrap_or_else(|why| said(format!("（附过一张图片：{path}，没给你看到：{why}）")))
+        };
+        *parts = std::mem::take(parts).into_iter().flat_map(ready).collect();
     }
     body
 }
@@ -1137,8 +1122,23 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::Prefs;
+    use super::{IMAGE_PREFIX, Prefs, inline_images};
     use serde_json::json;
+
+    /// 坏图、没了的图换成一句话：不然整个请求被打回来，这段会话之后每句都失败
+    #[test]
+    fn a_broken_picture_never_goes_out() {
+        let bad = std::env::temp_dir().join(format!("edith-bad-{}.png", std::process::id()));
+        std::fs::write(&bad, "<html>404</html>").unwrap();
+        let url = |path: &str| json!({ "type": "image_url", "image_url": { "url": format!("{IMAGE_PREFIX}{path}") } });
+        let content = json!([{ "type": "text", "text": "看看" }, url(&bad.to_string_lossy()), url("/没有的.png")]);
+        let body =
+            inline_images(json!({ "messages": [{ "role": "user", "content": content }, { "role": "user", "content": "好" }] }), true);
+        let parts = body["messages"][0]["content"].as_array().unwrap();
+        assert!(parts.len() == 3 && parts.iter().all(|part| part["type"] == "text"), "{parts:?}");
+        assert!(parts[1]["text"].as_str().unwrap().contains("没给你看到") && parts[2]["text"].as_str().unwrap().contains("已经不在了"));
+        let _ = std::fs::remove_file(&bad);
+    }
 
     #[test]
     fn tool_rounds_only_takes_one_to_ten() {

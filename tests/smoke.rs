@@ -131,7 +131,7 @@ fn read_file_hands_images_to_a_model_that_sees() {
             let manual = format!("manual|http://127.0.0.1:{}/v1|fake", model.port);
             std::fs::write(home.join("config.json"), json!({ "supportsVision": false, "visionChecked": manual }).to_string()).unwrap();
         }
-        std::fs::write(work.join("chart.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(work.join("chart.png"), common::PNG).unwrap();
         let output = edith(&home, model.port, &work, &["-C", work.to_str().unwrap(), r#"调用工具 read_file 参数 {"path":"chart.png"}"#]);
         assert!(output.status.success(), "{}", text(&output));
         let (probes, requests) = split_probes(&home);
@@ -151,7 +151,10 @@ fn read_file_hands_images_to_a_model_that_sees() {
         if vision {
             assert_eq!(tool, "这是图片文件，图片跟在后面给你看了。");
             let image = messages[position + 1].to_string();
-            assert!(image.contains("data:image/png;base64,iVBORw==") && image.contains("上面是工具给的图"), "{image}");
+            assert!(
+                image.contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ") && image.contains("上面是工具给的图"),
+                "{image}"
+            );
         } else {
             assert_eq!(tool, "这是图片文件。当前模型看不了图：要理解内容请调用 analyze_image。");
             assert_eq!(messages.len(), position + 1, "{messages:?}");
@@ -177,7 +180,7 @@ fn a_model_dropping_images_is_caught_and_the_turn_continues() {
     // 刚才说的是猜的）——这一轮做完时记成看不了、图换成写着路径的一句话，按 vision.dropped 接着做、让它按实际内容核对
     let (work, home) = scratch("image-dropped");
     let model = fake_model(&home.join("requests.jsonl"));
-    std::fs::write(work.join("chart.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(work.join("chart.png"), common::PNG).unwrap();
     let task = r#"丢图测试：调用工具 read_file 参数 {"path":"chart.png"}"#;
     let output = edith(&home, model.port, &work, &["-C", work.to_str().unwrap(), task]);
     assert!(output.status.success(), "{}", text(&output));
@@ -187,7 +190,7 @@ fn a_model_dropping_images_is_caught_and_the_turn_continues() {
     assert_eq!(probes.len(), 1, "{probes:?}");
     assert!(probes[0].to_string().contains("data:image/png;base64,"), "{}", probes[0]);
     assert_eq!(requests.len(), 3, "{requests:?}");
-    assert!(requests[1].to_string().contains("data:image/png;base64,iVBORw=="));
+    assert!(requests[1].to_string().contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"));
     let resent = requests[2].to_string();
     assert!(!resent.contains("image_url") && resent.contains("刚才发给你的图片其实没有送到") && resent.contains("chart.png）"), "{resent}");
     let config: Value = serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
@@ -207,7 +210,7 @@ fn a_model_refusing_images_gets_them_stripped_and_is_remembered() {
     // 「messages.content.type 参数非法，取值范围 ['text']」）就把图换成说明（写着图在哪）重发、记成看不了，之后不再给它图
     let (work, home) = scratch("image-refused");
     let model = fake_model(&home.join("requests.jsonl"));
-    std::fs::write(work.join("chart.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(work.join("chart.png"), common::PNG).unwrap();
     let task = r#"不收图测试：调用工具 read_file 参数 {"path":"chart.png"}"#;
     let output = edith(&home, model.port, &work, &["-C", work.to_str().unwrap(), task]);
     assert!(output.status.success(), "{}", text(&output));
