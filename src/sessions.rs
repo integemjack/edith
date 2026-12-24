@@ -456,11 +456,11 @@ fn first_user_text(history: &[Value]) -> String {
         .find(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
         .and_then(|entry| entry[crate::mind::TYPED].as_str().or(entry["content"].as_str()))
         .unwrap_or("");
-    plain(text).replace('\n', " ")
+    crate::between::untagged(plain(text)).replace('\n', " ")
 }
 
 /// 用户那句原来的样子：去掉给模型看的
-fn plain(text: &str) -> &str {
+pub fn plain(text: &str) -> &str {
     // 能力交来、记下、补充的、助手替用户转达的：去掉给模型标来源的那一行（edith.input / note / interjection / relayed / confirmed；
     // 补充进来的转达有两行）
     let mut text = text;

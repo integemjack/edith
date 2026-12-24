@@ -596,7 +596,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let Some(mut session) = Session::load(session_id) else { return failed(format!("没有会话 {session_id}")) };
     // 标题用原话（交给模型的那段带着来源说明）
     if session.title.is_empty() {
-        session.title = plain(&input.origin, &input.text).replace('\n', " ").chars().take(40).collect();
+        session.title = crate::between::untagged(plain(&input.origin, &input.text)).replace('\n', " ").chars().take(40).collect();
         // 先存一下：别的目录里列会话的（sessions.elsewhere）读的是存档，不然头一轮做完之前没名字
         let _ = session.save();
     }
@@ -641,6 +641,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         }
         (state.asks, state.keys)
     };
+    let mut prior = brain::calls_with_folds(&session.history, &session.folds);
+    prior.extend(crate::between::wanted(&json!({ "role": "user", "content": said })));
     let began = now_ms();
     // 这一轮第一条用户消息上记的
     let mut first = json!({ crate::folds::TURN: turn_number, AT: began });
@@ -660,7 +662,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         me: None,
         instructions: session.instructions.clone(),
         history_turn: Some(turn_number),
-        prior_calls: Some(Arc::new(brain::calls_with_folds(&session.history, &session.folds))),
+        prior_calls: Some(Arc::new(prior)),
         pending: Some(pending.clone()),
         draft: draft.clone(),
         hops: input.origin.between.hops,

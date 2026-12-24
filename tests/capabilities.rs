@@ -1928,6 +1928,23 @@ fn a_session_opens_others_and_talks_to_them() {
     let listed = desk.say(id, &call("list_sessions", json!({})))["answer"].as_str().unwrap().to_string();
     assert!(listed.contains("（就是这段）") && listed.contains(&format!("\n  - {}「小的」 · 闲着", &small[..8])), "{listed}");
 
+    // 话里 @ 了一段会话：头一次请求就带着发话、看会话的工具；标题里不写编号。别的会话发来的那行里也有编号，不算
+    let own = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e74";
+    desk.ask("sessions.create", json!({ "id": own, "cwd": work })).unwrap();
+    desk.say(own, &format!("只聊天，问问会话「小的」（{}）", &small[..8]));
+    assert_eq!(rows(&mut desk).iter().find(|row| row["id"] == own).unwrap()["title"], "只聊天，问问会话「小的」");
+    let given = |mark: &str| {
+        let request = requests(&home).into_iter().find(|request| request["messages"].to_string().contains(mark)).unwrap();
+        let mut names: Vec<String> =
+            request["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_string()).collect();
+        names.retain(|name| name.ends_with("_session") || name == "list_sessions");
+        names
+    };
+    assert_eq!(
+        (given("只聊天，问问"), given("传来，不是用户打的").len()),
+        (vec!["send_to_session".to_string(), "read_session".to_string()], 0)
+    );
+
     // 用户停下了下面那段：开它的只记一笔，不自己接着干
     desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "慢" })));
     desk.events.clear();

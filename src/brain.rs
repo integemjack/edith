@@ -265,6 +265,7 @@ pub fn calls_with_folds(history: &[Value], folds: &Map<String, Value>) -> Vec<Va
             calls.push(json!({ "role": "assistant", "tool_calls": [{ "function": { "name": crate::history::NAME, "arguments": "{}" } }] }));
         }
         calls.extend(calls_of(std::slice::from_ref(message)));
+        calls.extend(crate::between::wanted(message));
     }
     calls
 }
@@ -1228,6 +1229,7 @@ pub fn run(
             parts.push(json!({ "type": "text", "text": format!("{}上面是工具给的图", friday_core::engine_loop::IMAGE_MARKER) }));
             json!({ "role": "user", "content": parts })
         });
+        let wanted: Vec<Value> = added.iter().filter_map(crate::between::wanted).collect();
         brain.tool_results(results, images.len(), image_message, added, None);
         if stuck.times >= Stuck::STOP {
             return finish(
@@ -1241,6 +1243,7 @@ pub fn run(
         if let Some(last) = brain.appended().iter().rev().find(|message| message["tool_calls"].is_array()) {
             calls.extend(calls_of(std::slice::from_ref(last)));
         }
+        calls.extend(wanted);
         let tools_next = tool_specs(context, &calls);
         if tools_next.len() != settings.tools.len() {
             settings.tools = tools_next;

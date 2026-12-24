@@ -71,6 +71,21 @@ fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// 话里提到一段会话：「会话「甲」（1a2b3c4d）」（客户端输入框里 @ 它写成这样）
+static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(会话「[^\n]{1,60}?」)（[0-9a-f]{8}）").unwrap());
+
+/// 用户的话里提到了会话：当成调过一次，这一轮起就给发话、看会话的工具（deferred::loaded），不用先取
+pub fn wanted(message: &Value) -> Option<Value> {
+    let text = crate::folds::text_of(message);
+    let mentioned = message["role"] == "user" && NAMED.is_match(sessions::plain(&text));
+    mentioned.then(|| json!({ "role": "assistant", "tool_calls": [{ "function": { "name": TOOLS[1], "arguments": "{}" } }] }))
+}
+
+/// 起标题用的：不带编号
+pub fn untagged(text: &str) -> std::borrow::Cow<'_, str> {
+    NAMED.replace_all(text, "$1")
+}
+
 fn name(id: &str) -> String {
     let title = sessions::head_of(id).map(|session| session.title).filter(|title| !title.is_empty());
     let title = title.unwrap_or_else(|| "没标题".into()).replace('\n', " ");
