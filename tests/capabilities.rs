@@ -2071,6 +2071,9 @@ fn a_running_sub_agent_can_be_told_more() {
     loop {
         let now = agents(&mut desk);
         if now[0]["reply"].as_str().unwrap_or_default().contains("看到补的话了") {
+            // 用的哪个模型、到现在用了多少也报：至少两段请求（没补话的那段、看到补的话的那段）
+            let usage = &now[0]["usage"];
+            assert!(usage["model"].is_string() && usage["requests"].as_i64() >= Some(2), "{usage}");
             break;
         }
         assert!(Instant::now() < deadline, "没看到补的话：{}", now[0]["reply"]);

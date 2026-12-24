@@ -521,7 +521,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）/ `models`（模型表变了，不属于哪段会话，`session` 是空的）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
 | `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件 |
 
-**Agent**：`{id, name, role, task, session, parent, call, slot, kind, depth, state, started, finished, steps, activity, reply, inbox}`（`inbox`：它还没看的追加指示 `[{id, text}]`）——`parent` 是派它的上级子 Agent（主智能体派的是 `null`），
+**Agent**：`{id, name, role, task, session, parent, call, slot, kind, depth, state, started, finished, steps, activity, reply, usage, inbox}`（`usage`：用的哪个模型、到现在各段请求加起来 `{model, requests, promptTokens, generatedTokens, cachedTokens, promptTime, generateTime, waits}`，第一段请求回来之前只有 `model`；`inbox`：它还没看的追加指示 `[{id, text}]`）——`parent` 是派它的上级子 Agent（主智能体派的是 `null`），
 `call` 是派它的那个工具调用（上级的 `delegate_task` / `run_parallel_tasks` / `run_workflow` 的调用 id），`slot` 是那一批里第几个，`kind` 是 `delegate` / `parallel` / `workflow`；
 `state` 是 `waiting`（排队等名额或打回后等着）/ `running` / `done` / `failed` / `stopped`；`activity` 是 `{kind: generating / tool / queued, title?}`（`title` 是工具名）；
 `reply` 是它最后交出的话（没做成的是原因）。状态一变 EDITH 就把它连同运行记录 `transcript`（`[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]`，每一条都带 `at`（开始，Unix 毫秒）和 `ms`（多久；工具还没跑完时没有））

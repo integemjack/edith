@@ -904,8 +904,8 @@ pub const STEPS: &str = "x_edith_steps";
 /// 同一条回答上记的最后一次请求的用量（stats 事件的内容，`turn` 是这一轮各段请求加起来的）：重新打开会话时界面还看得到上下文用了多少、这一轮多快
 pub const STATS: &str = "x_edith_stats";
 
-/// 这一轮到现在各段请求加起来（stats 里的 `turn`）。waits：等首个 token 的时间分得出来的有几段（没真正流式输出的分不出）
-fn whole_turn(before: &Value, last: &Value) -> Value {
+/// 这一轮（子智能体是它从头）到现在各段请求加起来（stats 里的 `turn`）。waits：等首个 token 的时间分得出来的有几段（没真正流式输出的分不出）
+pub fn whole_turn(before: &Value, last: &Value) -> Value {
     let count = |key: &str| before[key].as_i64().unwrap_or(0) + last[key].as_i64().unwrap_or(0);
     let seconds = |key: &str| before[key].as_f64().unwrap_or(0.0) + last[key].as_f64().unwrap_or(0.0);
     json!({

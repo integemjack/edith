@@ -131,6 +131,8 @@ struct Agent {
     activity: Mutex<Value>,
     /// 给界面看的运行记录：[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]，都带 at（Unix 毫秒）、ms（多久）
     transcript: Mutex<Vec<Value>>,
+    /// 用的哪个模型、各段请求加起来用了多少（mind::whole_turn）
+    usage: Mutex<Value>,
 }
 
 /// 一条等着它看的话：id（界面上拿掉用）、给模型的那段、原话（给界面看；系统自己加的提醒是空的，不列）
@@ -388,6 +390,7 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
         steps: AtomicUsize::new(0),
         activity: Mutex::new(json!({ "kind": "queued" })),
         transcript: Mutex::new(Vec::new()),
+        usage: Mutex::new(Value::Null),
     });
     AGENTS.lock().unwrap().insert(agent.id.clone(), agent.clone());
     publish(&agent);
@@ -426,6 +429,7 @@ fn meta(agent: &Agent) -> Value {
         "steps": agent.steps.load(Ordering::Relaxed),
         "activity": activity,
         "reply": *agent.reply.lock().unwrap(),
+        "usage": *agent.usage.lock().unwrap(),
         "inbox": agent.inbox.lock().unwrap().iter().filter(|item| !item.text.is_empty()).map(|item| json!({ "id": item.id, "text": item.text })).collect::<Vec<_>>(),
     })
 }
@@ -444,6 +448,11 @@ fn publish(agent: &Agent) {
 
 /// 它干活时的一步：记进运行记录、推 agent.event；开始 / 用完一个工具时状态也推一下
 fn record(agent: &Agent, event: &Event) {
+    if let Event::Stats(last) = event {
+        let mut usage = agent.usage.lock().unwrap();
+        *usage = mind::whole_turn(&usage, last);
+        return;
+    }
     let now = mind::now_ms();
     let lasted = |piece: &Value| json!(now - piece["at"].as_i64().unwrap_or(now));
     let (kind, data) = {
@@ -651,6 +660,11 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
             crate::standin::instead(Model::load_engine(agent.prefs.engine.as_deref()).map_err(|error| (State::Failed, error))?);
         if let Some(text) = instead {
             notice(agent, format!("子 Agent「{}」：{text}", agent.name));
+        }
+        // 第一段请求回来之前也说得出用的哪个
+        if agent.usage.lock().unwrap().is_null() {
+            *agent.usage.lock().unwrap() = json!({ "model": model.model });
+            publish(agent);
         }
         let context = Context {
             session: agent.session.clone(),
