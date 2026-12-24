@@ -251,6 +251,16 @@ pub fn run(
     // Windows 上的工作目录可能带 \\?\ 前缀（canonicalize 出来的）：工具给模型看的、会话改动记的路径、命令前后的扫描都用不带前缀的
     let plain = strip_verbatim(cwd);
     let cwd = plain.as_path();
+    // 干到一半工作目录没了（改名、盘拔了）：里面的一概不动，写文件会在原处另建一个空的
+    if !["get_current_time", "web_search", "fetch_url"].contains(&name)
+        && !cwd.is_dir()
+        && (name == "run_shell" || resolve(text(arguments, "path").unwrap_or("."), cwd).starts_with(cwd))
+    {
+        return Some(Outcome::failed(format!(
+            "工作目录 {} 现在找不到了（改名、删了，或者盘没接上），什么都没做。别换到别的目录接着干，先告诉用户",
+            cwd.display()
+        )));
+    }
     let working = tool_files::slash(cwd);
     let path = |key: &str| tool_files::slash(&resolve(text(arguments, key).unwrap_or("."), cwd));
     let output = |result: Result<tool_files::Output, ToolError>| match result {
@@ -528,6 +538,29 @@ pub fn shell_title() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nothing_is_done_when_the_directory_is_gone() {
+        let root = std::env::temp_dir().join(format!("edith-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let gone = root.join("改了名");
+        let does =
+            |name: &str, arguments: Value| run(name, arguments.as_object().unwrap(), &gone, &AtomicBool::new(false), "", false).unwrap();
+        for (name, arguments) in [
+            ("run_shell", json!({ "command": "touch 不该有" })),
+            ("write_file", json!({ "path": "a.txt", "content": "x" })),
+            ("write_file", json!({ "path": gone.join("a.txt"), "content": "x" })),
+            ("list_directory", json!({ "path": "." })),
+        ] {
+            let done = does(name, arguments);
+            assert!(!done.ok && done.text.contains("现在找不到了"), "{name}：{}", done.text);
+        }
+        // 别处的照样能看：好去找它改成了什么名字
+        assert!(!gone.exists() && does("list_directory", json!({ "path": root })).ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_flood_of_output_keeps_both_ends() {

@@ -535,6 +535,22 @@ fn work(session_id: String, first: Input) {
     }
 }
 
+/// 这段会话在哪个目录里干活。目录没了（改名、删掉、盘拔了）就不干：以前悄悄换到家目录，命令和写的文件全落在那里。
+/// 工作目录里面的一个（删掉的 worktree、子目录）退到工作目录；没记过目录的在家目录
+pub fn place(cwd: &str) -> Result<PathBuf, String> {
+    let (at, workspace) = (PathBuf::from(cwd), crate::home::workspace());
+    if at.is_dir() {
+        return Ok(at);
+    }
+    if cwd.is_empty() {
+        return Ok(crate::home::user_home());
+    }
+    if at.starts_with(&workspace) && workspace.is_dir() {
+        return Ok(workspace);
+    }
+    Err(format!("工作目录找不到了：{cwd}（改名、删了，或者盘没接上）。放回原处再发一次就接着干"))
+}
+
 fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value {
     let failed = |message: String| json!({ "answer": "", "stopped": false, "error": message });
     let Some(mut session) = Session::load(session_id) else { return failed(format!("没有会话 {session_id}")) };
@@ -544,8 +560,10 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         // 先存一下：别的目录里列会话的（sessions.elsewhere）读的是存档，不然头一轮做完之前没名字
         let _ = session.save();
     }
-    let cwd = PathBuf::from(&session.cwd);
-    let cwd = if cwd.is_dir() { cwd } else { crate::home::user_home() };
+    let cwd = match place(&session.cwd) {
+        Ok(cwd) => cwd,
+        Err(message) => return failed(message),
+    };
     // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
     let mut prefs = input.origin.prefs.clone();
     let expanded = if input.origin.commands && !input.interjected {

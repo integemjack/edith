@@ -246,13 +246,16 @@ fn fill(body: &str, arguments: &str, run: &mut dyn FnMut(&str) -> Option<String>
 // MARK: - 找文件
 
 /// 一次最多看多少个、多久
-const MOST: usize = 50_000;
+const MOST: usize = 200_000;
+/// 一个文件夹里先列这么多个文件，多出来的最后有地方再列：不然一个塞了十万张图的文件夹就把别处的全挤掉了
+const EACH: usize = 2_000;
 const LONGEST: Duration = Duration::from_secs(3);
 
 /// 工作目录里的文件和文件夹（相对路径，文件夹末尾带 /），浅的在前。隐藏的、依赖、构建产物不进去（同 find_files，另外认 CACHEDIR.TAG：
 /// cargo 的 target 这类）
 fn walk(root: &Path) -> Vec<String> {
     let (start, mut out, mut dirs) = (Instant::now(), Vec::new(), VecDeque::from([(root.to_path_buf(), String::new())]));
+    let mut extra = Vec::new();
     while let Some((dir, prefix)) = dirs.pop_front() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         if dir != root && dir.join("CACHEDIR.TAG").is_file() {
@@ -264,17 +267,25 @@ fn walk(root: &Path) -> Vec<String> {
             .filter(|(name, is_dir)| !name.starts_with('.') && !(*is_dir && friday_core::file_search::skips_directory(name)))
             .collect();
         names.sort();
+        let mut files = 0;
         for (name, is_dir) in names {
             let path = format!("{prefix}{name}{}", if is_dir { "/" } else { "" });
             if is_dir {
                 dirs.push_back((dir.join(&name), path.clone()));
+            } else {
+                files += 1;
             }
-            out.push(path);
+            let list = if files > EACH && !is_dir { &mut extra } else { &mut out };
+            if list.len() < MOST {
+                list.push(path);
+            }
         }
         if out.len() >= MOST || start.elapsed() > LONGEST {
             break;
         }
     }
+    extra.truncate(MOST.saturating_sub(out.len()));
+    out.append(&mut extra);
     out
 }
 
@@ -300,6 +311,9 @@ fn rank(path: &str, query: &str) -> Option<usize> {
 pub fn files(query: &str, limit: usize) -> Vec<String> {
     static LISTED: Mutex<Option<(Instant, PathBuf, Vec<String>)>> = Mutex::new(None);
     let root = home::workspace();
+    if !root.is_dir() {
+        return Vec::new();
+    }
     let mut listed = LISTED.lock().unwrap();
     if listed.as_ref().is_none_or(|(at, of, _)| at.elapsed() > Duration::from_secs(10) || *of != root) {
         let all = walk(&root);
@@ -349,6 +363,12 @@ mod tests {
             (rank("src/main.rs", "main"), rank("src/deep/domain.rs", "main"), rank("main/readme.md", "main")),
             (Some(0), Some(1), Some(2))
         );
+        // 塞了很多图的文件夹：多出来的排到最后，别处的都还在
+        for n in 0..EACH + 5 {
+            std::fs::write(root.join(format!("main/{n:05}.jpg")), "").unwrap();
+        }
+        let more = walk(&root);
+        assert!(more.len() == all.len() + EACH + 5 && more[more.len() - 7] == "src/deep/domain.rs", "{:?}", &more[more.len() - 8..]);
         assert_eq!((rank("src/main.rs", "smr"), rank("src/main.rs", "xyz"), rank("main/", "main")), (Some(3), None, Some(0)));
         let _ = std::fs::remove_dir_all(&root);
     }

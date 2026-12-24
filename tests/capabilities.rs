@@ -945,6 +945,28 @@ impl Desk {
 }
 
 /// 两个客户端开着同一段会话：一边改名、置顶、选模型、排话、换分支、删，另一边都知道；自己改的不推给自己
+/// 工作目录、放数据的地方没了（改名、拔盘）：不换到别处干活，不在原处另建一份；放回来接着干
+#[test]
+fn nothing_happens_elsewhere_when_a_directory_is_gone() {
+    let (work, home) = scratch("dir-gone");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e76";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "只聊天");
+    for (dir, says) in [(&work, "工作目录找不到了"), (&home, "放对话和设置的地方找不到了")] {
+        let away = dir.with_file_name("挪走了");
+        std::fs::rename(dir, &away).unwrap();
+        // 登记每秒看一眼，没了会补：这时不能补
+        std::thread::sleep(Duration::from_millis(1300));
+        let refused = desk.ask("sense", json!({ "text": "接着干", "kind": "user", "session": id })).unwrap_err();
+        assert!(refused.to_string().contains(says), "{refused}");
+        assert!(!dir.exists(), "{} 又被建出来了", dir.display());
+        std::fs::rename(&away, dir).unwrap();
+        desk.say(id, "只聊天");
+    }
+}
+
 #[test]
 fn a_change_in_one_client_reaches_the_other() {
     let (work, home) = scratch("two-clients");

@@ -57,6 +57,22 @@ pub fn settle() -> Result<(), String> {
     Ok(())
 }
 
+/// 数据目录这次运行里见过、现在没了（放它的盘被拔掉）：说清楚。这时什么都不往原处写——另建一份空的，盘接回来还可能挂不回老地方
+pub fn gone() -> Result<(), String> {
+    static SEEN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let root = dir();
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = seen.as_ref() == Some(&root);
+    if root.is_dir() {
+        if !known {
+            *seen = Some(root);
+        }
+    } else if known {
+        return Err(format!("放对话和设置的地方找不到了：{}（盘没接上？）。接回来再发一次就接着来", root.display()));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn running(pid: i64) -> bool {
     pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
@@ -207,6 +223,9 @@ pub fn write_private(path: &Path, value: &Value) -> Result<(), String> {
 /// 先写临时文件再换名（写到一半退出不留半份）
 pub fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    if path.starts_with(dir()) {
+        gone()?;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("建不了 {}：{}", parent.display(), why(&error)))?;
     }
@@ -225,6 +244,9 @@ pub fn hold() -> Hold {
     HELD.with_borrow_mut(|(depth, file)| {
         *depth += 1;
         if *depth > 1 {
+            return;
+        }
+        if gone().is_err() {
             return;
         }
         let _ = std::fs::create_dir_all(dir());

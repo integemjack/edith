@@ -1270,6 +1270,7 @@ impl Capability {
 
     /// sense / ask 的共同部分：会话、急缓、文字
     fn prepare(&self, params: &Value) -> Result<(String, String, Urgency, Vec<String>), Failure> {
+        home::gone().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
         home::Model::load().map_err(|message| (protocol::NO_MODEL, message))?;
         let text = params
             .get("text")
@@ -1311,6 +1312,9 @@ impl Capability {
             }
             Some(id) => Session::find(id).map(|session| session.id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?,
         };
+        if let Some(cwd) = sessions::cwd(&session) {
+            mind::place(&cwd).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+        }
         let (text, kept) = crate::secrets::take(text, crate::secrets::SAID);
         Ok((session, text, urgency, kept))
     }

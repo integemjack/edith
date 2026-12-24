@@ -112,6 +112,11 @@ pub fn exists(id: &str) -> bool {
     valid(id) && (file(id).exists() || dir().join(format!("{id}.json")).exists())
 }
 
+/// 这段会话在哪个目录里干活（不解析对话）
+pub fn cwd(id: &str) -> Option<String> {
+    head(&file(id)).map(|session| session.cwd)
+}
+
 /// 会话 id 只认 uuid 的字符（防止拼出别的路径）
 fn valid(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
@@ -334,6 +339,7 @@ impl Session {
             if !ends_with_newline(&file(&self.id)) {
                 text.insert(0, '\n');
             }
+            home::gone()?;
             std::fs::create_dir_all(dir()).map_err(|error| format!("建不了 {}：{}", dir().display(), home::why(&error)))?;
             let path = file(&self.id);
             // 一次写完一整段（O_APPEND：几个进程一起追加也不会交错在一行里）

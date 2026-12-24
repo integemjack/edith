@@ -127,6 +127,9 @@ pub fn refresh() {
         "capabilities": capabilities::names(),
         "endpoints": capabilities::endpoints(),
     });
+    if home::gone().is_err() {
+        return;
+    }
     let dir = registry_dir();
     let _ = std::fs::create_dir_all(&dir);
     restrict(&dir, 0o700);
