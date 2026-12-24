@@ -1561,6 +1561,41 @@ fn slash_commands_and_files_from_the_desktop() {
     assert_eq!((join("/pdf"), join("/没有的")), ("queued".into(), "interjected".into()));
 }
 
+/// 一轮做到一半改选权限模式：下一步就照新的（同 Friday），不等下一轮
+#[test]
+fn changing_the_mode_counts_at_once() {
+    let (work, home) = scratch("mode-now");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| drop(command.env_remove("EDITH_PERMISSION_MODE")));
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let asks = |message: &Value| message["method"] == "approve";
+    let done = |message: &Value| message["params"]["type"] == "done";
+    // 问别的时候可能已经到了
+    let until = |desk: &mut Desk, what: &str, wanted: &dyn Fn(&Value) -> bool| match desk.events.iter().position(wanted) {
+        Some(at) => desk.events.remove(at),
+        None => desk.until(what, wanted),
+    };
+    // 「完全」开始：第一步在跑时改成「计划」，第二步就要问
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    desk.ask("sense", json!({ "text": "两步测试", "kind": "user", "session": id, "mode": "full" })).unwrap();
+    until(&mut desk, "第一步在跑", &|message| message["params"]["type"] == "tool");
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
+    let asked = until(&mut desk, "要批准或者做完", &|message| asks(message) || done(message));
+    assert!(asks(&asked) && asked.to_string().contains("touch two"), "{asked}");
+    // 还没点头又改回「完全」：点了这一个，后面的不再问
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    desk.write(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "decision": "allow" } }));
+    until(&mut desk, "做完", &done);
+    // 「计划」交来的：等点头时改成「完全」，第二步不问了
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
+    desk.ask("sense", json!({ "text": "再来 两步测试", "kind": "user", "session": id, "mode": "plan" })).unwrap();
+    let asked = until(&mut desk, "第一步要批准", &asks);
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    desk.write(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "decision": "allow" } }));
+    let next = until(&mut desk, "做完或者又问", &|message| asks(message) || done(message));
+    assert!(done(&next), "{next}");
+}
+
 #[test]
 fn tools_and_memories_are_managed_from_the_desktop() {
     let (work, home) = scratch("settings");

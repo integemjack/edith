@@ -267,6 +267,10 @@ class Handler(BaseHTTPRequestHandler):
             events.append(chunk({"role": "assistant", "content": "结果：" + tools_since[-1]["content"]}, "stop"))
         elif "额度测试" in last_user:
             events.append(chunk({"role": "assistant", "content": "额度恢复了，接着做完"}, "stop"))
+        elif "两步测试" in last_user and len(tools_since) < 2:
+            # 先一步慢的，再一步写东西的
+            command = ["sleep 1 && touch one", "touch two"][len(tools_since)]
+            events.append(chunk({"tool_calls": [{"index": 0, "id": f"two_{len(tools)}", "type": "function", "function": {"name": "run_shell", "arguments": json.dumps({"command": command})}}]}, "tool_calls"))
         elif "只聊天" in last_user:
             events.append(chunk({"role": "assistant", "content": "你好，"}))
             events.append(chunk({"content": "我是 EDITH。"}, "stop"))

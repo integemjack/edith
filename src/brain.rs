@@ -95,6 +95,13 @@ pub struct Context {
     pub cause: Vec<u64>,
 }
 
+impl Context {
+    /// 现在按哪个权限模式（这一轮里用户改选了马上算数）
+    pub fn mode(&self) -> Option<String> {
+        crate::mind::mode_now(&self.session, self.prefs.mode.as_deref())
+    }
+}
+
 /// 这一轮按什么来（sense 带来的，只认全权的连接；没给的照 EDITH 自己的规则和 config.json）
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Prefs {
@@ -356,7 +363,7 @@ fn hook_input(context: &Context, cwd: &Path, fields: Value) -> Value {
     let mut input = json!({
         "session_id": context.session,
         "cwd": cwd.to_string_lossy(),
-        "permission_mode": context.prefs.mode.clone().unwrap_or_else(|| "default".into()),
+        "permission_mode": context.mode().unwrap_or_else(|| "default".into()),
     });
     if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
         input.extend(fields);
@@ -696,8 +703,7 @@ fn endpoint(model: &Model, context: &Context) -> Result<(String, String, Map<Str
     }
     let agent = context.me.as_ref().map(|me| me.id.as_str());
     let cwd = crate::home::workspace().to_string_lossy().into_owned();
-    let endpoint =
-        capabilities::model_endpoint(&model.base_url, &model.model, &context.session, agent, &cwd, context.prefs.mode.as_deref())?;
+    let endpoint = capabilities::model_endpoint(&model.base_url, &model.model, &context.session, agent, &cwd, context.mode().as_deref())?;
     let base = endpoint["baseURL"].as_str().filter(|base| !base.is_empty()).ok_or("能力回的模型地址是空的")?;
     let key = endpoint["apiKey"].as_str().map(str::to_string).unwrap_or_else(|| model.api_key.clone());
     Ok((base.trim_end_matches('/').to_string(), key, endpoint["body"].as_object().cloned().unwrap_or_default()))

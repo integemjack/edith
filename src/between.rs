@@ -363,7 +363,7 @@ fn create(arguments: &Map<String, Value>, cwd: &std::path::Path, context: &Conte
     let title = Some(field(arguments, "title")).filter(|title| !title.is_empty()).unwrap_or(message);
     session.title = title.lines().next().unwrap_or("").chars().take(40).collect();
     session.save()?;
-    let prefs = Prefs { tool_rounds: None, ..context.prefs.clone() };
+    let prefs = Prefs { tool_rounds: None, mode: context.mode(), ..context.prefs.clone() };
     let chosen = json!({ "mode": prefs.mode, "thinking": prefs.thinking, "engine": prefs.engine, "team": prefs.team });
     let _ = crate::desk::set_prefs(&session.id, &chosen);
     mind::changed(&session.id, "list");
@@ -398,7 +398,7 @@ fn write(arguments: &Map<String, Value>, context: &Context) -> Result<String, St
         return Err("message 是空的".into());
     }
     let own = Prefs::from_params(&crate::desk::prefs(&session.id));
-    let prefs = Prefs { mode: stricter(context.prefs.mode.clone(), own.mode.clone()), ..own };
+    let prefs = Prefs { mode: stricter(context.mode(), own.mode.clone()), ..own };
     let how = match send(context, &session.id, message, prefs)? {
         Disposition::Started => "发给它了，在做了",
         Disposition::Interjected => "补充进它正在做的那一轮了",

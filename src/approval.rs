@@ -461,12 +461,7 @@ pub fn check(
     if !forced && auto() {
         return Ok(!guest);
     }
-    if !forced
-        && !guest
-        && !need.private_network
-        && !need.sensitive
-        && mode_allows(name, arguments, context.prefs.mode.as_deref(), need.stop)
-    {
+    if !forced && !guest && !need.private_network && !need.sensitive && mode_allows(name, arguments, context.mode().as_deref(), need.stop) {
         return Ok(false);
     }
     // 用户这一轮打的命令（allowed-tools）放开了的

@@ -565,6 +565,11 @@ pub fn prefs(id: &str) -> Value {
     out
 }
 
+/// 这段会话上选过的权限模式（没选过是 None）
+pub fn mode_of(id: &str) -> Option<String> {
+    read()["settings"][id.to_lowercase()]["permissionMode"].as_str().map(str::to_string)
+}
+
 /// 改选的（给了哪几样改哪几样）
 pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     let given = crate::brain::Prefs::from_params(params);

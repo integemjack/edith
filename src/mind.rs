@@ -148,6 +148,8 @@ struct Input {
     turn: String,
     /// 补充没赶上那一轮（它直接答完了）、紧接着单独干的：照补充的说法交给模型
     interjected: bool,
+    /// 交来时会话上选着的权限模式（mode_now：之后又改选了没有）
+    mode: Option<String>,
 }
 
 /// 交来的原话：别的会话发来的去掉开头标来源的那一行
@@ -246,6 +248,16 @@ struct State {
     keys: bool,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
+    /// 这一轮交来时会话上选着的权限模式
+    mode: Option<String>,
+}
+
+/// 这段会话现在按哪个权限模式：这一轮交来之后用户又改选了，马上照新的（同 Friday），不等下一轮；没改照交来时给的。
+/// 派出去的子智能体也是这段会话的，一起变
+pub fn mode_now(session: &str, given: Option<&str>) -> Option<String> {
+    let now = crate::desk::mode_of(session);
+    let before = SESSIONS.lock().unwrap().get(session).map(|state| state.mode.clone());
+    if now.is_some() && before.is_some_and(|before| before != now) { now } else { given.map(str::to_string) }
 }
 
 /// 这个会话里最近交来的原话（子智能体交回的不算）
@@ -445,6 +457,12 @@ pub fn submit(
     }
     // 命令自己是一件事：正在干时排到后面，不塞进这一轮
     let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
+    let mode = crate::desk::mode_of(session);
+    // 子智能体交回的那一轮照派它的那一轮；派出去之后改选过的带上
+    let mut origin = origin;
+    if origin.kind == "agent" {
+        origin.prefs.mode = mode_now(session, origin.prefs.mode.as_deref());
+    }
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
     // 手上正是那段会话交的事：补充进去；在忙别的：排着
@@ -479,7 +497,7 @@ pub fn submit(
         other => other,
     };
     if !state.working {
-        let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false };
+        let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
         let turn = input.turn.clone();
         state.tools = input.origin.tools.clone();
         state.ask = input.origin.between.ask;
@@ -492,18 +510,18 @@ pub fn submit(
     }
     let taken = match urgency {
         Urgency::Interrupt => {
-            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false };
+            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
             let turn = input.turn.clone();
             state.queue.push_front(input);
             state.cancel.store(true, Ordering::Relaxed);
             (Disposition::Interrupted, Some(turn))
         }
         Urgency::Interject => {
-            state.interjections.push(Input { text: text.to_string(), origin, turn: state.turn.clone(), interjected: true });
+            state.interjections.push(Input { text: text.to_string(), origin, turn: state.turn.clone(), interjected: true, mode });
             (Disposition::Interjected, Some(state.turn.clone()))
         }
         _ => {
-            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false };
+            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
             let turn = input.turn.clone();
             state.queue.push_back(input);
             (Disposition::Queued, Some(turn))
@@ -525,6 +543,7 @@ fn work(session_id: String, first: Input) {
             state.text = input.text.clone();
             state.tools = input.origin.tools.clone();
             state.ask = input.origin.between.ask;
+            state.mode = input.mode.clone();
             state.cancel.clone()
         };
         let turn = input.turn.clone();
@@ -552,7 +571,8 @@ fn work(session_id: String, first: Input) {
             let origin = leftovers[0].origin.clone();
             leftovers[1..].iter().for_each(|item| crate::between::joined(item.origin.between.ask));
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
-            input = Input { text, origin, turn: new_turn_id(), interjected: true };
+            let mode = leftovers[0].mode.clone();
+            input = Input { text, origin, turn: new_turn_id(), interjected: true, mode };
             state.keep(&session_id);
             continue;
         }

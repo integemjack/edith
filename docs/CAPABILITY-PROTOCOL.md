@@ -242,7 +242,7 @@ EDITH                                  能力
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
-| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?}` | 这段会话上选的 `{mode, thinking, engine, team}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
+| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?}` | 这段会话上选的 `{mode, thinking, engine, team}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
