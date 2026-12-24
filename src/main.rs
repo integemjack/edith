@@ -250,12 +250,8 @@ fn main() {
         println!("edith {}", home::VERSION);
         return;
     }
-    // 自己叫自己来整理一张大图（pictures.rs）
-    if let [flag, path] = arguments.as_slice()
-        && flag == "--picture"
-    {
-        return pictures::main(path);
-    }
+    // 只给大脑自己的（bridge::spawn），别传给它跑的命令
+    unsafe { std::env::remove_var(bridge::NO_HOARD) };
     charset::install();
     if let Err(message) = home::settle() {
         eprintln!("edith：{message}");

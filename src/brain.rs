@@ -653,13 +653,23 @@ fn images_dropped(brain: &mut Loop, model: &Model, context: &Context, cancel: &A
 
 /// 图片读出来放进请求（整理成各家接口都收的样子，见 pictures.rs）；发不了的换成一句话，不然整个请求被打回来
 fn inline_images(mut body: Value, vision: bool) -> Value {
+    fn path_of(part: &Value) -> Option<&str> {
+        part["image_url"]["url"].as_str()?.strip_prefix(IMAGE_PREFIX)
+    }
+    let all = body["messages"].as_array().into_iter().flatten().filter_map(|message| message["content"].as_array()).flatten();
+    let from = if vision { crate::pictures::first(&all.filter_map(path_of).collect::<Vec<_>>()) } else { 0 };
+    let mut at = 0;
     for message in body["messages"].as_array_mut().into_iter().flatten() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
         let said = |text: String| vec![json!({ "type": "text", "text": text })];
         let ready = |part: Value| {
-            let Some(path) = part["image_url"]["url"].as_str().and_then(|url| url.strip_prefix(IMAGE_PREFIX)) else { return vec![part] };
+            let Some(path) = path_of(&part) else { return vec![part] };
+            at += 1;
             if !vision && Path::new(path).is_file() {
                 return said(format!("（附了一张图片：{path}；这个模型看不了图）"));
+            }
+            if at <= from {
+                return said(format!("（之前的一张图片：{path}。图太多，这次没带上；要再看就用 read_file 读它）"));
             }
             crate::pictures::parts(path).unwrap_or_else(|why| said(format!("（附过一张图片：{path}，没给你看到：{why}）")))
         };

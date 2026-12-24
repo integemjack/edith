@@ -2,6 +2,7 @@
 //! 这段会话之后每句都失败。所以发之前：照片转正，长边缩到 2000，长截图从上到下切成几张，BMP、动图换成 PNG，坏的换成一句话。
 //! 本来就合适的原样发。整理一次几百毫秒，结果记着（请求里反反复复带着它，字节还得一样，不然提示词缓存就没了）。
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -10,6 +11,8 @@ use std::time::SystemTime;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType, metadata::Orientation};
 use serde_json::{Value, json};
+
+use crate::home;
 
 /// 长边最多多少像素（一次带很多张图时，管得最严的接口就是 2000）
 const SIDE: u32 = 2000;
@@ -20,8 +23,12 @@ const MOST: u64 = 80 << 20;
 /// 长截图最多切几张、相邻的重叠多少（正好切在字中间的，下一张里还有）
 const PIECES: u32 = 10;
 const OVERLAP: u32 = 60;
-/// 记着最近几张整理好的
-const KEPT: usize = 24;
+/// 记着最近几张整理好的、一共多大（一次最多带的都放得下，不然每发一句都要重做一遍）
+const KEPT: u64 = 2 * MANY;
+const KEPT_BYTES: u64 = 2 * ALL;
+/// 一次请求最多带多少图、一共多大（base64 以后）：再多整个请求会被打回来
+const MANY: u64 = 50;
+const ALL: u64 = 20 << 20;
 
 #[derive(Clone)]
 enum Ready {
@@ -34,6 +41,13 @@ enum Ready {
 
 type Stamp = (String, Option<SystemTime>, u64);
 static READY: LazyLock<Mutex<Vec<(Stamp, Ready)>>> = LazyLock::new(Default::default);
+/// 整理过的各多大、几张：东西不留了这个也留着
+static WEIGHTS: LazyLock<Mutex<HashMap<Stamp, (u64, u64)>>> = LazyLock::new(Default::default);
+
+fn stamp(path: &str) -> Result<Stamp, String> {
+    let meta = std::fs::metadata(path).map_err(|_| "已经不在了".to_string())?;
+    Ok((path.to_string(), meta.modified().ok(), meta.len()))
+}
 
 /// 这张图在请求里的样子（一张或切开的几张）；发不了的说原因
 pub fn parts(path: &str) -> Result<Vec<Value>, String> {
@@ -42,6 +56,45 @@ pub fn parts(path: &str) -> Result<Vec<Value>, String> {
         Ready::Made(parts) => Ok(parts.to_vec()),
         Ready::Bad(why) => Err(why),
     }
+}
+
+/// 一段会话里的图从早到晚排着：从第几张起带上，再早的不带。超了就一次去掉一半，不是每来一张去一张：
+/// 前面的变一回，提示词缓存就要重来一回
+pub fn first(paths: &[&str]) -> usize {
+    // 最近几张先整理好、量准；早的用以前量过的，没量过的（刚重启）估一个
+    let weights: Vec<(u64, u64)> = paths.iter().enumerate().map(|(at, path)| weight(path, at + 8 >= paths.len())).collect();
+    let (mut from, mut size, mut count) = (0, 0, 0);
+    for (at, one) in weights.iter().enumerate() {
+        (size, count) = (size + one.0, count + one.1);
+        if size > ALL || count > MANY {
+            while from < at && (size > ALL / 2 || count > MANY / 2) {
+                (size, count) = (size - weights[from].0, count - weights[from].1);
+                from += 1;
+            }
+        }
+    }
+    from
+}
+
+/// 整理好以后多大（base64 以后）、几张
+fn weight(path: &str, sure: bool) -> (u64, u64) {
+    let Ok(stamp) = stamp(path) else { return (0, 0) };
+    if sure {
+        let _ = ready(path);
+    }
+    if let Some(known) = WEIGHTS.lock().unwrap().get(&stamp) {
+        return *known;
+    }
+    let (w, h) = image::image_dimensions(path).unwrap_or((SIDE, SIDE));
+    let pieces = if long(w, h) { u64::from(h.div_ceil(SIDE).min(PIECES)) } else { 1 };
+    // 压好的一般一个像素不到半个字节
+    let shown = u64::from(w.min(SIDE)) * u64::from(h.min(SIDE)) * pieces;
+    (stamp.2.min(shown / 2) * 4 / 3, pieces)
+}
+
+/// 长截图：整张缩小就看不清字了，要切开
+fn long(w: u32, h: u32) -> bool {
+    h > SIDE && h >= w * 5 / 2
 }
 
 /// 发得了吗（read_file 读图时先问一声）
@@ -56,60 +109,36 @@ fn part(kind: &str, bytes: &[u8]) -> Value {
     json!({ "type": "image_url", "image_url": { "url": format!("data:{kind};base64,{}", BASE64_STANDARD.encode(bytes)) } })
 }
 
+fn weigh(part: &Value) -> u64 {
+    part["image_url"]["url"].as_str().map_or(0, |url| url.len() as u64)
+}
+
 fn ready(path: &str) -> Result<Ready, String> {
-    let meta = std::fs::metadata(path).map_err(|_| "已经不在了".to_string())?;
-    let stamp = (path.to_string(), meta.modified().ok(), meta.len());
+    let stamp = stamp(path)?;
     if let Some((_, ready)) = READY.lock().unwrap().iter().find(|(known, _)| *known == stamp) {
         return Ok(ready.clone());
     }
     // 坏图让解码的库崩了也只是这张发不了
-    let here = || std::panic::catch_unwind(|| prepare(path, meta.len())).unwrap_or_else(|_| Err("图是坏的，打不开".into()));
-    let ready = elsewhere(path).unwrap_or_else(|| here().unwrap_or_else(Ready::Bad));
+    let ready = home::guarded(|| prepare(path, stamp.2)).unwrap_or_else(|_| Err("图是坏的，打不开".into())).unwrap_or_else(Ready::Bad);
+    let made = |ready: &Ready| if let Ready::Made(parts) = ready { parts.iter().map(weigh).sum() } else { 0 };
+    let known = match &ready {
+        Ready::Same(_) => (stamp.2 * 4 / 3, 1),
+        Ready::Made(parts) => (made(&ready), parts.iter().filter(|part| weigh(part) > 0).count() as u64),
+        Ready::Bad(_) => (0, 0),
+    };
+    let mut weights = WEIGHTS.lock().unwrap();
+    if weights.len() > 5000 {
+        weights.clear();
+    }
+    weights.insert(stamp.clone(), known);
+    drop(weights);
     let mut all = READY.lock().unwrap();
-    if all.len() >= KEPT {
-        all.remove(0);
-    }
     all.push((stamp, ready.clone()));
+    let mut bytes: u64 = all.iter().map(|one| made(&one.1)).sum();
+    while all.len() as u64 > KEPT || bytes > KEPT_BYTES && all.len() > 1 {
+        bytes -= made(&all.remove(0).1);
+    }
     Ok(ready)
-}
-
-/// 多少像素起交给子进程：解一张几千万像素的照片要几百兆，分配器用完自己留着，而大脑一开就是好几天
-const HEAVY: u64 = 4_000_000;
-
-/// `edith --picture <文件>`：整理一张，结果写到标准输出
-pub fn main(path: &str) {
-    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    println!(
-        "{}",
-        match prepare(path, size).unwrap_or_else(Ready::Bad) {
-            Ready::Same(kind) => json!({ "same": kind }),
-            Ready::Made(parts) => json!({ "parts": *parts }),
-            Ready::Bad(why) => json!({ "bad": why }),
-        }
-    );
-}
-
-/// 大图、要请系统转的：另起一个自己来做。小的、起不来的（测试里）：None，就在这里做
-fn elsewhere(path: &str) -> Option<Ready> {
-    let small = image::image_dimensions(path).is_ok_and(|(w, h)| u64::from(w) * u64::from(h) < HEAVY);
-    if small || cfg!(test) {
-        return None;
-    }
-    let output = std::process::Command::new(std::env::current_exe().ok()?)
-        .args(["--picture", path])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return Some(Ready::Bad("图是坏的，打不开".into()));
-    }
-    let mut made: Value = serde_json::from_slice(&output.stdout).ok()?;
-    Some(match made["parts"].take() {
-        Value::Array(parts) => Ready::Made(Arc::new(parts)),
-        _ if made["same"] == "image/png" => Ready::Same("image/png"),
-        _ if made["same"] == "image/jpeg" => Ready::Same("image/jpeg"),
-        _ => Ready::Bad(made["bad"].as_str()?.into()),
-    })
 }
 
 fn prepare(path: &str, size: u64) -> Result<Ready, String> {
@@ -142,14 +171,13 @@ fn prepare(path: &str, size: u64) -> Result<Ready, String> {
     }
     image.apply_orientation(turn);
     let (w, h) = (image.width(), image.height());
-    if h <= SIDE || h < w * 5 / 2 {
+    if !long(w, h) {
         if w.max(h) > SIDE {
             image = image.resize(SIDE, SIDE, FilterType::Triangle);
         }
         let (kind, bytes) = encode(&image, format)?;
         return Ok(Ready::Made(Arc::new(vec![part(kind, &bytes)])));
     }
-    // 长截图：整张缩小就看不清字了
     let step = SIDE - OVERLAP;
     let most = step * PIECES + OVERLAP;
     if w > SIDE || h > most {
@@ -257,6 +285,18 @@ mod tests {
         assert_eq!(look("f.png").iter().map(|one| one.2).collect::<Vec<_>>(), [2000, 2000, 1120]);
         blank(100, 60_000).save(at("g.png")).unwrap();
         assert_eq!(look("g.png").len(), 10);
+        // 带多少：一张张多起来，超了一次去掉一半，中间不变
+        let (small, tall, none) = (at("a.png"), at("g.png"), at("没有的"));
+        let from = |path: &str, n: usize| first(&vec![path; n]);
+        assert_eq!([50, 51, 76, 77].map(|n| from(&small, n)), [0, 26, 26, 52]);
+        // 长截图切成 10 张
+        assert_eq!((0..=8).map(|n| from(&tall, n)).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 0, 4, 4, 4]);
+        assert_eq!(from(&none, 100), 0);
+        // 照大小：3 MB 一张的
+        let mut heavy = std::fs::read(at("a.png")).unwrap();
+        heavy.resize(3 << 20, 0);
+        std::fs::write(at("大的.png"), heavy).unwrap();
+        assert_eq!((0..=10).map(|n| from(&at("大的.png"), n)).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 8]);
         std::fs::write(at("h.png"), "<html>404</html>").unwrap();
         std::fs::write(at("i.jpg"), &turned.get_ref()[..turned.get_ref().len() / 2]).unwrap();
         std::fs::write(at("j.png"), "").unwrap();

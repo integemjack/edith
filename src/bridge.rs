@@ -105,6 +105,9 @@ fn keep_own_pipes() {
     }
 }
 
+/// macOS 的分配器用完大块自己攥着不还（发过几十张图以后攥着四五百兆），设成 0 就还；别的系统不认，没有影响
+pub const NO_HOARD: &str = "MallocLargeCache";
+
 /// 起一个大脑进程，脱离这个进程（和这次 SSH）
 fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -113,6 +116,7 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     command
         .args(["run", "--idle", "--linger", &linger.to_string()])
         .current_dir(workspace)
+        .env(NO_HOARD, "0")
         .stdin(Stdio::null())
         .stdout(output.try_clone().map_err(|error| error.to_string())?)
         .stderr(output);
