@@ -87,6 +87,11 @@ impl State {
     }
 }
 
+/// 有大脑正在做这一轮（它一直锁着这份）
+pub fn busy(path: &Path) -> bool {
+    File::options().read(true).write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// 先清空再删：正好也打开了它、在等锁的，拿到的是空的
 pub fn discard(path: &Path, file: &File) {
     let _ = file.set_len(0);

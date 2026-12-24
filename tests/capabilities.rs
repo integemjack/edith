@@ -945,6 +945,76 @@ impl Desk {
 }
 
 /// 两个客户端开着同一段会话：一边改名、置顶、选模型、排话、换分支、删，另一边都知道；自己改的不推给自己
+/// 项目目录改了名：会话、只对这个项目的记忆、改动的基线跟到新目录；挪到别的盘上（认不准）的问一句再接
+#[test]
+fn sessions_follow_a_renamed_directory() {
+    let (work, home) = scratch("renamed");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e77";
+    let old = work.join("旧的");
+    std::fs::create_dir_all(old.join(".git")).unwrap();
+    let project = |dir: &Path| dir.to_string_lossy().replace('\\', "/");
+    let mut desk = Desk::attach(&home, model.port, &old);
+    desk.ask("sessions.create", json!({ "id": id, "cwd": old })).unwrap();
+    desk.say(id, "只聊天");
+    drop(desk);
+    let memory = |dir: &Path| json!({ "items": [{ "id": "m1", "kind": "fact", "text": "用 pnpm", "project": project(dir) }] }).to_string();
+    std::fs::write(home.join("memory.json"), memory(&old)).unwrap();
+    let data = std::fs::read_dir(home.join("projects")).unwrap().flatten().next().unwrap().path();
+    std::fs::create_dir_all(data.join("changes").join(id)).unwrap();
+    let index = json!({ "next": 1, "files": [{ "path": format!("{}/a.txt", project(&old)), "existed": false }] });
+    std::fs::write(data.join("changes").join(id).join("index.json"), index.to_string()).unwrap();
+    let archive = data.join("sessions").join(format!("{id}.jsonl"));
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options().append(true).open(&archive).unwrap().set_modified(long_ago).unwrap();
+
+    let new = work.join("新的");
+    std::fs::rename(&old, &new).unwrap();
+    std::fs::write(new.join("a.txt"), "x\n").unwrap();
+    let mut desk = Desk::attach(&home, model.port, &new);
+    let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    assert!(row["id"] == id && row["cwd"].as_str().unwrap().ends_with("新的"), "{row}");
+    // 排在原来的位置，没跳到最前
+    let updated = chrono::DateTime::parse_from_rfc3339(row["updated"].as_str().unwrap()).unwrap();
+    assert!(updated.timestamp() <= chrono::Utc::now().timestamp() - 86_000, "{updated}");
+    let changed = desk.ask("changes.list", json!({ "session": id })).unwrap();
+    assert!(changed["files"][0]["path"].as_str().unwrap().ends_with("新的/a.txt"), "{changed}");
+    assert!(std::fs::read_to_string(home.join("memory.json")).unwrap().contains("新的"));
+    assert!(!data.exists() && desk.ask("sessions.strays", json!({})).unwrap() == json!([]));
+    desk.say(id, "只聊天");
+    drop(desk);
+
+    // 那边还在干活时改名：先不接，停了再开就接过来
+    let mut busy = Desk::attach(&home, model.port, &new);
+    busy.ask("sense", json!({ "text": "慢慢说", "kind": "user", "session": id })).unwrap();
+    busy.until("写起来", |message| message["params"]["type"] == "text");
+    let newer = work.join("更新的");
+    std::fs::rename(&new, &newer).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &newer);
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap(), json!([]));
+    busy.ask("sessions.stop", json!({ "id": id })).unwrap();
+    busy.until("停下", |message| message["params"]["type"] == "done");
+    drop((busy, desk));
+    std::thread::sleep(Duration::from_secs(4));
+    let mut desk = Desk::attach(&home, model.port, &newer);
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["id"], id);
+    drop(desk);
+    std::fs::rename(&newer, &new).unwrap();
+    drop(Desk::attach(&home, model.port, &new));
+
+    // 挪到别处（换了一个目录，内容抄过去）：不自己接，问的时候给出来
+    let far = work.join("别处").join("新的");
+    std::fs::create_dir_all(far.join(".git")).unwrap();
+    std::fs::remove_dir_all(&new).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &far);
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap(), json!([]));
+    let strays = desk.ask("sessions.strays", json!({})).unwrap();
+    assert!(strays.as_array().unwrap().len() == 1 && strays[0]["count"] == 1, "{strays}");
+    assert_eq!(desk.ask("sessions.adopt", json!({ "dir": strays[0]["dir"] })).unwrap()["count"], 1);
+    assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["id"], id);
+    desk.say(id, "只聊天");
+}
+
 /// 工作目录、放数据的地方没了（改名、拔盘）：不换到别处干活，不在原处另建一份；放回来接着干
 #[test]
 fn nothing_happens_elsewhere_when_a_directory_is_gone() {

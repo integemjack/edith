@@ -310,6 +310,24 @@ pub fn recorded(session: &str, path: &str) -> bool {
     entry(&Store::of(session).read(), path).is_some()
 }
 
+/// 工作目录从 from 改到了 to：记的路径跟着改
+pub fn rebase(from: &str, to: &str) {
+    let _guard = LOCK.lock().unwrap();
+    for session in std::fs::read_dir(base()).into_iter().flatten().flatten() {
+        let store = Store(session.path());
+        let mut index = store.read();
+        let mut moved = false;
+        for file in index["files"].as_array_mut().into_iter().flatten() {
+            if let Some(path) = file["path"].as_str().and_then(|path| crate::moved::within(path, from, to)) {
+                (file["path"], moved) = (json!(path), true);
+            }
+        }
+        if moved {
+            store.write(&index);
+        }
+    }
+}
+
 /// 删会话时：基线不要了
 pub fn remove(session: &str) {
     let _ = std::fs::remove_dir_all(&Store::of(session).0);

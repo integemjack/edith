@@ -617,6 +617,40 @@ pub fn elsewhere() -> Vec<Value> {
     all.into_iter().map(|one| one.1).collect()
 }
 
+/// 一份项目数据里的会话存档
+fn files(project: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
+    all.filter(|path| path.extension().is_some_and(|kind| kind == "jsonl")).collect()
+}
+
+/// 里面的会话记着哪些目录
+pub fn cwds(project: &Path) -> Vec<String> {
+    files(project).iter().filter_map(|path| Some(head(path)?.cwd)).filter(|cwd| !cwd.is_empty()).collect()
+}
+
+/// 主人的会话有几段、最近什么时候用过
+pub fn count(project: &Path) -> (usize, String) {
+    let own: Vec<Session> = files(project).iter().filter_map(|path| head(path)).filter(|session| session.owner.is_empty()).collect();
+    (own.len(), own.iter().map(|session| session.updated.clone()).max().unwrap_or_default())
+}
+
+/// 工作目录从 from 改到了 to：会话记的目录跟着改（只补一行，修改时间照旧：列表按它排）
+pub fn rebase(from: &Path, to: &Path) {
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    for path in files(&home::project_dir()) {
+        let Some(cwd) = head(&path).and_then(|session| crate::moved::within(&session.cwd, &from, &to)) else { continue };
+        let line = json!({ "type": "meta", "cwd": cwd });
+        let text = if ends_with_newline(&path) { format!("{line}\n") } else { format!("\n{line}\n") };
+        let time = std::fs::metadata(&path).and_then(|meta| meta.modified());
+        if let Ok(mut handle) = std::fs::OpenOptions::new().append(true).open(&path)
+            && std::io::Write::write_all(&mut handle, text.as_bytes()).is_ok()
+            && let Ok(time) = time
+        {
+            let _ = handle.set_modified(time);
+        }
+    }
+}
+
 /// 这个工作目录最近的一个会话（-c / --continue 接它；只看主人的）
 pub fn latest() -> Option<Session> {
     list().iter().find(|session| session.owner.is_empty()).and_then(|session| Session::load(&session.id))

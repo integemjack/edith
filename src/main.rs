@@ -59,6 +59,7 @@ mod memory;
 mod merge;
 mod migrate;
 mod mind;
+mod moved;
 mod pack;
 mod permissions;
 mod protocol;
@@ -317,6 +318,9 @@ fn main() {
     home::set_workspace(workspace);
     for note in migrate::run() {
         eprintln!("\x1b[2m（升级：{note}）\x1b[0m");
+    }
+    if starts_brain {
+        moved::follow();
     }
     match command.as_str() {
         "sessions" if options.words.len() == 1 => list_sessions(),

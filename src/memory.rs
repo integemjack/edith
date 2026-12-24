@@ -66,6 +66,19 @@ fn new_id(items: &[Value]) -> String {
     }
 }
 
+/// 工作目录从 from 改到了 to：只对那个项目的几条跟过来
+pub fn rebase(from: &str, to: &str) -> Result<(), String> {
+    let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
+    let mut items = book().load();
+    let mut moved = false;
+    for item in &mut items {
+        if let Some(project) = crate::moved::within(text(item, "project"), from, to) {
+            (item["project"], moved) = (json!(project), true);
+        }
+    }
+    if moved { book().store(&items) } else { Ok(()) }
+}
+
 /// 一行给模型看的：「- [偏好] 正文 [m1a2b]（2026-10-24，常驻）」
 fn line(item: &Value, here: &str) -> String {
     let mut notes = vec![text(item, "updated_at").get(..10).unwrap_or("").to_string()];

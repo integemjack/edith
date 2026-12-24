@@ -889,7 +889,8 @@ impl Capability {
             | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
             | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
             | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove"
-            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
+            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays"
+            | "sessions.adopt"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -920,6 +921,11 @@ impl Capability {
             "defs.remove" => crate::defs::remove(params).map(|_| json!({})).map_err(invalid),
             "sessions.search" => Ok(Value::Array(sessions::search(params["query"].as_str().unwrap_or("")))),
             "sessions.elsewhere" => Ok(Value::Array(sessions::elsewhere())),
+            "sessions.strays" => Ok(Value::Array(crate::moved::strays())),
+            "sessions.adopt" => {
+                let dir = params["dir"].as_str().ok_or_else(|| invalid("要给 dir"))?;
+                Ok(json!({ "count": crate::moved::adopt(dir).map_err(|message| (protocol::INTERNAL_ERROR, message))? }))
+            }
             "commands.list" => Ok(crate::commands::list()),
             "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
@@ -1271,6 +1277,8 @@ impl Capability {
     /// sense / ask 的共同部分：会话、急缓、文字
     fn prepare(&self, params: &Value) -> Result<(String, String, Urgency, Vec<String>), Failure> {
         home::gone().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+        // 整个工作目录没了先说这个：会话可能已经跟着它到新目录去了，说「没有会话」看不懂
+        mind::place(&home::workspace().to_string_lossy()).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
         home::Model::load().map_err(|message| (protocol::NO_MODEL, message))?;
         let text = params
             .get("text")
