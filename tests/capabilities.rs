@@ -1561,6 +1561,8 @@ fn commands_and_skills_that_plugins_bring() {
     // 关掉了：不是装来给它看的了
     let asked = say(&mut desk, &format!(r#"调用工具 read_file 参数 {{"path":"{root}/scripts/say.sh"}}"#));
     assert!(asked.contains("读敏感的文件"), "{asked}");
+    // 没人点头它会一直等：停掉，别留在后台
+    desk.ask("sessions.stop", json!({ "id": id })).unwrap();
 }
 
 #[test]
