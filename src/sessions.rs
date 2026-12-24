@@ -112,6 +112,21 @@ pub fn remove(id: &str) -> bool {
     removed
 }
 
+/// 它下面的几段会话：先上后下，同一层先开的在前
+pub fn below(id: &str) -> Vec<String> {
+    let mut all = list();
+    all.retain(|session| session.owner.is_empty() && !session.parent.is_empty());
+    all.sort_by_key(|session| session.born);
+    let (mut order, mut at) = (vec![id.to_string()], 0);
+    while at < order.len() {
+        let kids: Vec<String> =
+            all.iter().filter(|kid| kid.parent == order[at] && !order.contains(&kid.id)).map(|kid| kid.id.clone()).collect();
+        order.extend(kids);
+        at += 1;
+    }
+    order.split_off(1)
+}
+
 /// 有没有这段会话（不读它）
 pub fn exists(id: &str) -> bool {
     valid(id) && (file(id).exists() || dir().join(format!("{id}.json")).exists())

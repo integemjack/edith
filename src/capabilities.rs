@@ -868,6 +868,13 @@ impl Capability {
         }
     }
 
+    /// 参数里写着连下面的几段一起（kids）：是哪几段
+    fn kids(&self, id: &str, params: &Value) -> Vec<String> {
+        let mut kids = if params["kids"] == true { sessions::below(id) } else { Vec::new() };
+        kids.retain(|kid| self.owns(kid));
+        kids
+    }
+
     fn handle(&self, method: &str, params: &Value) -> Result<Value, Failure> {
         let reply = self.perform(method, params)?;
         self.tell(method, params, &reply);
@@ -1138,7 +1145,7 @@ impl Capability {
                     value["total"] = json!(session.history.len());
                     value["history"] = json!(session.history[part]);
                 }
-                value["working"] = json!(mind::working(&session.id));
+                value["working"] = json!(mind::current(&session.id).map(|(turn, _)| turn));
                 value["focus"] = json!(session.id == mind::focus());
                 Ok(value)
             }
@@ -1156,7 +1163,12 @@ impl Capability {
                 if !self.owns(&id) {
                     return Err((protocol::NOT_PERMITTED, "没有权限：只能停下自己名下的会话".into()));
                 }
-                Ok(json!({ "stopping": mind::stop(&id) }))
+                // kids：连下面的几段一起停。先停上面的：下面的回话送上来就只记下了
+                let mut stopping = mind::stop(&id);
+                for kid in self.kids(&id, params) {
+                    stopping |= mind::stop(&kid);
+                }
+                Ok(json!({ "stopping": stopping }))
             }
             // 分叉、截短、换历史（Friday 的分叉、改一条重发、切分支、重试）：在干活的会话不动
             "sessions.fork" | "sessions.truncate" | "sessions.copy" => {
@@ -1223,13 +1235,22 @@ impl Capability {
                 let session =
                     Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 // 停下后等这一轮收完（它结束时会存档，删早了又被写回来）；不等派出去的子 Agent（停了，交回时会话已经没了）
-                if mind::stop(&session.id) {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    while mind::working(&session.id).is_some() && std::time::Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                // kids：下面的几段一起删，都停下了再删
+                let kids = self.kids(&session.id, params);
+                let all = || std::iter::once(&session.id).chain(&kids);
+                for id in all() {
+                    mind::stop(id);
                 }
-                Ok(json!({ "removed": sessions::remove(&session.id) }))
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while all().any(|id| mind::working(id).is_some()) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let removed = sessions::remove(&session.id);
+                let kids: Vec<&String> = kids.iter().filter(|kid| sessions::remove(kid)).collect();
+                for kid in &kids {
+                    mind::emit(kid, "", CHANGED, json!({ "what": "gone", "by": self.name }));
+                }
+                Ok(json!({ "removed": removed, "kids": kids }))
             }
             // 子 Agent（team.rs）：在跑的、它们的运行记录；停掉、追加指示
             "agents.list" => {

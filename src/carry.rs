@@ -315,21 +315,6 @@ fn attached(history: &[Value], root: &Path) -> Vec<(String, String)> {
 
 // MARK: 给
 
-/// 下面的几段会话：先上后下，同一层先开的在前
-fn below_it(id: &str) -> Vec<Session> {
-    let mut all = crate::sessions::list();
-    all.retain(|session| session.owner.is_empty() && !session.parent.is_empty());
-    all.sort_by_key(|session| session.born);
-    let (mut order, mut at) = (vec![id.to_string()], 0);
-    while at < order.len() {
-        let kids: Vec<String> =
-            all.iter().filter(|kid| kid.parent == order[at] && !order.contains(&kid.id)).map(|kid| kid.id.clone()).collect();
-        order.extend(kids);
-        at += 1;
-    }
-    order[1..].iter().filter_map(|id| Session::load(id)).collect()
-}
-
 /// 一段会话自己的东西。said、all 里添上它说过的（找提到的附件用）
 fn talk(session: &Session, said: &mut String, all: &mut Vec<Value>) -> Value {
     let agents = crate::team::list(Some(&session.id));
@@ -411,7 +396,7 @@ fn give(dir: &str, id: &str, list: bool, pick: bool) -> Result<(), String> {
     let within = cwd.starts_with(&workspace) && !cwd.starts_with(home::workspace_data());
     let root = if within || !cwd.is_dir() { workspace } else { cwd };
     let mut talks = vec![session];
-    talks.extend(below_it(id));
+    talks.extend(crate::sessions::below(id).iter().filter_map(|id| Session::load(id)));
     let (mut said, mut all) = (String::new(), Vec::new());
     let mut heads: Vec<Value> = talks.iter().map(|session| talk(session, &mut said, &mut all)).collect();
     let mut listed = project(&root);

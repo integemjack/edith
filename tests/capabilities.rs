@@ -1968,6 +1968,99 @@ fn a_session_opens_others_and_talks_to_them() {
     assert!(rows(&mut desk).iter().any(|row| row["id"] == small.as_str()));
 }
 
+/// 收到「做完了」马上来问，不再说它在干（还要给开它的会话送回话，得过一会才真闲下来）
+#[test]
+fn a_finished_turn_is_not_listed_as_working() {
+    let (work, home) = scratch("over");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let top = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let call = format!("调用工具 create_session 参数 {}", json!({ "message": "只聊天", "title": "小的" }));
+    let mut wrong = 0;
+    for _ in 0..12 {
+        desk.events.clear();
+        desk.ask("sense", json!({ "session": top, "text": call, "kind": "user" })).unwrap();
+        let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] != top.as_str();
+        let kid = match desk.events.iter().find(|message| done(message)) {
+            Some(message) => message.clone(),
+            None => desk.until("下面那段做完", done),
+        }["params"]["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rows = desk.ask("sessions.list", json!({})).unwrap();
+        wrong += rows.as_array().unwrap().iter().any(|row| row["id"] == kid.as_str() && row["working"] == true) as usize;
+        wrong += !desk.ask("sessions.get", json!({ "id": kid })).unwrap()["working"].is_null() as usize;
+        let since = std::time::Instant::now();
+        while desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().iter().any(|row| row["working"] == true) {
+            assert!(since.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(wrong, 0);
+}
+
+/// 主会话连下面的几段一起停、一起删：停下了的主会话不又自己干起来，别的会话不动
+#[test]
+fn a_family_stops_and_goes_together() {
+    let (work, home) = scratch("family");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let rows = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().clone();
+    let start = |desk: &mut Desk, parent: Option<&str>| {
+        let made = desk.ask("sessions.create", json!({ "cwd": work, "parent": parent })).unwrap()["id"].as_str().unwrap().to_string();
+        desk.ask("sense", json!({ "session": made, "text": "慢", "kind": "user" })).unwrap();
+        made
+    };
+    let top = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    desk.say(&top, &format!("{}调用工具 create_session 参数 {}", "，".repeat(40), json!({ "message": "慢", "title": "久的" })));
+    let kid = rows(&mut desk).iter().find(|row| row["parent"] == top.as_str()).unwrap()["id"].as_str().unwrap().to_string();
+    let (deep, other) = (start(&mut desk, Some(&kid)), start(&mut desk, None));
+    let busy = |desk: &mut Desk| {
+        let mut busy: Vec<String> =
+            rows(desk).iter().filter(|row| row["working"] == true).map(|row| row["id"].as_str().unwrap().into()).collect();
+        busy.sort();
+        busy
+    };
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    assert_eq!(busy(&mut desk), sorted(vec![kid.clone(), deep.clone(), other.clone()]));
+    assert_eq!(desk.ask("sessions.stop", json!({ "id": top, "kids": true })).unwrap()["stopping"], true);
+    let since = std::time::Instant::now();
+    while busy(&mut desk) != [other.clone()] {
+        assert!(since.elapsed() < Duration::from_secs(5), "没都停下：{:?}", busy(&mut desk));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(busy(&mut desk), [other.clone()], "又自己干起来了");
+    let history = desk.ask("sessions.get", json!({ "id": top })).unwrap()["history"].as_array().unwrap().clone();
+    assert!(history.last().unwrap()["content"].as_str().unwrap().contains("被停下了"), "{history:?}");
+
+    // 中间那段干完了、在等下面的：停下时它说过的带回来
+    let inner = format!("调用工具 create_session 参数 {}", json!({ "message": "慢", "title": "底下的" }));
+    desk.say(&top, &format!("{}调用工具 send_to_session 参数 {}", "，".repeat(40), json!({ "id": kid[..8], "message": inner })));
+    let since = std::time::Instant::now();
+    while busy(&mut desk).contains(&kid) || busy(&mut desk).len() < 2 {
+        assert!(since.elapsed() < Duration::from_secs(5), "底下的没开起来：{:?}", busy(&mut desk));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    desk.ask("sessions.stop", json!({ "id": top, "kids": true })).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let history = desk.ask("sessions.get", json!({ "id": top })).unwrap()["history"].as_array().unwrap().clone();
+    let last = history.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("没做完") && !last.contains("用户停下了它"), "{last}");
+    let bottom = rows(&mut desk).iter().find(|row| row["title"] == "底下的").unwrap()["id"].as_str().unwrap().to_string();
+
+    desk.ask("sense", json!({ "session": deep, "text": "慢", "kind": "user" })).unwrap();
+    let gone = desk.ask("sessions.remove", json!({ "id": top, "kids": true })).unwrap();
+    assert_eq!(gone, json!({ "removed": true, "kids": [kid, deep, bottom] }));
+    std::thread::sleep(Duration::from_millis(400));
+    let left: Vec<Value> = rows(&mut desk).into_iter().map(|row| row["id"].clone()).collect();
+    assert_eq!(left, [json!(other)], "停下的那轮又存了回来");
+}
+
 /// 工作流半路停：没轮到的那步也告诉界面停了（不然一直「等着」）；单独停没轮到的那步，马上算数、到时候不跑
 #[test]
 fn workflow_steps_not_started_yet_can_be_stopped() {

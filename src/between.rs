@@ -52,6 +52,8 @@ struct Ask {
     cause: Vec<u64>,
     /// 那边做过这一轮了，在等派出去的
     done: bool,
+    /// 那时候说的
+    said: String,
     /// 发的那边被用户停下了：回来了只记下，不接着做
     quiet: bool,
     /// 正在送回去（送到了才拿掉：那边这时候做完一轮，知道还有话在路上）
@@ -121,6 +123,7 @@ fn send(context: &Context, to: &str, message: &str, prefs: Prefs) -> Result<Disp
         hops,
         cause: context.cause.clone(),
         done: false,
+        said: String::new(),
         quiet: false,
         leaving: false,
     };
@@ -182,14 +185,15 @@ fn leave(asks: &mut [Ask], ready: impl Fn(&Ask) -> bool) -> Vec<Ask> {
 /// 一轮做完了：该回的送回去。派出去的子智能体、为它问了别的会话还没回来的，先等着。more：交回来的还有没看的，接着就是下一轮
 pub fn finished(session: &str, ask: u64, turn: &Value, more: bool) {
     let stopped = turn["stopped"] == true;
+    let answer = turn["answer"].as_str().unwrap_or("").trim();
     let out = more || crate::team::out(session) > 0;
     let ready = {
         let mut asks = ASKS.lock().unwrap();
         asks.iter_mut().filter(|one| one.n == ask).for_each(|one| one.done = true);
+        asks.iter_mut().filter(|one| one.to == session && one.done).for_each(|one| one.said = answer.into());
         let waiting: HashSet<u64> = asks.iter().filter(|one| one.from == session).flat_map(|one| one.cause.clone()).collect();
         leave(&mut asks, |one| one.to == session && one.done && (stopped || !out && !waiting.contains(&one.n)))
     };
-    let answer = turn["answer"].as_str().unwrap_or("").trim();
     let (how, said) = match turn["error"].as_str() {
         Some(error) => ("没做成", error),
         None if stopped => ("被停下了，没做完", answer),
@@ -209,6 +213,10 @@ pub fn stopped(session: &str, running: u64) {
         }
         leave(&mut asks, |ask| ask.to == session && now.as_ref() != Some(&ask.from))
     };
+    // 做过、在等派出去的：说过的带回去
+    let (waited, dropped): (Vec<Ask>, Vec<Ask>) = dropped.into_iter().partition(|ask| ask.done && !ask.said.is_empty());
+    let said = waited.first().map(|ask| ask.said.clone()).unwrap_or_default();
+    reply(session, waited, "被停下了，没做完", &said);
     reply(session, dropped, "被停下了，没做", "（用户停下了它）");
 }
 

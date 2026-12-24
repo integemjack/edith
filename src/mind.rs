@@ -225,6 +225,8 @@ type Listener = Arc<dyn Fn(&Envelope) + Send + Sync>;
 #[derive(Default)]
 struct State {
     working: bool,
+    /// 这一轮已经说了做完，在收尾（给别的会话送回话、看有没有下一轮）
+    over: bool,
     turn: String,
     cancel: Arc<AtomicBool>,
     /// 等着塞进这一轮的（还是原话，塞的时候再包）
@@ -390,9 +392,9 @@ pub fn dequeue(session: &str, turn: &str) -> bool {
     true
 }
 
-/// 在干的那一轮：(轮, 交来的原话)
+/// 在干的那一轮：(轮, 交来的原话)。说了做完的不算：界面收到做完马上来问，再答「在干」就没人告诉它停了
 pub fn current(session: &str) -> Option<(String, String)> {
-    SESSIONS.lock().unwrap().get(session).filter(|state| state.working).map(|state| (state.turn.clone(), state.text.clone()))
+    SESSIONS.lock().unwrap().get(session).filter(|state| state.working && !state.over).map(|state| (state.turn.clone(), state.text.clone()))
 }
 
 /// 有会话在干活（含派出去的子智能体）
@@ -481,8 +483,8 @@ pub fn submit(
         let turn = input.turn.clone();
         state.tools = input.origin.tools.clone();
         state.ask = input.origin.between.ask;
-        state.working = true;
-        state.turn = turn.clone();
+        (state.working, state.over) = (true, false);
+        (state.turn, state.text) = (turn.clone(), text.to_string());
         state.cancel = Arc::new(AtomicBool::new(false));
         let session = session.to_string();
         std::thread::spawn(move || work(session, input));
@@ -518,6 +520,7 @@ fn work(session_id: String, first: Input) {
         let cancel = {
             let mut sessions = SESSIONS.lock().unwrap();
             let state = sessions.entry(session_id.clone()).or_default();
+            state.over = false;
             state.turn = input.turn.clone();
             state.text = input.text.clone();
             state.tools = input.origin.tools.clone();
@@ -529,6 +532,9 @@ fn work(session_id: String, first: Input) {
         let done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
             .unwrap_or_else(|message| json!({ "answer": "", "stopped": false, "error": message }));
         forget(&session_id);
+        if let Some(state) = SESSIONS.lock().unwrap().get_mut(&session_id) {
+            state.over = true;
+        }
         emit(&session_id, &turn, "done", done.clone());
         // 交回来的、来不及塞进这一轮的：接着就是下一轮
         let more = SESSIONS
