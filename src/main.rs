@@ -72,6 +72,7 @@ mod secrets;
 mod sessions;
 mod skills;
 mod space;
+mod standin;
 mod subagents;
 mod sweep;
 mod team;

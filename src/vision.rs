@@ -441,6 +441,8 @@ mod tests {
 
     fn model(online: bool, settled: bool) -> Model {
         Model {
+            id: String::new(),
+            title: String::new(),
             base_url: if online { "https://probe.example/v1".into() } else { "power://llm".into() },
             api_key: String::new(),
             model: format!("m-{online}-{settled}"),
@@ -451,6 +453,7 @@ mod tests {
             vision_settled: settled,
             extra_body: String::new(),
             secret_name: String::new(),
+            stands_for: None,
         }
     }
 

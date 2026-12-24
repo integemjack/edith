@@ -137,6 +137,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
                     return
                 break
+        # 名字是 used-up 开头的模型：旁边没有 .charged 时说余额 / 几小时的上限用完了，一小时后恢复（换一个接着做、等恢复用）
+        if body.get("model", "").startswith("used-up") and not os.path.exists(LOG + ".charged"):
+            payload = json.dumps({"error": {"code": "1308", "message": "已达到 5 小时的使用上限"}}, ensure_ascii=False).encode()
+            self.send_response(429); self.send_header("Content-Type", "application/json"); self.send_header("Retry-After", "3600")
+            self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+            return
+        # 名字是 locked 开头的模型：密钥不对
+        if body.get("model", "").startswith("locked"):
+            payload = json.dumps({"error": {"message": "Invalid API key"}}).encode()
+            self.send_response(401); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+            return
         # 「额度测试」：第一次回智谱的 1308（几小时的使用上限用完，带 Retry-After），之后照常回一句
         if "额度测试" in last_user and not os.path.exists(LOG + ".quota"):
             open(LOG + ".quota", "w").close()

@@ -7,6 +7,7 @@
 use std::sync::Mutex;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use friday_core::quota::WaitKind;
 use serde_json::{Map, Value, json};
 
 use crate::home;
@@ -94,9 +95,9 @@ pub fn rate_limit_windows(header: &dyn Fn(&str) -> Option<String>, now: DateTime
     windows
 }
 
-/// 改一条记录、写回文件；返回改完的记录
+/// 改一条记录、写回文件；返回改完的记录。edith-friday 查到额度恢复了也写它：两边拿同一把锁
 fn update(path: &std::path::Path, key: &str, change: impl FnOnce(&mut Map<String, Value>)) -> Value {
-    let _guard = LOCK.lock().unwrap();
+    let (_hold, _guard) = (home::hold(), LOCK.lock().unwrap());
     let mut file = home::read_json(path).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !file["services"].is_object() {
         file["services"] = json!({});
@@ -162,6 +163,39 @@ fn note_quota_at(
     });
 }
 
+/// 额度用完了、还没到恢复的时候（同 Friday 的 engineRest）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rest {
+    pub kind: WaitKind,
+    /// 服务说的几点恢复
+    pub known: Option<DateTime<Utc>>,
+    /// 歇到几点：没说几点恢复的，到头一次再试的时候
+    pub until: DateTime<Utc>,
+}
+
+pub fn resting(base_url: &str, secret_name: &str, now: DateTime<Utc>) -> Option<Rest> {
+    resting_at(&path(), base_url, secret_name, now)
+}
+
+fn resting_at(path: &std::path::Path, base_url: &str, secret_name: &str, now: DateTime<Utc>) -> Option<Rest> {
+    let file = home::read_json(path)?;
+    let entry = &file["services"][observed_key(base_url, secret_name)];
+    let quota = parse(entry["quotaAt"].as_str())?;
+    if parse(entry["okAt"].as_str()).is_some_and(|ok| ok > quota) {
+        return None;
+    }
+    let kind = if entry["quotaKind"] == "balance" { WaitKind::Balance } else { WaitKind::Usage };
+    let known = parse(entry["resumeAt"].as_str()).filter(|resume| *resume > quota);
+    let until = known.unwrap_or(quota + chrono::Duration::seconds(friday_core::quota::probe_delay(kind, 1) as i64));
+    (until > now).then_some(Rest { kind, known, until })
+}
+
+/// since 之后这家又有请求成功了，或者 edith-friday 查到恢复了（充了值、提前重置）
+pub fn recovered(base_url: &str, secret_name: &str, since: DateTime<Utc>) -> bool {
+    let file = home::read_json(&path()).unwrap_or_default();
+    parse(file["services"][observed_key(base_url, secret_name)]["okAt"].as_str()).is_some_and(|ok| ok > since)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +226,14 @@ mod tests {
         note_quota_at(&file, "https://x/v1", "K", "usage", Some(now + chrono::Duration::hours(1)), now + chrono::Duration::seconds(1));
         assert!(note_success_at(&file, "https://x/v1/", "K", &headers, now + chrono::Duration::seconds(2)), "用完之后头一次成功");
         assert!(!note_success_at(&file, "https://x/v1", "K", &none, now + chrono::Duration::seconds(3)));
+        let rest = |seconds: i64| resting_at(&file, "https://x/v1", "K", now + chrono::Duration::seconds(seconds));
+        assert_eq!(rest(3), None, "恢复了");
+        note_quota_at(&file, "https://x/v1", "K", "balance", None, now + chrono::Duration::seconds(4));
+        let until = now + chrono::Duration::seconds(1804);
+        assert_eq!(rest(5), Some(Rest { kind: WaitKind::Balance, known: None, until }), "没说几点：歇到头一次再试的时候");
+        assert_eq!((rest(1803).is_some(), rest(1805)), (true, None), "到点了再试一次");
+        note_quota_at(&file, "https://x/v1", "K", "usage", Some(now + chrono::Duration::hours(1)), now + chrono::Duration::seconds(1));
+        assert_eq!(resting_at(&file, "https://x/v1", "别的", now), None);
         let file: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let entry = &file["services"]["https://x/v1|K"];
         assert_eq!((entry["quotaKind"].as_str(), entry["resumeAt"].as_str()), (Some("usage"), Some("2026-11-10T11:00:00Z")));

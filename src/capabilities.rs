@@ -746,7 +746,8 @@ impl Capability {
     /// 做成了的这件事让哪段会话变了、变了什么：告诉别的连接（自己改的自己知道）
     fn tell(&self, method: &str, params: &Value, reply: &Value) {
         // 模型表不属于哪段会话：会话是空的
-        if matches!(method, "models.save" | "models.remove" | "models.default") || method == "sessions.touch" && params["what"] == "models"
+        if matches!(method, "models.save" | "models.remove" | "models.default" | "models.fallback")
+            || method == "sessions.touch" && params["what"] == "models"
         {
             return mind::emit("", "", CHANGED, json!({ "what": "models", "by": self.name }));
         }
@@ -891,14 +892,14 @@ impl Capability {
             "sense" => self.sense(params),
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
-            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "modes.default" | "prompt.own"
-            | "prompt.stops" | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename"
-            | "sessions.search" | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list"
-            | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
-            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
-            | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove"
-            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays"
-            | "sessions.adopt"
+            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "models.fallback"
+            | "sessions.retry" | "modes.default" | "prompt.own" | "prompt.stops" | "sessions.prefs" | "sessions.branches"
+            | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search" | "sessions.elsewhere" | "files.put"
+            | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch"
+            | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set"
+            | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin"
+            | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan"
+            | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays" | "sessions.adopt"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -911,6 +912,8 @@ impl Capability {
                 change(id).map_err(invalid)?;
                 Ok(json!({}))
             }
+            "models.fallback" => crate::desk::set_fallback(params).map(|_| json!({})).map_err(invalid),
+            "sessions.retry" => Ok(json!({ "retrying": crate::standin::nudge(params["id"].as_str().unwrap_or("")) })),
             "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
             "prompt.stops" => crate::desk::stops(params["key"].as_str(), params["on"] == true).map_err(invalid),
             "prompt.own" => crate::desk::own_prompt(params["text"].as_str()).map_err(invalid),

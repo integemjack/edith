@@ -645,8 +645,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if let Some(engine) = expanded.as_ref().and_then(|command| command.engine.clone()) {
         prefs.engine = Some(engine);
     }
-    let model = match Model::load_engine(prefs.engine.as_deref()) {
-        Ok(model) => model,
+    let (mut model, instead) = match Model::load_engine(prefs.engine.as_deref()) {
+        Ok(model) => crate::standin::instead(model),
         Err(message) => return failed(message),
     };
     // v2.86 存档里是原样的历史：每轮开头成批整理较早的部分怎么交给模型（folds.rs），照标记拼出这一轮的那份
@@ -723,7 +723,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut on_event = |mut event: Event| {
         if let Event::Stats(last) = &mut event {
             let before = stats.lock().unwrap().take();
-            last["turn"] = whole_turn(before.as_ref().map_or(&Value::Null, |stats| &stats["turn"]), last, &model.model);
+            last["turn"] = whole_turn(before.as_ref().map_or(&Value::Null, |stats| &stats["turn"]), last);
         }
         recorder.lock().unwrap().on(&event);
         step(&mut steps.lock().unwrap(), &event);
@@ -784,6 +784,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     if !change.is_empty() {
         emit(session_id, &input.turn, "notice", json!({ "text": change.notice() }));
     }
+    if let Some(text) = instead {
+        emit(session_id, &input.turn, "notice", json!({ "text": text }));
+    }
     let history = crate::folds::render(&session.history, &session.folds, echoes);
     let mut turn = brain::run(&model, history, &text, &input.origin.images, &cwd, cancel, &context, &mut on_event, &mut interject);
     pending.lock().unwrap().extend(turn.appended.iter().cloned());
@@ -793,13 +796,18 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut checked = std::collections::HashSet::new();
     // 计划模式交的就是计划：不追「只交了方案」这类提醒（同 Friday）。Claude Code 的模型不追：活是它自己的智能体干的，
     // 它停下来问权限时那句「回复『允许』…」又像在把事交回给用户——追的提醒会被桥当成用户说的下一句（同 Friday）
-    let agent_power = brain::is_agent_power(&model);
-    while !agent_power && !turn.stopped && turn.error.is_none() && !cancel.load(Ordering::Relaxed) && !context.prefs.plan() {
+    while !brain::is_agent_power(&turn.model)
+        && !turn.stopped
+        && turn.error.is_none()
+        && !cancel.load(Ordering::Relaxed)
+        && !context.prefs.plan()
+    {
         let followup = crate::checks::main_followup(&request, &recorder.lock().unwrap().blocks, delegates, &checked);
         let Some(followup) = followup else { break };
         checked.insert(followup.kind);
         emit(session_id, &input.turn, "notice", json!({ "text": followup.notice }));
         let previous = turn.answer.clone();
+        model = turn.model;
         turn = brain::run(&model, turn.history, &followup.prompt, &[], &cwd, cancel, &context, &mut on_event, &mut interject);
         pending.lock().unwrap().extend(turn.appended.iter().cloned());
         if turn.answer.trim().is_empty() {
@@ -808,7 +816,12 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     }
     // 一轮结束时的钩子（能力管的 Stop）：不让停就把它说的当一条用户消息接着做，最多 3 次（同 Friday）
     for round in 0..3 {
-        if agent_power || turn.stopped || turn.error.is_some() || cancel.load(Ordering::Relaxed) || !crate::capabilities::has_hook("Stop") {
+        if brain::is_agent_power(&turn.model)
+            || turn.stopped
+            || turn.error.is_some()
+            || cancel.load(Ordering::Relaxed)
+            || !crate::capabilities::has_hook("Stop")
+        {
             break;
         }
         let fields = json!({
@@ -825,6 +838,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         emit(session_id, &input.turn, "notice", json!({ "text": format!("一轮结束的钩子让智能体接着做：{first}") }));
         let prompt = prompts::text("hooks.stop", &[("reason".to_string(), outcome.reason)].into_iter().collect(), None);
         let previous = turn.answer.clone();
+        model = turn.model;
         turn = brain::run(&model, turn.history, &prompt, &[], &cwd, cancel, &context, &mut on_event, &mut interject);
         pending.lock().unwrap().extend(turn.appended.iter().cloned());
         if turn.answer.trim().is_empty() {
@@ -898,11 +912,11 @@ pub const STEPS: &str = "x_edith_steps";
 pub const STATS: &str = "x_edith_stats";
 
 /// 这一轮到现在各段请求加起来（stats 里的 `turn`）。waits：等首个 token 的时间分得出来的有几段（没真正流式输出的分不出）
-fn whole_turn(before: &Value, last: &Value, model: &str) -> Value {
+fn whole_turn(before: &Value, last: &Value) -> Value {
     let count = |key: &str| before[key].as_i64().unwrap_or(0) + last[key].as_i64().unwrap_or(0);
     let seconds = |key: &str| before[key].as_f64().unwrap_or(0.0) + last[key].as_f64().unwrap_or(0.0);
     json!({
-        "model": model,
+        "model": last["model"],
         "requests": before["requests"].as_i64().unwrap_or(0) + 1,
         "promptTokens": count("promptTokens"),
         "generatedTokens": count("generatedTokens"),
@@ -1035,11 +1049,12 @@ mod tests {
 
     #[test]
     fn a_turn_adds_up_its_requests() {
-        let one = |prompt: i64, wait: f64| json!({ "promptTokens": prompt, "generatedTokens": 30, "cachedTokens": 1000, "promptTime": wait, "generateTime": 2.0 });
-        let first = whole_turn(&Value::Null, &one(1200, 1.5), "a");
-        let both = whole_turn(&first, &one(1400, 0.0), "a");
+        let one = |model: &str, prompt: i64, wait: f64| json!({ "model": model, "promptTokens": prompt, "generatedTokens": 30, "cachedTokens": 1000, "promptTime": wait, "generateTime": 2.0 });
+        let first = whole_turn(&Value::Null, &one("a", 1200, 1.5));
+        let both = whole_turn(&first, &one("b", 1400, 0.0));
         assert_eq!((&first["requests"], &both["requests"], &both["waits"]), (&json!(1), &json!(2), &json!(1)));
         assert_eq!((&both["promptTokens"], &both["generatedTokens"], &both["cachedTokens"]), (&json!(2600), &json!(60), &json!(2000)));
         assert_eq!((&both["generateTime"], &both["promptTime"]), (&json!(4.0), &json!(1.5)));
+        assert_eq!((&first["model"], &both["model"]), (&json!("a"), &json!("b")), "中途换了模型的写后来那个");
     }
 }

@@ -706,7 +706,11 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
         } else {
             notice(agent, format!("子 Agent「{}」按验收意见接着改", agent.name));
         }
-        let model = Model::load_engine(agent.prefs.engine.as_deref()).map_err(|error| (State::Failed, error))?;
+        let (mut model, instead) =
+            crate::standin::instead(Model::load_engine(agent.prefs.engine.as_deref()).map_err(|error| (State::Failed, error))?);
+        if let Some(text) = instead {
+            notice(agent, format!("子 Agent「{}」：{text}", agent.name));
+        }
         let context = Context {
             session: agent.session.clone(),
             prefs: agent.prefs.clone(),
@@ -742,6 +746,7 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
             };
             let turn = brain::run(&model, history, &message, &[], &agent.cwd, &cancel, &context, &mut on, &mut interject);
             history = turn.history;
+            model = turn.model;
             if turn.stopped {
                 *agent.history.lock().unwrap() = history;
                 // 交回做到一半的（最后写的那段话），上级拿它接着做

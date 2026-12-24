@@ -52,24 +52,9 @@ fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
 /// details（设置页用）：多带 `baseURL`、`key`（有没有密钥，值不出这台）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（见 tune）
 pub fn models(details: bool) -> Value {
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_else(|| json!({}));
-    let variable = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
-    let mut list = Vec::new();
-    if let Some(model) = variable("EDITH_MODEL").or_else(|| config["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string))
-    {
-        let base = variable("EDITH_BASE_URL").or_else(|| config["baseURL"].as_str().map(str::to_string)).unwrap_or_default();
-        let mut entry = json!({ "id": TOP, "title": model, "model": model, "baseURL": base.trim_end_matches('/'),
-            "supportsVision": config["supportsVision"].as_bool().unwrap_or(false), "visionChecked": config["visionChecked"].as_str().unwrap_or("") });
-        if let Some(thinking) = config["thinking"].as_str() {
-            entry["thinking"] = json!(thinking);
-        }
-        entry["extraBody"] = json!(extra_text(&config["extraBody"]));
-        list.push(entry);
-    }
-    list.extend(config["engines"].as_array().into_iter().flatten().filter(|entry| entry["id"].is_string()).cloned());
-    let models: Vec<Value> = friday_core::engines::normalize(list)
+    let off = kept_out(&config);
+    let models: Vec<Value> = listed(&config)
         .into_iter()
-        .filter(|engine| engine.disabled != Some(true))
-        .filter(|engine| engine.base_url.starts_with("http") || crate::capabilities::serves_model(&engine.base_url))
         .map(|engine| {
             let levels = match engine.extra.get("effortLevels").and_then(Value::as_array) {
                 Some(efforts) => {
@@ -106,6 +91,10 @@ pub fn models(details: bool) -> Value {
                 } else {
                     home::secret(secret).is_some()
                 });
+                entry["auto"] = json!(!off.contains(&engine.id));
+                if let Some((id, until)) = crate::standin::acting(&engine) {
+                    entry["standin"] = json!({ "id": id, "until": until.to_rfc3339() });
+                }
                 entry["fixed"] = json!((own && variable("EDITH_MODEL").is_some()) || !engine.base_url.starts_with("http"));
             }
             entry
@@ -117,7 +106,37 @@ pub fn models(details: bool) -> Value {
         Some(_) => TOP.to_string(),
         None => config["defaultEngine"].as_str().filter(|id| known(id)).unwrap_or(if known(TOP) { TOP } else { "" }).to_string(),
     };
-    json!({ "default": default, "models": models })
+    let mut all = json!({ "default": default, "models": models });
+    if details {
+        all["fallback"] = json!(if switches(&config) { "switch" } else { "wait" });
+    }
+    all
+}
+
+fn variable(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.is_empty())
+}
+
+/// 用得上的模型：顶层的那个 + engines 里开着的、现在有能力提供的
+pub fn listed(config: &Value) -> Vec<friday_core::engines::EngineConfig> {
+    let mut list = Vec::new();
+    if let Some(model) = variable("EDITH_MODEL").or_else(|| config["model"].as_str().filter(|model| !model.is_empty()).map(str::to_string))
+    {
+        let base = variable("EDITH_BASE_URL").or_else(|| config["baseURL"].as_str().map(str::to_string)).unwrap_or_default();
+        let mut entry = json!({ "id": TOP, "title": model, "model": model, "baseURL": base.trim_end_matches('/'),
+            "supportsVision": config["supportsVision"].as_bool().unwrap_or(false), "visionChecked": config["visionChecked"].as_str().unwrap_or("") });
+        if let Some(thinking) = config["thinking"].as_str() {
+            entry["thinking"] = json!(thinking);
+        }
+        entry["extraBody"] = json!(extra_text(&config["extraBody"]));
+        list.push(entry);
+    }
+    list.extend(config["engines"].as_array().into_iter().flatten().filter(|entry| entry["id"].is_string()).cloned());
+    friday_core::engines::normalize(list)
+        .into_iter()
+        .filter(|engine| engine.disabled != Some(true))
+        .filter(|engine| engine.base_url.starts_with("http") || crate::capabilities::serves_model(&engine.base_url))
+        .collect()
 }
 
 /// 接口地址：去掉两头的空白、末尾的 / 和多贴的 /chat/completions
@@ -378,6 +397,38 @@ pub fn set_default_model(id: &str) -> Result<(), String> {
             config["defaultEngine"] = json!(id);
         } else {
             return Err("没有这个模型".into());
+        }
+        Ok(())
+    })
+}
+
+/// 额度用完时换一个能用的接着做（config.json 的 quotaFallback，和 Friday 设置里的「额度用完时」是同一份）；不是就等恢复
+pub fn switches(config: &Value) -> bool {
+    config["quotaFallback"] != "wait"
+}
+
+/// 自动挑模型时不用的那几个（config.json 的 disallowedSubAgentEngines，和 Friday 设置里的「子智能体可以用的服务」是同一份）
+pub fn kept_out(config: &Value) -> Vec<String> {
+    config["disallowedSubAgentEngines"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
+}
+
+/// 额度用完时怎么办（mode：switch / wait）、id 那个能不能自动换上（auto）：给了哪样改哪样
+pub fn set_fallback(params: &Value) -> Result<(), String> {
+    let (mode, id) = (params["mode"].as_str(), params["id"].as_str());
+    if mode.is_some_and(|mode| !["switch", "wait"].contains(&mode)) {
+        return Err("mode 要是 switch 或 wait".into());
+    }
+    configure(|config| {
+        if let Some(mode) = mode {
+            config["quotaFallback"] = json!(mode);
+        }
+        if let Some(id) = id {
+            let mut off = kept_out(config);
+            off.retain(|other| other != id);
+            if params["auto"] == false {
+                off.push(id.to_string());
+            }
+            config["disallowedSubAgentEngines"] = json!(off);
         }
         Ok(())
     })

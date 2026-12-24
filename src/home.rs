@@ -290,6 +290,9 @@ pub fn only_mine(_path: &Path) {
 /// 大脑用的模型（OpenAI 兼容接口）
 #[derive(Debug, Clone)]
 pub struct Model {
+    /// config.json 的 engines 里的 id（顶层的是 desk::TOP）、显示的名字
+    pub id: String,
+    pub title: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -305,6 +308,8 @@ pub struct Model {
     pub extra_body: String,
     /// 密钥在密钥库里的名字（engines 里的 apiKeySecret；顶层的模型是空）：顺手记的服务用量按「地址|密钥名」记（usage.rs）
     pub secret_name: String,
+    /// 是替哪个顶上的（那个额度用完了，standin.rs）
+    pub stands_for: Option<String>,
 }
 
 /// 设置里关掉的工具（config.json 的 `disabledTools`，Friday 的 设置 › 工具 经网关改它）
@@ -439,8 +444,11 @@ impl Model {
                 .map(|extra| if extra.is_string() { extra.as_str().unwrap().to_string() } else { extra.to_string() })
                 .unwrap_or_default(),
             base_url,
+            id: crate::desk::TOP.to_string(),
+            title: model.clone(),
             model,
             secret_name: String::new(),
+            stands_for: None,
         })
     }
 
@@ -456,6 +464,8 @@ impl Model {
             }
         };
         Ok(Model {
+            title: if engine.title.is_empty() { engine.model.clone() } else { engine.title.clone() },
+            id: engine.id.clone(),
             base_url: engine.base_url.trim_end_matches('/').to_string(),
             api_key,
             thinking: engine
@@ -469,6 +479,7 @@ impl Model {
             extra_body: engine.extra_body.clone(),
             model: engine.model,
             secret_name,
+            stands_for: None,
         })
     }
 

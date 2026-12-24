@@ -191,6 +191,11 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   核对出它其实看不了（接口把图悄悄丢了，刚才说的是猜的）：这个循环里用户发的图先用能力的 `analyze_image` 描述成文字，历史里的图都换成写着路径（和描述）的一句话、
   之后不再给它图，接一条 `vision.dropped` 接着做、让它按实际内容核对（同 Friday 的 resumeAfterDroppedImages）。
   提示词里写的是「调用 analyze_image」（同 Friday），给模型的是「<能力>__analyze_image」：模型用光名字调能力的动作时，有这个动作的能力就认成它。
+- **额度用完**（`src/standin.rs`、`brain::out_of_quota`，同 Friday 的 switchForQuota）：在配好的模型里换一个接着做，历史和这一轮的计数都留着（`Loop::switch`）。
+  挑法是 friday-core 的 `chooser::pick`：同一档的先、没有再找相邻的档，包月的先、按量的后，这一轮带着图时先挑能看图的；歇着的、没有密钥的、不支持工具的、
+  设置里不让自动换的、Claude Code（它有自己的智能体）不算。换上的也连不上、密钥不对，十分钟里不再挑它，接着换下一个；都换不了就等原来那个恢复。
+  还没恢复时，下一轮、子智能体一上来就用顶着的那个；恢复了自己用回来。等着的时候每秒看一眼：有人叫现在再试（`sessions.retry`）、
+  `service-usage.json` 里写着恢复了（网关查余额查到的，或者别的会话用成功了）、这段会话改选了别的模型、有别的能换了，就马上接着做。
 - **记忆库**（`src/memory.rs`，同 Friday 的 MEMORY.md 精简）：`memory.json`，一条是 `{id（m + 4 位）, kind, text, project, pinned, source, state, uses, …}`。
   模型用 `save_memory` 把用户明说要记住的当场记下（`replaces` 改掉记过的那条），`search_memory` 按关键词查（这个项目的和通用的，没有再找全部项目）；
   常驻的（pinned）每轮放进系统提示。Friday 的 设置 › 记忆 经 edith-friday 直接改这份文件。

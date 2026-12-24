@@ -1728,6 +1728,131 @@ fn waiting_words_follow_the_choice_and_come_back() {
     assert_eq!(desk.ask("sessions.stop", json!({ "id": id })).unwrap(), json!({ "stopping": true }));
 }
 
+/// 额度用完：换一个能用的接着做，做过的不重做；设成等的就等，充了值、叫现在再试、改选了模型都不用等到点
+#[test]
+fn a_used_up_model_steps_aside() {
+    let (work, home) = scratch("used-up");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", model.port), "model": name, "apiKeySecret": "none" });
+    let engines = [engine("main", "127.0.0.1", "used-up"), engine("other", "localhost", "spare")];
+    std::fs::write(home.join("config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL");
+    });
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let charged = std::path::PathBuf::from(format!("{}.charged", log.display()));
+    let models = || -> Vec<String> {
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        sent.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()?["model"].as_str().map(str::to_string)).collect()
+    };
+    let notices = |desk: &mut Desk| -> String {
+        let all =
+            desk.events.iter().filter(|message| message["params"]["type"] == "notice").map(|message| message["params"]["data"].to_string());
+        let all = all.collect::<Vec<_>>().join("\n");
+        desk.events.clear();
+        all
+    };
+    // 做到一半用完了：换一个接着做，前面那步不重做
+    std::fs::write(&charged, "").unwrap();
+    let step = format!(r#"调用工具 run_shell 参数 {{"command":"rm '{}'"}}"#, charged.display().to_string().replace('\\', "/"));
+    let done = desk.say(&id, &step);
+    assert!(done["error"].is_null() && !charged.exists(), "{done}");
+    assert_eq!(models(), ["used-up", "used-up", "spare"]);
+    let said = notices(&mut desk);
+    assert!(said.contains("used-up 额度用完（约 ") && said.contains("换成 spare 接着做"), "{said}");
+    let history = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    assert_eq!(history["history"].as_array().unwrap().iter().filter(|message| message["role"] == "tool").count(), 1, "{history}");
+    assert!(history.to_string().contains(r#""model":"spare""#), "这一轮算在换上的那个头上：{history}");
+    let listed = desk.ask("models.list", json!({ "details": true })).unwrap();
+    assert_eq!((&listed["models"][0]["standin"]["id"], &listed["models"][1]["standin"]), (&json!("other"), &Value::Null), "{listed}");
+    // 还没恢复：下一轮一上来就用换上的，恢复了用回来
+    desk.say(&id, "只聊天");
+    assert_eq!(models()[3..], ["spare"]);
+    assert!(notices(&mut desk).contains("这一轮先用 spare"));
+    // 换上的也用不了：再换一个；都用不了才等
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap();
+    let locked = json!({ "id": "locked", "title": "l", "baseURL": format!("http://127.0.0.1:{}/v1/", model.port), "model": "locked", "billing": "plan", "apiKeySecret": "LOCKED" });
+    config["engines"].as_array_mut().unwrap().push(locked);
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(home.join("secrets.json"), r#"{"LOCKED": "k"}"#).unwrap();
+    desk.say(&id, "只聊天");
+    assert_eq!(models()[4..], ["locked", "spare"]);
+    let said = notices(&mut desk);
+    assert!(said.contains("这一轮先用 locked") && said.contains("locked 用不了（") && said.contains("换成 spare 接着做"), "{said}");
+    desk.say(&id, "只聊天");
+    assert_eq!(models()[6..], ["spare"], "刚试过用不了的先不换到它");
+    desk.ask("models.remove", json!({ "id": "locked" })).unwrap();
+    // 设成等：不换了
+    desk.ask("models.fallback", json!({ "mode": "wait" })).unwrap();
+    assert_eq!(desk.ask("models.list", json!({ "details": true })).unwrap()["fallback"], "wait");
+    let waits = |message: &Value| message["params"]["data"]["quota"].is_object();
+    let start = |desk: &mut Desk| {
+        desk.ask("sense", json!({ "text": "只聊天", "kind": "user", "session": id })).unwrap();
+        if !desk.events.iter().any(waits) {
+            desk.until("说在等额度", waits);
+        }
+        desk.events.clear();
+    };
+    let ends = |message: &Value| message["params"]["type"] == "done";
+    start(&mut desk);
+    // 充了值，叫现在再试
+    std::fs::write(&charged, "").unwrap();
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    if !desk.events.iter().any(ends) {
+        desk.until("做完", ends);
+    }
+    assert_eq!(models()[7..], ["used-up", "used-up"]);
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], false, "没有在等的");
+    // 等着时改选了别的
+    std::fs::remove_file(&charged).unwrap();
+    start(&mut desk);
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": "other" })).unwrap();
+    if !desk.events.iter().any(ends) {
+        desk.until("做完", ends);
+    }
+    assert_eq!(models()[9..], ["used-up", "spare"]);
+    assert!(notices(&mut desk).contains("改用 spare 接着做"));
+    // 顶上去的也用完了、没有别的能换：等的是原来那个
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": "main" })).unwrap();
+    desk.ask("models.fallback", json!({ "mode": "switch" })).unwrap();
+    desk.ask(
+        "models.save",
+        json!({ "id": "other", "title": "other", "baseURL": format!("http://localhost:{}/v1", model.port), "model": "used-up-too" }),
+    )
+    .unwrap();
+    start(&mut desk);
+    assert_eq!(models()[11..], ["used-up-too", "used-up"], "上一轮就知道 used-up 用完了，直接用顶上的");
+    std::fs::write(&charged, "").unwrap();
+    desk.ask("sessions.retry", json!({ "id": id })).unwrap();
+    if !desk.events.iter().any(ends) {
+        desk.until("做完", ends);
+    }
+    assert_eq!(models()[13..], ["used-up"]);
+    std::fs::remove_file(&charged).unwrap();
+    std::fs::remove_file(home.join("service-usage.json")).unwrap();
+    desk.ask(
+        "models.save",
+        json!({ "id": "other", "title": "other", "baseURL": format!("http://localhost:{}/v1", model.port), "model": "spare" }),
+    )
+    .unwrap();
+    // 不许自动换上的不换；又许了，等着的马上换
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": "main" })).unwrap();
+    desk.ask("models.fallback", json!({ "mode": "switch", "id": "other", "auto": false })).unwrap();
+    let listed = desk.ask("models.list", json!({ "details": true })).unwrap();
+    assert_eq!(
+        (&listed["fallback"], &listed["models"][0]["auto"], &listed["models"][1]["auto"]),
+        (&json!("switch"), &json!(true), &json!(false))
+    );
+    start(&mut desk);
+    desk.ask("models.fallback", json!({ "id": "other", "auto": true })).unwrap();
+    if !desk.events.iter().any(ends) {
+        desk.until("做完", ends);
+    }
+    assert_eq!(models()[14..], ["used-up", "spare"]);
+    assert!(desk.ask("models.fallback", json!({ "mode": "别的" })).is_err());
+}
+
 #[test]
 fn tools_and_memories_are_managed_from_the_desktop() {
     let (work, home) = scratch("settings");

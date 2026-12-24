@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::capabilities;
 use crate::home::{self, Model};
 use crate::http::{self, Failure};
+use crate::standin;
 use crate::tools::{self, Outcome};
 use crate::vision::{self, sees};
 
@@ -183,6 +184,8 @@ pub struct Turn {
     pub history: Vec<Value>,
     /// v2.86 这一段接上的消息（原样：存进会话的是它）
     pub appended: Vec<Value>,
+    /// 用的哪个模型：额度用完中途换过的是换上的那个，接着追一段时照它
+    pub model: Model,
     /// 最终回答
     pub answer: String,
     pub error: Option<String>,
@@ -970,23 +973,46 @@ fn request(
     }
 }
 
-/// 额度用完（或限流太久）：同 Friday，等它恢复（服务说了几点就到点后 30 秒，没说按 10、20、30 分钟、之后每小时试；余额每 30 分钟），
-/// 到点接着做这一段（已经做完的步骤不重做）；停下就不等了
+/// 额度用完 / 余额不足（同 Friday）：记下来，能换别的模型就换（返回换上的那个，见 standin.rs）；换不了就等它恢复，返回 None 是照原来的再试。
+/// 等着的时候：这家恢复了（充了值、提前重置）、用户叫现在再试（sessions.retry）、在会话上改选了别的模型、有了能换的，都不再等
 #[allow(clippy::too_many_arguments)]
-fn wait_quota(
+fn out_of_quota(
     model: &Model,
     context: &Context,
     kind: quota::WaitKind,
     resume_at: Option<chrono::DateTime<chrono::Utc>>,
     message: &str,
-    quota_waits: i64,
+    quota_waits: &mut i64,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Event),
-) {
+) -> Option<Model> {
     let now = chrono::Utc::now();
     crate::usage::note_quota(&model.base_url, &model.secret_name, kind_name(kind), resume_at, now);
     note_usage(model, context, true);
-    let planned = quota::wait_for(kind, resume_at, quota_waits, now);
+    // 用户在会话上改选了、又不是这个、也没歇着的
+    let mut chosen = context.prefs.engine.clone();
+    let mut picked = || {
+        let wanted = context.prefs.now(&context.session).engine;
+        if wanted == chosen {
+            return None;
+        }
+        chosen = wanted;
+        let other = Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)?;
+        crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
+    };
+    let mut elsewhere = |on: &mut dyn FnMut(Event)| {
+        let other = picked();
+        let said = other.as_ref().map(|other| format!("改用 {} 接着做", other.model));
+        let other = other.or_else(|| standin::find(model))?;
+        on(Event::Notice(said.unwrap_or_else(|| standin::switched(model, kind, resume_at, &other))));
+        Some(other)
+    };
+    // 顶上来的这个也用完了、又没有别的能换：等的是原来那个
+    if let Some(other) = elsewhere(on).or_else(|| standin::first(model)) {
+        return Some(other);
+    }
+    *quota_waits += 1;
+    let planned = quota::wait_for(kind, resume_at, *quota_waits, now);
     let text = quota::wait_text(kind, planned.resume_at, planned.known, now);
     on(Event::Quota {
         text: format!("{text}（{}）", message.chars().take(200).collect::<String>()),
@@ -998,7 +1024,79 @@ fn wait_quota(
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
         seconds = seconds.min(most);
     }
-    wait(seconds, cancel);
+    let waiting = standin::wait(&context.session);
+    let until = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+        if left <= 0.0 || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        wait(left.min(1.0), cancel);
+        if waiting.nudged() {
+            // 自己叫的不算：下次照旧隔这么久再试
+            *quota_waits -= 1;
+            on(Event::Notice("现在再试一次".into()));
+            return None;
+        }
+        if crate::usage::recovered(&model.base_url, &model.secret_name, now) {
+            on(Event::Notice("额度恢复了，接着做".into()));
+            return None;
+        }
+        if let Some(other) = elsewhere(on) {
+            return Some(other);
+        }
+    }
+}
+
+/// 循环要的：这个模型的地址、名字、能做什么
+fn loop_config(model: &Model) -> engine_loop::Config {
+    engine_loop::Config {
+        engine_id: model.engine_id(),
+        model: model.model.clone(),
+        base_url: model.base_url.clone(),
+        supports_vision: sees(model),
+        // Claude Code 用它自己的工具（EDITH 的不发）
+        supports_tools: !is_agent_power(model),
+        thinking: model.thinking.clone(),
+        extra_body: model.extra_body.clone(),
+    }
+}
+
+/// 设置里跟着模型走的那几样
+fn tune(settings: &mut Settings, model: &Model, context: &Context) {
+    settings.temperature = model.temperature;
+    settings.enable_thinking = model.enable_thinking;
+    settings.reasoning_effort = None;
+    // Friday 选的思考档位（这个模型能调的才管用）
+    if let Some(level) = context.prefs.thinking.as_deref().filter(|_| model.thinking != "none") {
+        settings.enable_thinking = level != "off";
+        settings.reasoning_effort = match level {
+            "low" | "medium" | "high" => Some(level.to_string()),
+            "ultra" => Some("high".into()),
+            _ => None,
+        };
+    }
+    // Claude Code：被截断时也不追一条「接着写」（桥会当成用户说的下一句）
+    settings.continues_when_truncated = !is_agent_power(model);
+    // v2.86 同 Friday：一次运行里越跑越长时折叠较早的步骤（预算两倍），折过的步骤也有上限
+    let echoes = crate::folds::echoes_reasoning(&model.base_url, &model.model);
+    settings.folding = Some((crate::folds::session_budget(), echoes, crate::folds::special(context.history_turn.is_some())));
+}
+
+/// 做到一半换成 other 接着做（None 是照原来的）
+fn change(brain: &mut Loop, settings: &mut Settings, model: &mut Model, other: Option<Model>, context: &Context) {
+    if let Some(other) = other {
+        *model = other;
+        tune(settings, model, context);
+        brain.switch(loop_config(model));
+        brain.configure(settings.clone());
+    }
+}
+
+/// 一段请求的用量，写上是哪个模型答的
+fn counted(model: &Model, mut stats: Value) -> Event {
+    stats["model"] = json!(model.model);
+    Event::Stats(stats)
 }
 
 /// 干一轮。interject：工具跑完、下一段请求之前取等着补充的话（已经包好给模型看的样子）
@@ -1014,16 +1112,7 @@ pub fn run(
     on: &mut dyn FnMut(Event),
     interject: &mut dyn FnMut() -> Vec<String>,
 ) -> Turn {
-    let config = engine_loop::Config {
-        engine_id: model.engine_id(),
-        model: model.model.clone(),
-        base_url: model.base_url.clone(),
-        supports_vision: sees(model),
-        // Claude Code 用它自己的工具（EDITH 的不发）
-        supports_tools: !is_agent_power(model),
-        thinking: model.thinking.clone(),
-        extra_body: model.extra_body.clone(),
-    };
+    let mut model = model.clone();
     refresh_prompts();
     let base = match &context.me {
         Some(me) => crate::team::instructions(cwd, me),
@@ -1047,40 +1136,26 @@ pub fn run(
         Some(prior) => prior.to_vec(),
         None => calls_of(&history),
     };
-    let echoes = crate::folds::echoes_reasoning(&model.base_url, &model.model);
     let mut settings = Settings {
         instructions: if extra.is_empty() { base } else { format!("{base}\n\n{extra}") },
         tools: tool_specs(context, &calls),
-        temperature: model.temperature,
-        enable_thinking: model.enable_thinking,
         // 请求数 = 轮数 + 1（到上限时不带工具再请求一次，交付已有的结果；同 Friday 助手）
         max_tool_rounds: context.prefs.tool_rounds.filter(|_| context.me.is_none()).map_or(MAX_TOOL_ROUNDS, |rounds| rounds + 1),
-        // Claude Code：被截断时也不追一条「接着写」（桥会当成用户说的下一句）
-        continues_when_truncated: !is_agent_power(model),
         has_dispatch: true,
-        // v2.86 同 Friday：一次运行里越跑越长时折叠较早的步骤（预算两倍），折过的步骤也有上限
-        folding: Some((crate::folds::session_budget(), echoes, crate::folds::special(context.history_turn.is_some()))),
         folded_budget: crate::folds::session_folded_budget(),
         history_turn: context.history_turn,
         ..Settings::default()
     };
-    // Friday 选的思考档位（这个模型能调的才管用）
-    if let Some(level) = context.prefs.thinking.as_deref().filter(|_| model.thinking != "none") {
-        settings.enable_thinking = level != "off";
-        settings.reasoning_effort = match level {
-            "low" | "medium" | "high" => Some(level.to_string()),
-            "ultra" => Some("high".into()),
-            _ => None,
-        };
-    }
-    let mut brain = Loop::new(config, history);
+    tune(&mut settings, &model, context);
+    let mut brain = Loop::new(loop_config(&model), history);
     brain.begin(settings.clone());
     // 主智能体：之前几轮归会话的整理管（folds.rs），这一段只折自己的步骤；子智能体整段都折
     if context.me.is_none() {
         brain.fold_from_here();
     }
     brain.append(vec![json!({ "role": "user", "content": user_content(user_text, images) })]);
-    let finish = |brain: &Loop, answer: String, error: Option<String>, stopped: bool| Turn {
+    let finish = |brain: &Loop, model: &Model, answer: String, error: Option<String>, stopped: bool| Turn {
+        model: model.clone(),
         history: brain.history().to_vec(),
         appended: brain.appended().to_vec(),
         answer,
@@ -1099,7 +1174,7 @@ pub fn run(
     let mut stuck = Stuck::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return finish(&brain, answer, None, true);
+            return finish(&brain, &model, answer, None, true);
         }
         keep(&brain);
         let mut prepared = brain.prepare(None, None);
@@ -1120,24 +1195,24 @@ pub fn run(
         let (mut rate_limits, mut throttled) = (0, 0.0);
         let mut empty = 0;
         let (pass, started, finished, first) = loop {
-            match request(&mut brain, model, context, include_tools, show_reasoning, attempt, cancel, on) {
+            match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, cancel, on) {
                 Request::Done { pass, started, finished, first, images } => {
                     // 能不能看图还没确认、接口收了图：在后台发一张小图核对它是不是真看到了（不挡这一轮）
-                    if images && vision::needs_probe(model) {
-                        vision::confirm(model);
+                    if images && vision::needs_probe(&model) {
+                        vision::confirm(&model);
                         unverified = true;
                     }
-                    if !silent(&pass) || cancel.load(Ordering::Relaxed) || is_agent_power(model) {
+                    if !silent(&pass) || cancel.load(Ordering::Relaxed) || is_agent_power(&model) {
                         break (pass, started, finished, first);
                     }
                     // 这一轮前面说过话的（干完活了没别的要说）就到这；一句没说过的再问两次，还是空的才算出错。空话不记进历史
                     if !answer.is_empty() {
-                        on(Event::Stats(brain.pass_done(pass, started, finished, first, 1_000_000)));
-                        return finish(&brain, answer, None, false);
+                        on(counted(&model, brain.pass_done(pass, started, finished, first, 1_000_000)));
+                        return finish(&brain, &model, answer, None, false);
                     }
                     empty += 1;
                     if empty > 2 {
-                        return finish(&brain, answer, Some("模型连着 3 次什么也没回：再说一次，或者换个模型".into()), false);
+                        return finish(&brain, &model, answer, Some("模型连着 3 次什么也没回：再说一次，或者换个模型".into()), false);
                     }
                     on(Event::Notice(format!("模型什么也没回，再问一次（第 {empty} 次）")));
                 }
@@ -1162,33 +1237,48 @@ pub fn run(
                             .filter(|seconds| *seconds > 0.0)
                             .map(|seconds| now + chrono::Duration::milliseconds((seconds * 1000.0).round() as i64));
                         (rate_limits, throttled) = (0, 0.0);
-                        quota_waits += 1;
-                        wait_quota(model, context, quota::WaitKind::Usage, resume_at, &format!("{note}{message}"), quota_waits, cancel, on);
+                        let message = format!("{note}{message}");
+                        let other =
+                            out_of_quota(&model, context, quota::WaitKind::Usage, resume_at, &message, &mut quota_waits, cancel, on);
+                        change(&mut brain, &mut settings, &mut model, other, context);
                         attempt = 1;
                     }
                 }
                 Request::Quota { kind, resume_at, message } => {
-                    quota_waits += 1;
-                    wait_quota(model, context, kind, resume_at, &message, quota_waits, cancel, on);
+                    let other = out_of_quota(&model, context, kind, resume_at, &message, &mut quota_waits, cancel, on);
+                    change(&mut brain, &mut settings, &mut model, other, context);
                     attempt = 1;
                 }
                 Request::Failed(message) => {
+                    // 顶上来的这个也用不了：再换一个，没有了就等原来的
+                    if let Some(first) = standin::give_up(&model).filter(|_| !cancel.load(Ordering::Relaxed)) {
+                        on(Event::Notice(format!("{} 用不了（{}）", model.model, message.chars().take(120).collect::<String>())));
+                        let rest = crate::usage::resting(&first.base_url, &first.secret_name, chrono::Utc::now());
+                        change(&mut brain, &mut settings, &mut model, Some(first), context);
+                        if let Some(rest) = rest {
+                            let other =
+                                out_of_quota(&model, context, rest.kind, rest.known, "没有别的能换了", &mut quota_waits, cancel, on);
+                            change(&mut brain, &mut settings, &mut model, other, context);
+                        }
+                        attempt = 1;
+                        continue;
+                    }
                     if prepared["wrapUp"].as_bool() == Some(true) {
                         let text = brain.wrap_up_failed();
                         on(Event::Text(text.clone()));
-                        return finish(&brain, text, None, false);
+                        return finish(&brain, &model, text, None, false);
                     }
-                    return finish(&brain, answer, Some(message), false);
+                    return finish(&brain, &model, answer, Some(message), false);
                 }
             }
             if cancel.load(Ordering::Relaxed) {
-                return finish(&brain, answer, None, true);
+                return finish(&brain, &model, answer, None, true);
             }
         };
         if !pass.content.trim().is_empty() {
             answer = pass.content.clone();
         }
-        on(Event::Stats(brain.pass_done(pass, started, finished, first, 1_000_000)));
+        on(counted(&model, brain.pass_done(pass, started, finished, first, 1_000_000)));
         let decision = brain.decide(!cancel.load(Ordering::Relaxed), None);
         for chunk in decision["chunks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             on(Event::Text(chunk.to_string()));
@@ -1199,16 +1289,16 @@ pub fn run(
             _ => {
                 if std::mem::take(&mut unverified)
                     && !cancel.load(Ordering::Relaxed)
-                    && images_dropped(&mut brain, model, context, cancel, on)
+                    && images_dropped(&mut brain, &model, context, cancel, on)
                 {
                     continue;
                 }
-                return finish(&brain, answer, None, cancel.load(Ordering::Relaxed));
+                return finish(&brain, &model, answer, None, cancel.load(Ordering::Relaxed));
             }
         }
         keep(&brain);
         let mut results = Vec::new();
-        crate::tools::set_vision(sees(model));
+        crate::tools::set_vision(sees(&model));
         crate::tools::take_images();
         let mut images: Vec<String> = Vec::new();
         let (doing, begun) = (Stuck::calls_of(&decision["calls"]), std::time::Instant::now());
@@ -1260,6 +1350,7 @@ pub fn run(
         if stuck.times >= Stuck::STOP {
             return finish(
                 &brain,
+                &model,
                 answer,
                 Some(format!("模型连着 {} 次做一模一样的一步，先停下了：换个说法，或者换个模型", stuck.times)),
                 false,
