@@ -39,6 +39,7 @@ mod bridge;
 mod capabilities;
 mod carry;
 mod changes;
+mod charset;
 mod checks;
 mod commands;
 mod deferred;
@@ -248,6 +249,7 @@ fn main() {
         println!("edith {}", home::VERSION);
         return;
     }
+    charset::install();
     if let Err(message) = home::settle() {
         eprintln!("edith：{message}");
         std::process::exit(1);

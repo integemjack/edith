@@ -786,6 +786,9 @@ pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String,
     Ok(file.to_string_lossy().into_owned())
 }
 
+/// 多大以内的文件看看是什么编码
+const CODED: u64 = 4 << 20;
+
 /// 读一块文件（界面显示对话里的图用）：`{size, data（base64）}`，一块最多 1 MB，要得更小就按要的给
 pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, String> {
     use base64::Engine;
@@ -799,7 +802,15 @@ pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, St
     file.seek(std::io::SeekFrom::Start(offset)).map_err(failed)?;
     let mut data = Vec::new();
     file.take(limit.unwrap_or(u64::MAX).min(CHUNK as u64)).read_to_end(&mut data).map_err(failed)?;
-    Ok(json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) }))
+    let mut reply = json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) });
+    // 最后一块带上编码：不是 UTF-8 的文字，界面照它读
+    if offset + data.len() as u64 == metadata.len()
+        && metadata.len() <= CODED
+        && let Some((_, name)) = std::fs::read(path).ok().and_then(|data| crate::charset::decode(&data)).filter(|found| !found.1.is_empty())
+    {
+        reply["charset"] = json!(name);
+    }
+    Ok(reply)
 }
 
 /// 目录里的一层（界面翻目录用）：`{path, items: [{name, dir, size}], more}`，目录在前、按名字（不分大小写、数字按大小）排。

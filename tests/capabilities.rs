@@ -944,7 +944,33 @@ impl Desk {
     }
 }
 
-/// 两个客户端开着同一段会话：一边改名、置顶、选模型、排话、换分支、删，另一边都知道；自己改的不推给自己
+/// GBK 的文件：读出来是正常的字，改完还是 GBK，搜得到，改动看得了、撤得回，界面拿得到编码
+#[test]
+fn old_encodings_stay_what_they_were() {
+    let (work, home) = scratch("gbk");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e88";
+    // 「波特率 9600\r\n温度过高\r\n」
+    let old = b"\xb2\xa8\xcc\xd8\xc2\xca 9600\r\n\xce\xc2\xb6\xc8\xb9\xfd\xb8\xdf\r\n";
+    std::fs::write(work.join("uart.c"), old).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let call = |desk: &mut Desk, name: &str, arguments: Value| desk.say(id, &format!("调用工具 {name} 参数 {arguments}")).to_string();
+    assert!(call(&mut desk, "read_file", json!({ "path": "uart.c" })).contains("波特率 9600"));
+    call(&mut desk, "edit_file", json!({ "path": "uart.c", "old_text": "波特率 9600", "new_text": "波特率 115200" }));
+    let now = [&old[..7], b"115200", &old[11..]].concat();
+    assert_eq!(std::fs::read(work.join("uart.c")).unwrap(), now);
+    // 存不下的字：不改，说是哪个
+    assert!(call(&mut desk, "edit_file", json!({ "path": "uart.c", "old_text": "115200", "new_text": "👍" })).contains("存不下「👍」"));
+    assert!(call(&mut desk, "search_files", json!({ "pattern": "温度.高" })).contains("uart.c:2"));
+    let path = desk.ask("changes.list", json!({ "session": id })).unwrap()["files"][0]["path"].clone();
+    let diff = desk.ask("changes.diff", json!({ "session": id, "path": path })).unwrap();
+    assert!(diff["old"].as_str().unwrap().contains("波特率 9600") && diff["new"].as_str().unwrap().contains("波特率 115200"), "{diff}");
+    assert_eq!(desk.ask("files.get", json!({ "path": path })).unwrap()["charset"], "GBK");
+    desk.ask("changes.revert", json!({ "session": id })).unwrap();
+    assert_eq!(std::fs::read(work.join("uart.c")).unwrap(), old);
+}
+
 /// 项目目录改了名：会话、只对这个项目的记忆、改动的基线跟到新目录；挪到别的盘上（认不准）的问一句再接
 #[test]
 fn sessions_follow_a_renamed_directory() {
@@ -1037,6 +1063,7 @@ fn nothing_happens_elsewhere_when_a_directory_is_gone() {
     }
 }
 
+/// 两个客户端开着同一段会话：一边改名、置顶、选模型、排话、换分支、删，另一边都知道；自己改的不推给自己
 #[test]
 fn a_change_in_one_client_reaches_the_other() {
     let (work, home) = scratch("two-clients");

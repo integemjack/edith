@@ -117,8 +117,8 @@ fn from_git(path: &str, before: &[u64]) -> Option<Vec<u8>> {
     for spec in [format!("HEAD:./{relative}"), format!(":./{relative}")] {
         let output = std::process::Command::new("git").arg("-C").arg(repo).args(["show", &spec]).output().ok()?;
         if output.status.success()
-            && let Ok(text) = std::str::from_utf8(&output.stdout)
-            && line_diff::line_hashes(text) == before
+            && let Some(text) = text(&output.stdout)
+            && line_diff::line_hashes(&text) == before
         {
             return Some(output.stdout);
         }
@@ -170,8 +170,8 @@ fn current(path: &str) -> Option<Vec<u8>> {
     target.is_file().then(|| std::fs::read(target).ok()).flatten()
 }
 
-fn text(bytes: &[u8]) -> Option<&str> {
-    std::str::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
+fn text(bytes: &[u8]) -> Option<String> {
+    crate::charset::decode(bytes).map(|found| found.0).filter(|text| !text.contains('\0'))
 }
 
 /// 这段会话改了哪些文件（净改动）：[{path, status A / M / D, known, text, added, removed}]，不知道的增删是 -1
@@ -202,10 +202,10 @@ fn list_in(store: &Store) -> Value {
         let known = old.is_some();
         let old_text = old.as_deref().map(text);
         let new_text = now.as_deref().map(text);
-        let is_text = old_text.is_none_or(|text| text.is_some()) && new_text.is_none_or(|text| text.is_some());
+        let is_text = old_text.as_ref().is_none_or(Option::is_some) && new_text.as_ref().is_none_or(Option::is_some);
         let (added, removed) = match (known, is_text) {
             (true, true) => {
-                let counts = line_diff::count_text(old_text.flatten().unwrap_or(""), new_text.flatten().unwrap_or(""));
+                let counts = line_diff::count_text(&old_text.flatten().unwrap_or_default(), &new_text.flatten().unwrap_or_default());
                 (counts.added as i64, counts.removed as i64)
             }
             _ => (-1, -1),
@@ -237,8 +237,8 @@ fn diff_in(store: &Store, path: &str) -> Result<Value, String> {
     let binary = (old.is_some() && old_text.is_none()) || (now.is_some() && new_text.is_none());
     let mut result = json!({ "path": path, "status": status, "known": old.is_some(), "binary": binary, "tooLarge": too_large });
     if !binary && !too_large {
-        result["old"] = json!(old_text.unwrap_or(""));
-        result["new"] = json!(new_text.unwrap_or(""));
+        result["old"] = json!(old_text.unwrap_or_default());
+        result["new"] = json!(new_text.unwrap_or_default());
     }
     Ok(result)
 }

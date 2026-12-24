@@ -126,7 +126,7 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
 fn text_of(path: &str) -> String {
     let file = Path::new(path);
     if std::fs::metadata(file).is_ok_and(|meta| meta.len() <= 1 << 20) {
-        std::fs::read_to_string(file).unwrap_or_default()
+        std::fs::read(file).ok().and_then(|data| crate::charset::decode(&data)).map(|found| found.0).unwrap_or_default()
     } else {
         String::new()
     }
@@ -398,11 +398,11 @@ impl Spool {
 
     fn text(&self) -> String {
         if self.dropped == 0 {
-            return String::from_utf8_lossy(&[&self.head[..], &self.tail[..]].concat()).into_owned();
+            return crate::charset::output(&[&self.head[..], &self.tail[..]].concat());
         }
         // 同 tool_files::truncate 的样子；短一点，不会再被它截一次
         let most = tool_files::MAX_OUTPUT - 200;
-        let (head, tail) = (String::from_utf8_lossy(&self.head), String::from_utf8_lossy(&self.tail));
+        let (head, tail) = (crate::charset::output(&self.head), crate::charset::output(&self.tail));
         let from = tail.char_indices().rev().nth(most / 4 - 1).map_or(0, |(at, _)| at);
         let all = (self.head.len() + self.tail.len()) as u64 + self.dropped;
         format!(
