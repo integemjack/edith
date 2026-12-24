@@ -1266,7 +1266,7 @@ impl Capability {
                     "changes.list" => Ok(crate::changes::list(&session.id)),
                     "changes.diff" => crate::changes::diff(&session.id, path.ok_or_else(|| invalid("要给 path"))?)
                         .map_err(|message| (protocol::NO_SESSION, message)),
-                    _ => Ok(crate::changes::revert(&session.id, path)),
+                    _ => Ok(crate::changes::revert(&session.id, path, params["force"] == true)),
                 }
             }
             "initialize" => Err((protocol::INVALID_REQUEST, "握手由 EDITH 发起：等 EDITH 的 initialize，回话就行".into())),

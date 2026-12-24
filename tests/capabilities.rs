@@ -971,6 +971,38 @@ fn old_encodings_stay_what_they_were() {
     assert_eq!(std::fs::read(work.join("uart.c")).unwrap(), old);
 }
 
+/// 两段会话、我自己和它的命令都动了一个文件：撤哪段只退哪段改的
+#[test]
+fn undoing_one_session_leaves_the_rest() {
+    let (work, home) = scratch("undo-both");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let ids = ["7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e91", "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e92"];
+    let file = work.join("a.txt");
+    std::fs::write(&file, "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    for id in ids {
+        desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    }
+    let mut change = |id: &str, old: &str, new: &str| {
+        desk.say(id, r#"调用工具 read_file 参数 {"path":"a.txt"}"#);
+        desk.say(id, &format!("调用工具 edit_file 参数 {}", json!({ "path": "a.txt", "old_text": old, "new_text": new })));
+    };
+    change(ids[0], "1", "一");
+    change(ids[1], "3", "三");
+    let mine = std::fs::read_to_string(&file).unwrap().replace('9', "九");
+    std::fs::write(&file, mine).unwrap();
+    let python = python().replace('\\', "/");
+    let script = "t=open('a.txt',encoding='utf-8').read().replace('5','50');open('a.txt','w',encoding='utf-8',newline='').write(t)";
+    let run = format!("{}{python} -c \"{script}\"", if cfg!(windows) { "& " } else { "" });
+    desk.say(ids[0], &format!("调用工具 run_shell 参数 {}", json!({ "command": run })));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "一\n2\n三\n4\n50\n6\n7\n8\n九\n");
+    let undo = |desk: &mut Desk, id: &str| desk.ask("changes.revert", json!({ "session": id })).unwrap()["failed"].clone();
+    assert_eq!(undo(&mut desk, ids[0]), json!([]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n三\n4\n5\n6\n7\n8\n九\n");
+    assert_eq!(undo(&mut desk, ids[1]), json!([]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n6\n7\n8\n九\n");
+}
+
 /// 项目目录改了名：会话、只对这个项目的记忆、改动的基线跟到新目录；挪到别的盘上（认不准）的问一句再接
 #[test]
 fn sessions_follow_a_renamed_directory() {

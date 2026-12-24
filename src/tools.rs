@@ -299,6 +299,7 @@ pub fn run(
             };
             if outcome.ok {
                 remember(session, &target);
+                crate::changes::after_write(session, &target);
                 // 同时跑着的命令（并行的子智能体）不把它算成命令改的
                 friday_core::file_changes::note_written(&target, &tool_files::slash(&home::user_home()));
                 let counts = friday_core::line_diff::count_text(&before, &text_of(&target));
@@ -335,6 +336,7 @@ pub fn run(
             // 会话改动：执行前后各看一遍，命令动了的文件记基线（changes.rs）
             let command = text(arguments, "command").unwrap_or("");
             let home_dir = tool_files::slash(&home::user_home());
+            crate::changes::before_shell(session);
             let snapshot = friday_core::file_changes::before(command, &working, &home_dir, &working);
             let outcome = run_shell(command, int(arguments, "timeout_seconds"), cwd, cancel);
             let (counts, changed) = friday_core::file_changes::after(&snapshot);

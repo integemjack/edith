@@ -1,7 +1,9 @@
 //! 会话改动（同 Friday 的 SessionChanges，存的格式一样，Friday 仓库 qt/docs/FILES.md §5）：这段会话（含它派的子智能体）
 //! 第一次动一个文件之前的样子是基线；列出净改动（改了又改回去的不算）、看改动（基线对现在）、撤销（改回基线，新建的删掉）。
 //!
-//! 基线在 `<项目数据目录>/changes/<会话 id>/`：`index.json` = `{next, files:[{path, existed, blob?}]}`，`blobs/<n>` 是原文。
+//! 基线在 `<项目数据目录>/changes/<会话 id>/`：`index.json` = `{next, files:[{path, existed, blob?, after?, mixed?}]}`，`blobs/<n>` 是原文。
+//! after 是这段会话最后一次动完的样子（也在 blobs 里，0 是删掉了）：和现在的不一样，就是人或别的会话后来又改过——那几处不算这段会话的，
+//! 撤销时留着。两边改到同一处分不开的（mixed）不撤，要 force 才整份换回去。
 //! - write_file / edit_file 写之前记（tools.rs）；
 //! - run_shell 执行前后各看一遍（friday-core 的 file_changes）：新建的记「原来没有」，改的、删的拿执行前的行指纹到 git 里找
 //!   `HEAD:./<名>`、`:./<名>`（暂存区）对得上的那一版，找不到只知道改过（known = false，撤不了）。
@@ -91,8 +93,25 @@ pub fn before_write(session: &str, path: &str) {
     }
 }
 
+/// write_file / edit_file 写完
+pub fn after_write(session: &str, path: &str) {
+    if !session.is_empty() {
+        let _guard = LOCK.lock().unwrap();
+        left(&Store::of(session), Some(path));
+    }
+}
+
+/// run_shell 开跑之前
+pub fn before_shell(session: &str) {
+    if !session.is_empty() {
+        let _guard = LOCK.lock().unwrap();
+        settle(&Store::of(session), None);
+    }
+}
+
 fn note_write(store: &Store, path: &str) {
     let _guard = LOCK.lock().unwrap();
+    settle(store, Some(path));
     let target = Path::new(path);
     let content = if target.is_file() {
         let size = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
@@ -128,8 +147,11 @@ fn from_git(path: &str, before: &[u64]) -> Option<Vec<u8>> {
 
 /// run_shell 跑完：命令动了的文件记基线
 pub fn note_shell(session: &str, changed: &[Changed]) {
-    if !session.is_empty() && !changed.is_empty() {
-        note_changed(&Store::of(session), changed);
+    if !session.is_empty() {
+        let store = Store::of(session);
+        note_changed(&store, changed);
+        let _guard = LOCK.lock().unwrap();
+        left(&store, None);
     }
 }
 
@@ -158,11 +180,158 @@ fn note_changed(store: &Store, changed: &[Changed]) {
     }
 }
 
-/// 基线：(原来有没有, 原文——不知道的是 None)
-fn baseline(store: &Store, file: &Value) -> (bool, Option<Vec<u8>>) {
+/// 基线：(原来有没有, 原文——不知道的是 None, 别人后来也改了同一处、分不开)。别人后来改的已经并进去了
+fn baseline(store: &Store, file: &Value, now: &Option<Vec<u8>>) -> (bool, Option<Vec<u8>>, bool) {
     let existed = file["existed"].as_bool().unwrap_or(true);
     let blob = file["blob"].as_u64().and_then(|blob| std::fs::read(store.blob(blob)).ok());
-    (existed, if existed { blob } else { Some(Vec::new()) })
+    if existed && blob.is_none() {
+        return (true, None, false);
+    }
+    let mixed = file["mixed"] == true;
+    match without(store, file, &blob, now) {
+        Some(old) if !mixed => (old.is_some(), Some(old.unwrap_or_default()), false),
+        // 已经和原来一样了，没什么分不开的
+        found => (existed, Some(blob.clone().unwrap_or_default()), (mixed || found.is_none()) && *now != blob),
+    }
+}
+
+/// 现在的样子去掉这段会话改的（None：分不开）。old：第一次动它之前的；里外都是 None 的是没有这个文件
+fn without(store: &Store, file: &Value, old: &Option<Vec<u8>>, now: &Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
+    let left = match file["after"].as_u64() {
+        Some(0) => None,
+        // 以前的没记过：都算这段会话的
+        Some(n) => Some(std::fs::read(store.blob(n)).ok()?),
+        None => return Some(old.clone()),
+    };
+    match (old, &left, now) {
+        _ if left == *now || old == now => Some(old.clone()),
+        _ if left == *old => Some(now.clone()),
+        (Some(old), Some(left), Some(now)) => merge(left, now, old).map(Some),
+        _ => None,
+    }
+}
+
+/// 从 base 出发两边各改各的，合在一起；改到同一处（挨着也算）的合不了
+fn merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let split = |text: &[u8]| text.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let hashes =
+        |lines: &[Vec<u8>]| lines.iter().map(|line| BuildHasherDefault::<DefaultHasher>::default().hash_one(line)).collect::<Vec<u64>>();
+    let base = split(base);
+    // 改了哪几段：base 里的从哪到哪，换成了什么
+    let edits = |other: &[u8]| {
+        let other = split(other);
+        let (mut found, mut at, mut to): (Vec<(usize, usize, Vec<u8>)>, _, _) = (Vec::new(), 0, 0);
+        let mut open = false;
+        for op in line_diff::script(&hashes(&base), &hashes(&other)) {
+            if op.name() == "same" {
+                (at, to, open) = (at + 1, to + 1, false);
+                continue;
+            }
+            if !std::mem::replace(&mut open, true) {
+                found.push((at, at, Vec::new()));
+            }
+            let edit = found.last_mut().unwrap();
+            if op.name() == "removed" {
+                at += 1;
+                edit.1 = at;
+            } else {
+                edit.2.extend(&other[to]);
+                to += 1;
+            }
+        }
+        found
+    };
+    let mut all = edits(ours);
+    for edit in edits(theirs) {
+        if !all.contains(&edit) {
+            if all.iter().any(|other| edit.0 <= other.1 && other.0 <= edit.1) {
+                return None;
+            }
+            all.push(edit);
+        }
+    }
+    all.sort();
+    let (mut merged, mut at) = (Vec::new(), 0);
+    for (from, to, text) in all {
+        merged.extend(base[at..from].concat());
+        merged.extend(text);
+        at = to;
+    }
+    merged.extend(base[at..].concat());
+    Some(merged)
+}
+
+/// 这段会话动手之前：别人在它上次动完以后改的并进基线（分不开的记下），以后撤销不会带掉。path：只看这一个，不给看全部
+fn settle(store: &Store, path: Option<&str>) {
+    let mut index = store.read();
+    let mut files = index["files"].take();
+    let mut moved = false;
+    for file in files.as_array_mut().into_iter().flatten().filter(|file| path.is_none_or(|path| same_path(path, text_of(file)))) {
+        let now = current(text_of(file));
+        let old = file["blob"].as_u64().and_then(|blob| std::fs::read(store.blob(blob)).ok());
+        if file["existed"] == true && old.is_none() {
+            continue;
+        }
+        match without(store, file, &old, &now) {
+            Some(known) if known != old => {
+                file["existed"] = json!(known.is_some());
+                put(store, &mut index, file, "blob", known.as_deref());
+                moved = true;
+            }
+            None => (file["mixed"], moved) = (json!(true), true),
+            _ => {}
+        }
+    }
+    index["files"] = files;
+    if moved {
+        store.write(&index);
+    }
+}
+
+/// 动完了：记下现在的样子
+fn left(store: &Store, path: Option<&str>) {
+    let mut index = store.read();
+    let mut files = index["files"].take();
+    for file in files.as_array_mut().into_iter().flatten().filter(|file| path.is_none_or(|path| same_path(path, text_of(file)))) {
+        let now = current(text_of(file));
+        put(store, &mut index, file, "after", now.as_deref());
+    }
+    let any = files.as_array().is_some_and(|files| !files.is_empty());
+    index["files"] = files;
+    if any {
+        store.write(&index);
+    }
+}
+
+fn text_of(file: &Value) -> &str {
+    file["path"].as_str().unwrap_or("")
+}
+
+/// 一份内容存进 blobs，号记在 file[key]：没有内容的 blob 去掉、after 记 0；太大、存不了的不记
+fn put(store: &Store, index: &mut Value, file: &mut Value, key: &str, content: Option<&[u8]>) {
+    let had = file[key].as_u64().filter(|n| *n > 0);
+    let n = match content {
+        None if key == "after" => Some(0),
+        Some(bytes) if bytes.len() as u64 <= MAX_BLOB => {
+            if had.is_some_and(|n| std::fs::read(store.blob(n)).is_ok_and(|kept| kept == bytes)) {
+                return;
+            }
+            let next = index["next"].as_u64().unwrap_or(1);
+            let _ = std::fs::create_dir_all(store.0.join("blobs"));
+            let stored = std::fs::write(store.blob(next), bytes).is_ok();
+            index["next"] = json!(next + 1);
+            stored.then_some(next)
+        }
+        _ => None,
+    };
+    if let Some(had) = had {
+        let _ = std::fs::remove_file(store.blob(had));
+    }
+    match n {
+        Some(n) => file[key] = json!(n),
+        None => _ = file.as_object_mut().unwrap().remove(key),
+    }
 }
 
 fn current(path: &str) -> Option<Vec<u8>> {
@@ -184,8 +353,8 @@ fn list_in(store: &Store) -> Value {
     let mut files = Vec::new();
     for file in index["files"].as_array().into_iter().flatten() {
         let path = file["path"].as_str().unwrap_or("");
-        let (existed, old) = baseline(store, file);
         let now = current(path);
+        let (existed, old, _) = baseline(store, file, &now);
         let status = match (existed, now.is_some()) {
             (false, false) => continue,
             (false, true) => "A",
@@ -223,8 +392,8 @@ pub fn diff(session: &str, path: &str) -> Result<Value, String> {
 fn diff_in(store: &Store, path: &str) -> Result<Value, String> {
     let index = store.read();
     let file = entry(&index, path).ok_or_else(|| format!("这段会话没动过 {path}"))?;
-    let (existed, old) = baseline(store, file);
     let now = current(path);
+    let (existed, old, _) = baseline(store, file, &now);
     let status = match (existed, now.is_some()) {
         (false, _) => "A",
         (true, false) => "D",
@@ -243,22 +412,31 @@ fn diff_in(store: &Store, path: &str) -> Result<Value, String> {
     Ok(result)
 }
 
-/// 撤销：改回基线（这段会话新建的删掉）。path：只撤这一个，不给撤全部；撤不了的（不知道原文）列在 failed 里
-pub fn revert(session: &str, path: Option<&str>) -> Value {
-    revert_in(&Store::of(session), path)
+/// 撤销：改回基线（这段会话新建的删掉），别人后来改的留着。path：只撤这一个，不给撤全部；撤不了的（不知道原文）列在 failed 里，
+/// 别人后来也改了同一处的带 `mixed: true`，force 才整份换回去
+pub fn revert(session: &str, path: Option<&str>, force: bool) -> Value {
+    revert_in(&Store::of(session), path, force)
 }
 
-fn revert_in(store: &Store, path: Option<&str>) -> Value {
+fn revert_in(store: &Store, path: Option<&str>, force: bool) -> Value {
     let _guard = LOCK.lock().unwrap();
     let index = store.read();
+    let mut undone = Vec::new();
     let mut failed = Vec::new();
     for file in index["files"].as_array().into_iter().flatten() {
         let target = file["path"].as_str().unwrap_or("");
         if path.is_some_and(|wanted| !same_path(wanted, target)) {
             continue;
         }
-        let (existed, old) = baseline(store, file);
+        let now = current(target);
+        let (existed, old, mixed) = baseline(store, file, &now);
+        if mixed && !force {
+            failed.push(json!({ "path": target, "error": "后来别处也改了同一段，撤了那些也会没", "mixed": true }));
+            continue;
+        }
         let outcome = match (existed, old) {
+            // 没动过、已经是原来的样子
+            (existed, Some(old)) if now == existed.then_some(old.clone()) => Ok(()),
             (false, _) => match std::fs::remove_file(target) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
                 _ => Ok(()),
@@ -270,10 +448,23 @@ fn revert_in(store: &Store, path: Option<&str>) -> Value {
                 .map_err(|error| error.to_string()),
             (true, None) => Err("不知道原来的样子（命令改的、git 里没找到，或超过 1 MB）".into()),
         };
-        if let Err(error) = outcome {
-            failed.push(json!({ "path": target, "error": error }));
+        match outcome {
+            Err(error) => failed.push(json!({ "path": target, "error": error })),
+            Ok(()) => undone.push(target.to_string()),
         }
     }
+    // 撤完就是现在这样：从这里起又是干净的
+    let mut index = store.read();
+    let mut files = index["files"].take();
+    for file in files.as_array_mut().into_iter().flatten().filter(|file| undone.iter().any(|path| path == text_of(file))) {
+        let now = current(text_of(file));
+        file.as_object_mut().unwrap().remove("mixed");
+        file["existed"] = json!(now.is_some());
+        put(store, &mut index, file, "blob", now.as_deref());
+        put(store, &mut index, file, "after", now.as_deref());
+    }
+    index["files"] = files;
+    store.write(&index);
     if let Some(wanted) = path
         && entry(&index, wanted).is_none()
     {
@@ -290,6 +481,7 @@ pub fn records(session: &str, root: &str) -> Vec<Value> {
         let path = file["path"].as_str()?.replace('\\', "/");
         let mut file = file.clone();
         file["path"] = json!(path.strip_prefix(&root)?);
+        file.as_object_mut()?.retain(|key, _| ["path", "existed", "blob"].contains(&key.as_str()));
         Some(file)
     };
     index["files"].as_array().into_iter().flatten().filter_map(inside).collect()
@@ -366,12 +558,70 @@ mod tests {
         let shown = diff_in(&store, &slash("a.txt")).unwrap();
         assert_eq!((shown["old"].as_str(), shown["new"].as_str()), (Some("1\n2\n"), Some("1\n3\n4\n5\n")));
         // 撤销全部：a 改回去、b 删掉、c 撤不了
-        let reverted = revert_in(&store, None);
+        let reverted = revert_in(&store, None, false);
         assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "1\n2\n");
         assert!(!work.join("b.txt").exists());
         assert_eq!(reverted["failed"].as_array().unwrap().len(), 1);
         // 改回去了：净改动里没有了（只剩撤不了的 c）
         assert_eq!(list_in(&store)["files"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 这段会话改过以后，别人又改了：撤的时候别人的留着，分不开的不撤
+    #[test]
+    fn undoing_keeps_what_others_changed() {
+        let home = std::env::temp_dir().join(format!("edith-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        let file = home.join("work/a.txt");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let (read, write) = (|| std::fs::read_to_string(&file).unwrap_or_default(), |text: &str| std::fs::write(&file, text).unwrap());
+        let mut n = 0;
+        let mut fresh = |text: Option<&str>| {
+            n += 1;
+            let _ = std::fs::remove_file(&file);
+            if let Some(text) = text {
+                write(text);
+            }
+            Store(home.join(format!("changes/s{n}")))
+        };
+        let edit = |store: &Store, text: &str| {
+            note_write(store, &path);
+            write(text);
+            left(store, Some(&path));
+        };
+        // 它改、人改、它又改：只退它的两处
+        let store = fresh(Some("1\n2\n3\n4\n5\n6\n"));
+        edit(&store, "1\nB\n3\n4\n5\n6\n");
+        write("1\nB\n3\n4\n5\n六\n");
+        edit(&store, "1\nB\n3\nD\n5\n六\n");
+        assert_eq!(list_in(&store)["files"][0]["added"], 2, "人改的不算它的");
+        assert_eq!(revert_in(&store, None, false)["failed"], json!([]));
+        assert_eq!(read(), "1\n2\n3\n4\n5\n六\n");
+        // 撤完再改：还是从撤完的样子算
+        write("1\n2\n3\n4\n5\n陆\n");
+        assert_eq!(list_in(&store)["files"], json!([]));
+        // 改到同一处：先不撤，force 才整份换回去；它接着改也不忘
+        let store = fresh(Some("1\n2\n3\n"));
+        edit(&store, "1\nB\n3\n");
+        write("1\n二\n3\n");
+        edit(&store, "1\n二\n3\n4\n");
+        assert_eq!(revert_in(&store, None, false)["failed"][0]["mixed"], true);
+        assert_eq!(read(), "1\n二\n3\n4\n");
+        assert_eq!(revert_in(&store, Some(&path), true)["failed"], json!([]));
+        assert_eq!(read(), "1\n2\n3\n");
+        // 它新建的、人接着写了：不删
+        let store = fresh(None);
+        edit(&store, "x\n");
+        write("x\ny\n");
+        assert_eq!(revert_in(&store, None, false)["failed"][0]["mixed"], true);
+        assert_eq!(read(), "x\ny\n");
+        // 以前的没记过它动完的样子：照旧整份换回去
+        let store = fresh(Some("1\n"));
+        note_write(&store, &path);
+        write("2\n");
+        assert_eq!(revert_in(&store, None, false)["failed"], json!([]));
+        assert_eq!(read(), "1\n");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
