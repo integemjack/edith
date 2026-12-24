@@ -178,7 +178,7 @@ EDITH                                  能力
 | `images` | 否 | 附的图片（这台上的路径）：模型能看图时随这段话一起给它（历史里只记路径，发请求时才读成 base64），看不了图的换成一句话 |
 
 `mode`、`thinking`、`engine`、`team`、`toolRounds`、`images` 只认全权的连接（客人不能替自己放开审批，也不能拿这台的文件给模型看）；这一轮派的子 Agent 照着来，
-干活时补充、排着的话按那一轮开始时的。
+干活时补充的话按那一轮开始时的；排着的话照交来时写的，除非交来之后又在这段会话上换了（`sessions.prefs`）：换了的那几样照轮到时选着的。
 
 回话：
 
@@ -232,13 +232,13 @@ EDITH                                  能力
 
 | 方法 | 参数 | 回话 |
 |---|---|---|
-| `sessions.list` | `{delta?}` | `[{id, title, cwd, created, updated, working, turn?, waiting?, team?, queue?}]`，新的在前；在干活的带 `turn: {id, text}`（哪一轮、交来的原话，后连上来的界面据此接着显示）和 `waiting: [{type, data}]`（停下来等着用户的，没有是空的；还没答的 `approval`、`question` 事件原样，后连上来的据此接着标、接着能答），派出去的子智能体、工作流还没交回的带 `team`（几件；主智能体自己停下了也有），排着的带 `queue: [{turn, text}]`。给了 `delta: true` 就回 `{sessions, gone}`：和上次给这条连接的比，变了的那几行、没了的那几个 id；第一次是全部。会话多、线路慢时省得每轮都传整份。在别的会话下面的（会话里开的、`sessions.create` 带 `parent` 的）带 `parent`（上面那段的 id）和 `born`（什么时候开的，毫秒，几段排先后用）；上面那段删掉了的照样带着，当成最外面的列 |
+| `sessions.list` | `{delta?}` | `[{id, title, cwd, created, updated, working, turn?, waiting?, team?, adding?, queue?}]`，新的在前；在干活的带 `turn: {id, text}`（哪一轮、交来的原话，后连上来的界面据此接着显示）和 `waiting: [{type, data}]`（停下来等着用户的，没有是空的；还没答的 `approval`、`question` 事件原样，后连上来的据此接着标、接着能答），派出去的子智能体、工作流还没交回的带 `team`（几件；主智能体自己停下了也有），补充进这一轮、它还没看到的带 `adding: [{turn, text}]`，排着的带 `queue: [{turn, text}]`。给了 `delta: true` 就回 `{sessions, gone}`：和上次给这条连接的比，变了的那几行、没了的那几个 id；第一次是全部。会话多、线路慢时省得每轮都传整份。在别的会话下面的（会话里开的、`sessions.create` 带 `parent` 的）带 `parent`（上面那段的 id）和 `born`（什么时候开的，毫秒，几段排先后用）；上面那段删掉了的照样带着，当成最外面的列 |
 | `sessions.create` | `{cwd?, focus?, id?, instructions?, owner?, parent?}` | 新会话 `{id, title, cwd, created, updated, owner?}`；`cwd` 默认焦点会话的工作目录（没有焦点用大脑的工作目录）；`focus: true` 顺便设成焦点；`id`：用这个 UUID（客户端先定好 id 再建，比如 Friday 的网关），这个 id 已经有了就回那段会话。全权的连接还能给：`instructions`——这段会话专用的系统提示，接在主智能体的后面（子智能体不带；存在会话里；这个 id 已经有了、给的又和存着的不一样时换成新的，下一轮起用它——Friday 助手的人设改了这样跟上）；`owner`——「#」开头的名下（如 `#assistant`），Friday 的会话列表不列（同分出去的另一支 `#branch`）；`parent`——开在哪段会话下面（见下面的 `parent`） |
 | `sessions.get` | `{id, from?, before?, limit?, live?}` | 会话全文：上面的字段 + `history`（OpenAI 格式的历史）+ `working`（在干的那一轮的 id 或 `null`）+ `focus`。给了后三个里的任何一个就只回历史的一段，多回 `from`（从第几条开始）、`total`（一共几条）：`before` 之前的最后 `limit` 条，往前凑到一轮的开头（一轮不拆开，所以可能多给）；给了 `from` 就从那条起，不凑。`live: true`：正在干着的话多回 `live: {turn, n, events}`——这一轮到现在的事件（`{type, at, data}`，连着的 `text` / `thinking` 合成一段、`until` 是最后一块到的时候），半路打开的界面照事件的顺序过一遍就补上了；之后来的事件带着 `n`，小于等于这里的 `n` 的已经在里面 |
 | `sessions.focus` | `{id}` | `{focus}`：设焦点 |
-| `sessions.stop` | `{id?, kids?}` | `{stopping}`：停下正在干的一轮（`kids` 为 true 时连它下面的几段会话一起停；排着的也不干了，派出去的子智能体、工作流也停；它们交回的只记进历史，不再为它们开一轮。它自己已经说完、只剩派出去的在干时也停得了，这时 `stopping` 是 false）；不给 `id` 是焦点会话 |
+| `sessions.stop` | `{id?, kids?}` | `{stopping, unsaid?}`：停下正在干的一轮（`kids` 为 true 时连它下面的几段会话一起停；排着的也不干了，派出去的子智能体、工作流也停；它们交回的只记进历史，不再为它们开一轮。它自己已经说完、只剩派出去的在干时也停得了，这时 `stopping` 是 false）；不给 `id` 是焦点会话。`unsaid` 是用户说了、还没轮到的几句（`{会话 id: [原话]}`，补充的在前、排着的在后）：由叫停的界面留着，好接着用 |
 | `sessions.remove` | `{id, kids?}` | `{removed, kids}`：删掉一段会话（在干活的先停下）：存档、读过的文件、会话改动的基线、子 Agent 的运行记录一起删。`kids` 为 true 时它下面的几段会话也删（置顶了的一段和它下面的除外：在列表里单独放着），回话里的 `kids` 是删了哪几段；不带时下面的留着 |
-| `sessions.dequeue` | `{id, turn}` | `{removed}`：拿掉排着的一句（`sense` 排队时回的那一轮） |
+| `sessions.dequeue` | `{id, turn}` | `{removed}`：拿掉还没轮到的一句（`sense` 回的那一轮；补充的一句用 `sessions.list` 里 `adding` 的 `turn`） |
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
@@ -282,7 +282,7 @@ EDITH                                  能力
 | `import.list` | `{}` | 这台上 Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`。只看不动；MCP 服务的环境变量、请求头不给出来 |
 | `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的要点名才换） |
 | `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |
-| `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
+| `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md，和装着的插件带的，名字是「插件:命令」，光写命令名、只有一个对得上时也认）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
 | `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent）。工作流里还没轮到的那步也停得了，马上算停了，靠它的后面几步跳过 |
 | `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到）；`item` 是这一条的 id |

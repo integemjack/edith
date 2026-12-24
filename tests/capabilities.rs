@@ -1484,6 +1484,85 @@ fn pasted_secrets_are_put_away() {
     assert_eq!(desk.ask("secrets.list", json!({})).unwrap(), json!({ "secrets": [{ "name": "GITHUB_TOKEN", "users": [] }] }));
 }
 
+/// 插件带的命令、技能：从插件的文件夹读，名字前面带插件名；里面写的插件文件夹换成真的，放开的脚本不用批准；关掉就没有
+#[cfg(unix)]
+#[test]
+fn commands_and_skills_that_plugins_bring() {
+    let (work, home) = scratch("plugins");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let write = |path: std::path::PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let plugins = home.join("friday/plugins");
+    let register = |on: bool| {
+        let list = json!([{ "name": "ant", "enabled": on }, { "name": "关了的", "enabled": false }, { "name": "../ant" }]);
+        write(plugins.join("plugins.json"), &json!({ "plugins": list }).to_string());
+    };
+    register(true);
+    write(plugins.join("ant/scripts/say.sh"), "echo \"脚本 $1\"; cat");
+    let script = r#"sh \"${CLAUDE_PLUGIN_ROOT}/scripts/say.sh\""#;
+    write(
+        plugins.join("ant/commands/status.md"),
+        &format!(
+            "---\ndescription: 看登录\nallowed-tools: Bash({} status), Bash({} ask:*)\n---\n现在：!`{} status`\n调用工具 run_shell 参数 {}",
+            script.replace('\\', ""),
+            script.replace('\\', ""),
+            script.replace('\\', ""),
+            format!(r#"{{"command":"{script} ask <<'QQ'\n$(touch 不该有); rm x\nQQ"}}"#)
+        ),
+    );
+    write(plugins.join("关了的/commands/x.md"), "x");
+    write(
+        plugins.join("ant/skills/cli/SKILL.md"),
+        "---\nname: cli\ndescription: 用命令行\n---\n只聊天：在 ${CLAUDE_PLUGIN_ROOT}/scripts 里",
+    );
+    // 网关给以前的大脑链的那份：不重复列
+    std::fs::create_dir_all(home.join("skills")).unwrap();
+    std::os::unix::fs::symlink(plugins.join("ant/skills/cli"), home.join("skills/ant-cli")).unwrap();
+    write(home.join("skills/.friday-plugins.json"), r#"{"links":["ant-cli"]}"#);
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| drop(command.env_remove("EDITH_PERMISSION_MODE")));
+    let names = |desk: &mut Desk| -> Vec<String> {
+        let list = desk.ask("commands.list", json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|c| format!("{}｜{}", c["name"].as_str().unwrap(), c["source"].as_str().unwrap())).collect()
+    };
+    let brought = |names: Vec<String>| names.into_iter().filter(|name| name.contains("插件") || name.contains("cli")).collect::<Vec<_>>();
+    assert_eq!(brought(names(&mut desk)), ["ant:status｜插件", "ant:cli｜插件"]);
+
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e8a";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let over =
+        |message: &Value| message["method"] == "approve" || message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let mut say = |desk: &mut Desk, said: &str| {
+        desk.ask("sense", json!({ "text": said, "kind": "user", "session": id, "commands": true })).unwrap();
+        let last = desk.until("做完或者要批准", over);
+        if last["method"] == "approve" {
+            return last.to_string();
+        }
+        std::fs::read_to_string(&log).unwrap().lines().last().unwrap().to_string()
+    };
+    let root = plugins.join("ant").to_string_lossy().into_owned();
+    // 短名字只有一个对得上也认
+    for typed in ["/ant:status", "/status"] {
+        let sent = say(&mut desk, typed);
+        let last = sent.split("用户用了命令").last().unwrap();
+        assert!(last.contains("现在：脚本 status") && last.contains(&root), "{last}");
+        assert!(last.contains("脚本 ask") && last.contains("$(touch 不该有); rm x"), "放开了的不用批准：{last}");
+    }
+    assert!(!work.join("不该有").exists());
+    let sent = say(&mut desk, "/ant:cli");
+    assert!(sent.contains(&format!("在 {root}/scripts 里")) && sent.contains(&format!("插件的文件夹 {root}")), "{sent}");
+    // 让模型按那个路径读插件里的文件：不用批准；插件文件夹外面的照旧要
+    let said = say(&mut desk, &format!(r#"调用工具 read_file 参数 {{"path":"{root}/scripts/say.sh"}}"#));
+    assert!(said.split("role\":\"tool").last().unwrap().contains("脚本 $1"), "{said}");
+    register(false);
+    assert_eq!(brought(names(&mut desk)), [""; 0]);
+    // 关掉了：不是装来给它看的了
+    let asked = say(&mut desk, &format!(r#"调用工具 read_file 参数 {{"path":"{root}/scripts/say.sh"}}"#));
+    assert!(asked.contains("读敏感的文件"), "{asked}");
+}
+
 #[test]
 fn slash_commands_and_files_from_the_desktop() {
     let (work, home) = scratch("slash");
@@ -1594,6 +1673,57 @@ fn changing_the_mode_counts_at_once() {
     desk.write(json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "decision": "allow" } }));
     let next = until(&mut desk, "做完或者又问", &|message| asks(message) || done(message));
     assert!(done(&next), "{next}");
+}
+
+/// 没轮到的话：看得到、撤得回；轮到时照会话上现在选着的模型；停下了还给叫停的那边
+#[test]
+fn waiting_words_follow_the_choice_and_come_back() {
+    let (work, home) = scratch("waiting-words");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let engine = json!({
+        "id": "second", "title": "第二个", "baseURL": format!("http://127.0.0.1:{}/v1", model.port), "model": "second-model",
+        "apiKey": "k", "thinking": "effort",
+    });
+    std::fs::write(home.join("config.json"), json!({ "engines": [engine] }).to_string()).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let say = |desk: &mut Desk, text: &str, urgency: &str| {
+        desk.ask("sense", json!({ "text": text, "kind": "user", "session": id, "urgency": urgency, "thinking": "low" })).unwrap()
+    };
+    let texts = |row: &Value, key: &str| -> Vec<String> {
+        row[key].as_array().into_iter().flatten().map(|word| word["text"].as_str().unwrap().to_string()).collect()
+    };
+    let busy = |seconds: &str| format!(r#"调用工具 run_shell 参数 {{"command":"sleep {seconds}"}}"#);
+    say(&mut desk, &busy("1.5"), "queue");
+    assert_eq!(say(&mut desk, "补错了", "interject")["disposition"], "interjected");
+    assert_eq!(say(&mut desk, "只聊天排着", "queue")["disposition"], "queued");
+    let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    assert_eq!((texts(&row, "adding"), texts(&row, "queue")), (vec!["补错了".to_string()], vec!["只聊天排着".to_string()]), "{row}");
+    assert_eq!(desk.ask("sessions.dequeue", json!({ "id": id, "turn": row["adding"][0]["turn"] })).unwrap()["removed"], true);
+    // 只改了模型：思考还是交来时给的
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": "second" })).unwrap();
+    let idle = |desk: &mut Desk| wait_until(20, || desk.ask("sessions.list", json!({})).unwrap()[0]["working"] != true);
+    assert!(idle(&mut desk));
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(!sent.contains("补错了"), "撤回了还是给了模型");
+    let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+    assert!(last.to_string().contains("只聊天排着"), "{last}");
+    assert_eq!((last["model"].as_str(), last["reasoning_effort"].as_str()), (Some("second-model"), Some("low")), "{last}");
+    // 停下
+    say(&mut desk, &busy("20"), "queue");
+    say(&mut desk, "补充的", "interject");
+    say(&mut desk, "后面的", "queue");
+    let reply = desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+    assert_eq!(reply, json!({ "stopping": true, "unsaid": { &id: ["补充的", "后面的"] } }));
+    assert!(idle(&mut desk));
+    let row = desk.ask("sessions.list", json!({})).unwrap()[0].clone();
+    assert!(row.get("adding").is_none() && row.get("queue").is_none(), "{row}");
+    let kept = desk.ask("sessions.get", json!({ "id": id })).unwrap().to_string();
+    assert!(!kept.contains("补充的") && !kept.contains("后面的"), "{kept}");
+    // 没排着的：回话和以前一样
+    say(&mut desk, &busy("20"), "queue");
+    assert_eq!(desk.ask("sessions.stop", json!({ "id": id })).unwrap(), json!({ "stopping": true }));
 }
 
 #[test]

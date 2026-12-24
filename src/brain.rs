@@ -96,9 +96,9 @@ pub struct Context {
 }
 
 impl Context {
-    /// 现在按哪个权限模式（这一轮里用户改选了马上算数）
+    /// 现在按哪个权限模式（这一轮里用户改选了马上算数，同 Friday；派出去的子智能体也是这段会话的，一起变）
     pub fn mode(&self) -> Option<String> {
-        crate::mind::mode_now(&self.session, self.prefs.mode.as_deref())
+        self.prefs.now(&self.session).mode
     }
 }
 
@@ -117,6 +117,8 @@ pub struct Prefs {
     /// 2026-11-25 每次最多连着调几轮工具（1–10；Friday 助手设置的 toolRounds，助手会话用）：到了就不带工具再请求一次、交付已有的结果。
     /// 只管主智能体（派的子智能体照 EDITH 自己的上限）；没给照 MAX_TOOL_ROUNDS
     pub tool_rounds: Option<i64>,
+    /// 交来时会话上选着的（now：之后又改选了没有）
+    pub chosen: Option<std::sync::Arc<Prefs>>,
 }
 
 /// edith --workflow：这个进程里没指明工作方式的都按工作流
@@ -141,6 +143,24 @@ impl Prefs {
             // Friday 的任务模式「工作流」原始值是 ultra
             team: text("team", &["workflow", "ultra", "default"]).map(|team| if team == "ultra" { "workflow".into() } else { team }),
             tool_rounds: params.get("toolRounds").and_then(Value::as_i64).filter(|rounds| (1..=10).contains(rounds)),
+            chosen: None,
+        }
+    }
+
+    /// 交来之后用户在会话上改选了哪几样，那几样照现在的；没改的照交来时给的
+    pub fn now(&self, session: &str) -> Prefs {
+        let Some(was) = &self.chosen else { return self.clone() };
+        let now = crate::desk::chosen_prefs(session);
+        let pick = |given: &Option<String>, was: &Option<String>, now: &Option<String>| {
+            if now.is_some() && now != was { now.clone() } else { given.clone() }
+        };
+        Prefs {
+            mode: pick(&self.mode, &was.mode, &now.mode),
+            thinking: pick(&self.thinking, &was.thinking, &now.thinking),
+            engine: pick(&self.engine, &was.engine, &now.engine),
+            team: pick(&self.team, &was.team, &now.team),
+            tool_rounds: self.tool_rounds,
+            chosen: Some(std::sync::Arc::new(now)),
         }
     }
 

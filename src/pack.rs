@@ -262,7 +262,8 @@ impl Packing<'_> {
             if source == "项目" {
                 continue;
             }
-            for folder in crate::import::children(&root) {
+            // 插件带的不单带：离了插件的文件夹，里面写的脚本找不着
+            for folder in skills::folders(&root) {
                 let Ok(about) = std::fs::read_to_string(folder.join("SKILL.md")) else { continue };
                 let about = field(&split_header(&about).0, "description").unwrap_or_default();
                 let one = json!({ "kind": "skill", "name": file_name(&folder), "text": about });
@@ -283,9 +284,8 @@ impl Packing<'_> {
             for (name, file) in subagents::markdown_files(&root) {
                 let Ok(body) = std::fs::read_to_string(&file) else { continue };
                 let about = field(&split_header(&body).0, "description").unwrap_or_default();
-                // 插件带的（链过来的文件夹）跟着插件走
                 let first = name.split('/').next().unwrap_or("");
-                if name.contains('/') && root.join(first).is_symlink() {
+                if name.contains('/') && root.join(first).join(".friday-plugin").is_file() {
                     continue;
                 }
                 self.add(json!({ "kind": kind, "name": name, "text": about }), || Ok(json!(body)));

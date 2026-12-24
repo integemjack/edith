@@ -39,7 +39,9 @@ impl Kind {
     fn all(self) -> Vec<Def> {
         if self == Kind::Command {
             let all = commands::commands().into_iter();
-            return all.map(|c| Def { name: c.name, description: c.description, source: c.source, file: c.file, fixed: false }).collect();
+            return all
+                .map(|c| Def { name: c.name, description: c.description, source: c.source, fixed: c.plugin.is_some(), file: c.file })
+                .collect();
         }
         if self == Kind::Skill {
             let all = skills::list().into_iter();
@@ -293,12 +295,13 @@ mod tests {
             "---\nname: 发布\nallowed-tools: Bash\ndescription: 要发新版本时\n---\n\n先跑测试再发\n"
         );
         assert!(told(json!({ "kind": "skill", "name": "x", "body": "没写什么时候用" })).is_err());
-        std::fs::create_dir_all(root.join("skills/p-带来的")).unwrap();
-        std::fs::write(root.join("skills/p-带来的/SKILL.md"), "---\nname: 带来的\ndescription: x\n---\n\nx\n").unwrap();
-        std::fs::write(root.join("skills/.friday-plugins.json"), r#"{"links":["p-带来的"]}"#).unwrap();
-        assert!(remove(&json!({ "kind": "skill", "name": "带来的" })).unwrap_err().contains("插件"));
+        let plugins = root.join("friday/plugins");
+        std::fs::create_dir_all(plugins.join("p/skills/带来的")).unwrap();
+        std::fs::write(plugins.join("p/skills/带来的/SKILL.md"), "---\nname: 带来的\ndescription: x\n---\n\nx\n").unwrap();
+        std::fs::write(plugins.join("plugins.json"), r#"{"plugins":[{"name":"p","enabled":true}]}"#).unwrap();
+        assert!(remove(&json!({ "kind": "skill", "name": "p:带来的" })).unwrap_err().contains("插件"));
         remove(&json!({ "kind": "skill", "name": "发布" })).unwrap();
-        assert!(!root.join("skills/发版").exists() && have(Kind::Skill, "带来的"));
+        assert!(!root.join("skills/发版").exists() && have(Kind::Skill, "p:带来的"));
         let kept = std::fs::read_dir(root.join("trash")).unwrap().flatten().find(|entry| entry.path().is_dir()).unwrap();
         assert!(kept.path().join("run.sh").is_file());
 

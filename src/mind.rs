@@ -81,6 +81,11 @@ impl Origin {
     }
 
     /// 用户自己打的（终端里，或全权连接说是 user 的）
+    /// 同一份，设置照会话上现在选着的
+    fn now(&self, session: &str) -> Origin {
+        Origin { prefs: self.prefs.now(session), ..self.clone() }
+    }
+
     fn is_user(&self) -> bool {
         self.capability.is_empty() || self.kind == "user"
     }
@@ -148,8 +153,15 @@ struct Input {
     turn: String,
     /// 补充没赶上那一轮（它直接答完了）、紧接着单独干的：照补充的说法交给模型
     interjected: bool,
-    /// 交来时会话上选着的权限模式（mode_now：之后又改选了没有）
-    mode: Option<String>,
+    /// 撤回时认的（补充的几句轮是同一个）
+    item: String,
+}
+
+impl Input {
+    fn new(text: String, origin: Origin, turn: String, interjected: bool) -> Input {
+        let item = if interjected { new_turn_id() } else { turn.clone() };
+        Input { text, origin, turn, interjected, item }
+    }
 }
 
 /// 交来的原话：别的会话发来的去掉开头标来源的那一行
@@ -248,16 +260,6 @@ struct State {
     keys: bool,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
-    /// 这一轮交来时会话上选着的权限模式
-    mode: Option<String>,
-}
-
-/// 这段会话现在按哪个权限模式：这一轮交来之后用户又改选了，马上照新的（同 Friday），不等下一轮；没改照交来时给的。
-/// 派出去的子智能体也是这段会话的，一起变
-pub fn mode_now(session: &str, given: Option<&str>) -> Option<String> {
-    let now = crate::desk::mode_of(session);
-    let before = SESSIONS.lock().unwrap().get(session).map(|state| state.mode.clone());
-    if now.is_some() && before.is_some_and(|before| before != now) { now } else { given.map(str::to_string) }
 }
 
 /// 这个会话里最近交来的原话（子智能体交回的不算）
@@ -380,24 +382,25 @@ pub fn working(session: &str) -> Option<String> {
     SESSIONS.lock().unwrap().get(session).filter(|state| state.working).map(|state| state.turn.clone())
 }
 
-/// 排着的（下一轮起做的）：[(轮, 原话)]
-pub fn queue_of(session: &str) -> Vec<(String, String)> {
-    SESSIONS
-        .lock()
-        .unwrap()
-        .get(session)
-        .map(|state| {
-            state.queue.iter().filter(|input| input.origin.kind != "agent").map(|input| (input.turn.clone(), input.text.clone())).collect()
-        })
-        .unwrap_or_default()
+/// 收下了还没轮到的（子智能体交回的不算）：等着塞进这一轮的、排在后面的，各是 [{turn, text}]
+pub fn waiting_words(session: &str) -> [Vec<Value>; 2] {
+    let all = SESSIONS.lock().unwrap();
+    let Some(state) = all.get(session) else { return Default::default() };
+    let row = |input: &Input| (input.origin.kind != "agent").then(|| json!({ "turn": input.item, "text": input.text }));
+    [state.interjections.iter().filter_map(row).collect(), state.queue.iter().filter_map(row).collect()]
 }
 
-/// 拿掉一段排着的（还没开始的那一轮）
-pub fn dequeue(session: &str, turn: &str) -> bool {
+/// 拿掉一句还没轮到的
+pub fn dequeue(session: &str, item: &str) -> bool {
     let mut sessions = SESSIONS.lock().unwrap();
     let Some(state) = sessions.get_mut(session) else { return false };
-    let Some(at) = state.queue.iter().position(|input| input.turn == turn) else { return false };
-    let ask = state.queue.remove(at).map_or(0, |input| input.origin.between.ask);
+    let taken = if let Some(at) = state.queue.iter().position(|input| input.item == item) {
+        state.queue.remove(at)
+    } else {
+        state.interjections.iter().position(|input| input.item == item).map(|at| state.interjections.remove(at))
+    };
+    let Some(taken) = taken else { return false };
+    let ask = taken.origin.between.ask;
     state.keep(session);
     drop(sessions);
     crate::between::dropped(session, ask);
@@ -421,23 +424,24 @@ pub fn any_working() -> bool {
     sessions.iter().any(|session| crate::team::busy(session))
 }
 
-/// 停下这个会话正在干的一轮（排着的也不干了，派出去的子智能体、工作流也停）；没在干返回 false
-pub fn stop(session: &str) -> bool {
+/// 停下这个会话正在干的一轮（派出去的子智能体、工作流也停）；没在干返回 None。没轮到的也不干了：用户说的几句还给叫停的那边
+pub fn stop(session: &str) -> Option<Vec<String>> {
     crate::team::stop_session(session);
     let mut sessions = SESSIONS.lock().unwrap();
     let Some(state) = sessions.get_mut(session).filter(|state| state.working) else {
         drop(sessions);
         crate::between::stopped(session, 0);
-        return false;
+        return None;
     };
-    state.queue.clear();
-    state.interjections.clear();
+    let waiting = std::mem::take(&mut state.interjections).into_iter().chain(std::mem::take(&mut state.queue));
+    let unsaid = waiting.filter(|input| !["agent", "session"].contains(&input.origin.kind.as_str()) && input.origin.is_user());
+    let unsaid = unsaid.map(|input| input.text).collect();
     state.keep(session);
     let running = state.ask;
     state.cancel.store(true, Ordering::Relaxed);
     drop(sessions);
     crate::between::stopped(session, running);
-    true
+    Some(unsaid)
 }
 
 /// 交一段话给大脑。turn：调用方先定好的轮 id（能力要先登记自己等哪一轮；补充进正在干的那轮时不用它）。
@@ -457,11 +461,9 @@ pub fn submit(
     }
     // 命令自己是一件事：正在干时排到后面，不塞进这一轮
     let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
-    let mode = crate::desk::mode_of(session);
-    // 子智能体交回的那一轮照派它的那一轮；派出去之后改选过的带上
     let mut origin = origin;
-    if origin.kind == "agent" {
-        origin.prefs.mode = mode_now(session, origin.prefs.mode.as_deref());
+    if origin.kind != "agent" {
+        origin.prefs.chosen = Some(Arc::new(crate::desk::chosen_prefs(session)));
     }
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
@@ -497,7 +499,7 @@ pub fn submit(
         other => other,
     };
     if !state.working {
-        let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
+        let input = Input::new(text.to_string(), origin.now(session), new_turn_id(), false);
         let turn = input.turn.clone();
         state.tools = input.origin.tools.clone();
         state.ask = input.origin.between.ask;
@@ -510,18 +512,18 @@ pub fn submit(
     }
     let taken = match urgency {
         Urgency::Interrupt => {
-            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
+            let input = Input::new(text.to_string(), origin, new_turn_id(), false);
             let turn = input.turn.clone();
             state.queue.push_front(input);
             state.cancel.store(true, Ordering::Relaxed);
             (Disposition::Interrupted, Some(turn))
         }
         Urgency::Interject => {
-            state.interjections.push(Input { text: text.to_string(), origin, turn: state.turn.clone(), interjected: true, mode });
+            state.interjections.push(Input::new(text.to_string(), origin, state.turn.clone(), true));
             (Disposition::Interjected, Some(state.turn.clone()))
         }
         _ => {
-            let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false, mode };
+            let input = Input::new(text.to_string(), origin, new_turn_id(), false);
             let turn = input.turn.clone();
             state.queue.push_back(input);
             (Disposition::Queued, Some(turn))
@@ -543,7 +545,6 @@ fn work(session_id: String, first: Input) {
             state.text = input.text.clone();
             state.tools = input.origin.tools.clone();
             state.ask = input.origin.between.ask;
-            state.mode = input.mode.clone();
             state.cancel.clone()
         };
         let turn = input.turn.clone();
@@ -568,11 +569,10 @@ fn work(session_id: String, first: Input) {
         state.cancel = Arc::new(AtomicBool::new(false));
         if !state.interjections.is_empty() {
             let leftovers: Vec<Input> = std::mem::take(&mut state.interjections);
-            let origin = leftovers[0].origin.clone();
+            let origin = leftovers[0].origin.now(&session_id);
             leftovers[1..].iter().for_each(|item| crate::between::joined(item.origin.between.ask));
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
-            let mode = leftovers[0].mode.clone();
-            input = Input { text, origin, turn: new_turn_id(), interjected: true, mode };
+            input = Input::new(text, origin, new_turn_id(), true);
             state.keep(&session_id);
             continue;
         }
@@ -597,6 +597,8 @@ fn work(session_id: String, first: Input) {
                 return;
             }
         }
+        // 排着时用户改选了模型、思考、工作方式：照现在选着的（同 Friday）
+        input.origin = input.origin.now(&session_id);
         state.keep(&session_id);
     }
 }

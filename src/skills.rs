@@ -1,13 +1,14 @@
 //! 技能（同 Claude Code 的 Agent Skills，文件夹通用）：`<目录>/<名字>/SKILL.md`，开头是 YAML 头（`---` name / description `---`），
 //! 同一个文件夹里可以带脚本、模板、参考资料。系统提示里只列名字和用途，用到时 use_skill 读全文（按需加载，不占上下文）。
 //! 从这些地方找（同名的前面的算）：项目的 `.edith/skills/`、`.claude/skills/`（要这个目录的配置被信任：别人仓库里的技能也是让模型照做的话），
-//! `~/.edith/skills/`、Claude Code 的 `~/.claude/skills/`、Friday 的 Skills 目录。每次用到时重新列，放进去、改了、删了的下一轮就生效。
+//! `~/.edith/skills/`、装着的插件（名字是「插件:技能」）、Claude Code 的 `~/.claude/skills/`、Friday 的 Skills 目录。每次用到时重新列，放进去、改了、删了的下一轮就生效。
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use crate::home;
+use crate::plugins::{self, Plugin};
 use crate::tools::Outcome;
 
 pub const USE: &str = "use_skill";
@@ -23,6 +24,8 @@ pub struct Skill {
     pub file: PathBuf,
     /// 从哪来（项目 / EDITH / 插件 / Claude Code / Friday）
     pub source: &'static str,
+    /// 哪个插件带的
+    pub plugin: Option<Plugin>,
 }
 
 impl Skill {
@@ -118,37 +121,55 @@ fn parse(file: &Path, source: &'static str) -> Option<Skill> {
     } else {
         description
     };
-    Some(Skill { name, description, file: file.to_path_buf(), source })
+    Some(Skill { name, description, file: file.to_path_buf(), source, plugin: None })
 }
 
 /// 现在有的技能（同名的只留先找到的）
 pub fn list() -> Vec<Skill> {
     let mut skills: Vec<Skill> = Vec::new();
-    // 插件带的由网关放进 ~/.edith/skills，它记着放了哪几个
-    let links = home::read_json(&home::dir().join("skills").join(".friday-plugins.json")).unwrap_or_default();
-    let of_plugin = |folder: &Path| {
-        links["links"].as_array().into_iter().flatten().any(|link| folder.file_name().is_some_and(|name| *link == *name.to_string_lossy()))
-    };
     for (root, source) in roots() {
-        let Ok(entries) = std::fs::read_dir(&root) else { continue };
-        let mut folders: Vec<PathBuf> =
-            entries.flatten().map(|entry| entry.path()).filter(|path| path.join("SKILL.md").is_file()).collect();
-        folders.sort();
-        for folder in folders {
-            let source = if source == "EDITH" && of_plugin(&folder) { "插件" } else { source };
+        for folder in folders(&root) {
             if let Some(skill) = parse(&folder.join("SKILL.md"), source)
                 && !skills.iter().any(|existing| existing.name == skill.name)
             {
                 skills.push(skill);
             }
         }
+        if source != "EDITH" {
+            continue;
+        }
+        for plugin in plugins::enabled() {
+            for folder in folders(&plugin.dir.join("skills")) {
+                let name = format!("{}:{}", plugin.name, folder.file_name().unwrap_or_default().to_string_lossy());
+                let skill = parse(&folder.join("SKILL.md"), "插件");
+                skills.extend(skill.map(|skill| Skill { name, plugin: Some(plugin.clone()), ..skill }));
+            }
+        }
     }
     skills
 }
 
-/// 技能所在的目录（读它们里面的脚本、参考资料不算「工作目录外」）
+/// 里面有 SKILL.md 的文件夹。插件带的网关也链进 ~/.edith/skills 一份（以前的大脑从那里读），旁边记着是哪几个：跳过，从插件的文件夹读
+pub fn folders(root: &Path) -> Vec<PathBuf> {
+    let known = home::read_json(&root.join(".friday-plugins.json")).unwrap_or_default();
+    let linked = |path: &Path| {
+        known["links"].as_array().into_iter().flatten().any(|link| path.file_name().is_some_and(|name| *link == *name.to_string_lossy()))
+    };
+    let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let mut folders: Vec<PathBuf> =
+        entries.map(|entry| entry.path()).filter(|path| path.join("SKILL.md").is_file() && !linked(path)).collect();
+    folders.sort();
+    folders
+}
+
+pub fn find(name: &str) -> Option<Skill> {
+    plugins::named(&list(), name.trim(), |skill| &skill.name, |skill| skill.plugin.as_ref()).cloned()
+}
+
+/// 技能、插件所在的目录（读它们里面的脚本、参考资料不算「工作目录外」）
 pub fn dirs() -> Vec<PathBuf> {
-    roots().into_iter().map(|(root, _)| root).filter(|root| root.is_dir()).collect()
+    let plugins = plugins::enabled().into_iter().map(|plugin| plugin.dir);
+    roots().into_iter().map(|(root, _)| root).filter(|root| root.is_dir()).chain(plugins).collect()
 }
 
 /// 系统提示里的清单（没有技能时是空）
@@ -176,17 +197,21 @@ pub fn spec() -> Value {
 /// use_skill：读全文（太长的只给开头，写明怎么接着读），附上文件夹路径
 pub fn use_skill(arguments: &Map<String, Value>) -> Outcome {
     let wanted = arguments.get("name").and_then(Value::as_str).unwrap_or("").trim();
-    let skills = list();
-    let Some(skill) =
-        skills.iter().find(|skill| skill.name == wanted).or_else(|| skills.iter().find(|skill| skill.name.eq_ignore_ascii_case(wanted)))
-    else {
+    let Some(skill) = find(wanted) else {
+        let skills = list();
         let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
         return Outcome {
             ok: false,
             text: format!("没有技能「{wanted}」（有的：{}）", if names.is_empty() { "无".into() } else { names.join("、") }),
         };
     };
-    let content = std::fs::read_to_string(&skill.file).unwrap_or_default();
+    let folder = crate::tools::slash_path(skill.dir());
+    let mut content = std::fs::read_to_string(&skill.file).unwrap_or_default().replace("${CLAUDE_SKILL_DIR}", &folder);
+    let mut at = format!("文件夹 {folder}");
+    if let Some(plugin) = &skill.plugin {
+        content = plugin.fill(&content);
+        at += &format!("，插件的文件夹 {}", crate::tools::slash_path(&plugin.dir));
+    }
     let total = content.chars().count();
     let shown: String = content.chars().take(CONTENT_LIMIT).collect();
     let more = if total > CONTENT_LIMIT {
@@ -196,12 +221,7 @@ pub fn use_skill(arguments: &Map<String, Value>) -> Outcome {
     };
     Outcome {
         ok: true,
-        text: format!(
-            "技能「{}」（{}，文件夹 {}：里面提到的脚本、模板、参考资料按这个路径找）\n\n{shown}{more}",
-            skill.name,
-            skill.source,
-            crate::tools::slash_path(skill.dir())
-        ),
+        text: format!("技能「{}」（{}，{at}：里面提到的脚本、模板、参考资料按这个路径找）\n\n{shown}{more}", skill.name, skill.source),
     }
 }
 

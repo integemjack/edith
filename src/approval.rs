@@ -222,8 +222,12 @@ const READ_TOOLS: &[&str] = &["list_directory", "read_file", "find_files", "sear
 pub fn sensitive(path: &Path) -> bool {
     let text = crate::tools::slash_path(path);
     let edith = crate::tools::slash_path(&home::dir());
-    let skills = format!("{edith}/skills");
-    if (text == edith || text.starts_with(&format!("{edith}/"))) && text != skills && !text.starts_with(&format!("{skills}/")) {
+    let under = |root: &str| text == root || text.starts_with(&format!("{root}/"));
+    // 技能、插件是装来给它看的
+    let open = || {
+        under(&format!("{edith}/skills")) || crate::plugins::enabled().iter().any(|plugin| under(&crate::tools::slash_path(&plugin.dir)))
+    };
+    if under(&edith) && !open() {
         return true;
     }
     path.components().any(|component| {

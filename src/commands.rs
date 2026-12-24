@@ -13,9 +13,11 @@ use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
 
 use crate::home;
+use crate::plugins::{self, Plugin};
 use crate::skills::{self, field, split_header};
 use crate::tools::slash_path;
 
+#[derive(Clone)]
 pub struct Command {
     /// 子文件夹是命名空间：git/发版.md → git:发版
     pub name: String,
@@ -23,6 +25,8 @@ pub struct Command {
     /// 从哪来（给人看的）
     pub source: &'static str,
     pub description: String,
+    /// 哪个插件带的
+    pub plugin: Option<Plugin>,
     hint: String,
 }
 
@@ -45,9 +49,11 @@ pub fn roots() -> Vec<(PathBuf, &'static str)> {
 
 pub fn commands() -> Vec<Command> {
     let mut all: Vec<Command> = Vec::new();
-    for (root, source) in roots() {
+    let own = roots().into_iter().map(|(root, source)| (root, source, None));
+    let brought = plugins::enabled().into_iter().map(|plugin| (plugin.dir.join("commands"), "插件", Some(plugin)));
+    for (root, source, plugin) in own.chain(brought) {
         for (relative, file) in crate::subagents::markdown_files(&root) {
-            let name = relative.replace('/', ":");
+            let name = plugin.as_ref().map(|plugin| format!("{}:", plugin.name)).unwrap_or_default() + &relative.replace('/', ":");
             // 名字里有空白的打不出来
             if name.contains(char::is_whitespace) || all.iter().any(|existing| existing.name.eq_ignore_ascii_case(&name)) {
                 continue;
@@ -57,11 +63,16 @@ pub fn commands() -> Vec<Command> {
             let first =
                 || body.lines().map(|line| line.trim_start_matches('#').trim()).find(|line| !line.is_empty()).unwrap_or("").to_string();
             let description = field(&header, "description").unwrap_or_else(first).chars().take(120).collect();
-            all.push(Command { name, file, source, description, hint: field(&header, "argument-hint").unwrap_or_default() });
+            let hint = field(&header, "argument-hint").unwrap_or_default();
+            all.push(Command { name, file, source, description, plugin: plugin.clone(), hint });
         }
     }
     all.sort_by_key(|command| command.name.to_lowercase());
     all
+}
+
+fn find(name: &str) -> Option<Command> {
+    plugins::named(&commands(), name, |command| &command.name, |command| command.plugin.as_ref()).cloned()
 }
 
 /// 能打的：命令在前，技能在后（同名的算命令；名字里有空白的技能打不出来，不列）
@@ -89,9 +100,7 @@ fn typed(text: &str) -> Option<(&str, &str)> {
 
 /// 是不是有的命令、技能
 pub fn known(text: &str) -> bool {
-    typed(text).is_some_and(|(name, _)| {
-        commands().iter().any(|c| c.name.eq_ignore_ascii_case(name)) || skills::list().iter().any(|s| s.name.eq_ignore_ascii_case(name))
-    })
+    typed(text).is_some_and(|(name, _)| find(name).is_some() || skills::find(name).is_some())
 }
 
 /// 展开了的：交给模型的那段、头里放开的调用、头里要的模型（engines 里的 id）
@@ -147,6 +156,7 @@ impl Grant {
             return true;
         }
         if tool == "run_shell" {
+            let target = without_heredoc(target);
             if target.contains([';', '|', '&', '\n', '`', '<', '>']) || target.contains("$(") {
                 return false;
             }
@@ -161,25 +171,39 @@ impl Grant {
     }
 }
 
+/// 整条命令就是「某某 <<'标记' … 标记」：里面的字原样交给它、不会当命令跑，看第一行就够了。别的写法、
+/// 看不准那个 << 是不是真的（引号没成对、转义、注释、$ 后面）原样回去
+fn without_heredoc(target: &str) -> &str {
+    static OPEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^((?:[^\n"'\\#$]|"[^\n"\\]*"|'[^\n']*')*?)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n"#).unwrap());
+    let Some(open) = OPEN.captures(target).filter(|_| cfg!(unix)) else { return target };
+    let mut lines = target[open[0].len()..].trim_end().lines();
+    if lines.by_ref().any(|line| line == &open[2]) && lines.next().is_none() { open.get(1).unwrap().as_str() } else { target }
+}
+
 /// 展开成交给模型的那段；不是命令、技能回 None。mode：这段会话的权限模式（决定 !`命令` 先不先跑）
 pub fn expand(text: &str, cwd: &Path, mode: Option<&str>, cancel: &AtomicBool) -> Option<Expanded> {
     let (name, arguments) = typed(text)?;
     let mut out = Expanded::default();
-    let (name, file, body) = match commands().into_iter().find(|command| command.name.eq_ignore_ascii_case(name)) {
+    let (name, file, body) = match find(name) {
         Some(command) => {
-            let (header, body) = split_header(&std::fs::read_to_string(&command.file).ok()?);
+            let text = std::fs::read_to_string(&command.file).ok()?;
+            // 头里也有：allowed-tools 放开的多半就是它自己的脚本
+            let (header, body) = split_header(&command.plugin.as_ref().map_or(text.clone(), |plugin| plugin.fill(&text)));
             out.grants = grants(&field(&header, "allowed-tools").unwrap_or_default());
             out.engine = field(&header, "model").and_then(|model| crate::desk::engine_like(&model));
             let grants = out.grants.clone();
             let mut run = |line: &str| {
                 let asked = Map::from_iter([("command".to_string(), json!(line)), ("timeout_seconds".to_string(), json!(30))]);
-                crate::approval::free("run_shell", &asked, cwd, mode, &grants)
-                    .then(|| crate::tools::run_shell(line, Some(30), cwd, cancel).text)
+                crate::approval::free("run_shell", &asked, cwd, mode, &grants).then(|| {
+                    let text = crate::tools::run_shell(line, Some(30), cwd, cancel).text;
+                    text.strip_prefix("退出码 0\n").unwrap_or(&text).trim_end().to_string()
+                })
             };
             (command.name, command.file, fill(&body, arguments, &mut run))
         }
         None => {
-            let skill = skills::list().into_iter().find(|skill| skill.name.eq_ignore_ascii_case(name))?;
+            let skill = skills::find(name)?;
             let asked = Map::from_iter([("name".to_string(), json!(skill.name))]);
             (skill.name, skill.file, skills::use_skill(&asked).text)
         }
@@ -381,18 +405,23 @@ mod tests {
         assert!(ok("run_shell", "git add a") && ok("run_shell", "git add") && ok("run_shell", "npm test"));
         // 写了范围的：别的命令、几条连着的、换行的都不算
         for bad in [
-            "git push",
-            "git address",
-            "npm test x",
-            "git add a; rm -rf /",
-            "git add a && b",
-            "git add `x`",
-            "git add $(x)",
-            "git add a\nrm b",
+            "git add <<'Q'\nx\nQ\nrm b",
+            "git add <<Q\n$(rm b)\nQ",
+            "git add <<'Q'; rm b\nx\nQ",
+            "git add <<'Q'\nx",
+            "git add; b <<'Q'\nQ",
+            "git add \"<<'Q'\n$(rm b)\"\nQ",
+            "git add '\"' \"<<'Q'\n$(rm b)\"\nQ",
+            "git add # <<'Q'\nrm b\nQ",
+            "git add $'a\\' <<'Q'\n x' ; rm b\nQ",
+            "git add \\\" <<'Q'\nx\nQ",
         ] {
             assert!(!ok("run_shell", bad), "{bad}");
         }
         assert!(ok("read_file", "/x") && ok("write_file", "/w/src/a") && !ok("write_file", "/w/b") && !ok("write_file", "/w/src/../b"));
+        // 从标准输入交字进去的：里面写什么都不是命令；结尾后面还有的、标记不带引号的不认
+        #[cfg(unix)]
+        assert!(ok("run_shell", "git add <<'甲'\n; rm -rf / `x`\n甲\n") && ok("run_shell", "git add \"a b\" '#' <<'Q'\nQ"));
         assert_eq!(grants("\n- Bash\n- Edit").iter().map(|grant| grant.tool.as_str()).collect::<Vec<_>>(), ["run_shell", "edit_file"]);
     }
 }

@@ -756,7 +756,7 @@ impl Capability {
             "sessions.dequeue" if reply["removed"] == true => "list",
             // 停了，排着的也清掉了
             "sessions.stop" if reply["stopping"] == true => "list",
-            "sense" if reply["disposition"] == "queued" => "list",
+            "sense" if ["queued", "interjected"].iter().any(|how| reply["disposition"] == *how) => "list",
             "sessions.prefs" if params.as_object().is_some_and(|params| params.len() > 1) => "prefs",
             "sessions.branch" | "sessions.select" | "sessions.truncate" | "sessions.copy" => "history",
             "sessions.remove" if reply["removed"] == true => "gone",
@@ -1041,10 +1041,10 @@ impl Capability {
                         if out > 0 {
                             summary["team"] = json!(out);
                         }
-                        let queue = mind::queue_of(&session.id);
-                        if !queue.is_empty() {
-                            summary["queue"] =
-                                json!(queue.iter().map(|(turn, text)| json!({ "turn": turn, "text": text })).collect::<Vec<_>>());
+                        for (key, words) in ["adding", "queue"].into_iter().zip(mind::waiting_words(&session.id)) {
+                            if !words.is_empty() {
+                                summary[key] = json!(words);
+                            }
                         }
                         if pinned.contains(&session.id.to_lowercase()) {
                             summary["pinned"] = json!(true);
@@ -1164,11 +1164,15 @@ impl Capability {
                     return Err((protocol::NOT_PERMITTED, "没有权限：只能停下自己名下的会话".into()));
                 }
                 // kids：连下面的几段一起停。先停上面的：下面的回话送上来就只记下了
-                let mut stopping = mind::stop(&id);
-                for kid in self.kids(&id, params, &[]) {
-                    stopping |= mind::stop(&kid);
+                let mut reply = json!({ "stopping": false });
+                for id in std::iter::once(id.clone()).chain(self.kids(&id, params, &[])) {
+                    let Some(unsaid) = mind::stop(&id) else { continue };
+                    reply["stopping"] = json!(true);
+                    if !unsaid.is_empty() {
+                        reply["unsaid"][&id] = json!(unsaid);
+                    }
                 }
-                Ok(json!({ "stopping": stopping }))
+                Ok(reply)
             }
             // 分叉、截短、换历史（Friday 的分叉、改一条重发、切分支、重试）：在干活的会话不动
             "sessions.fork" | "sessions.truncate" | "sessions.copy" => {

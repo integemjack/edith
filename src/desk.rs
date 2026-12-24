@@ -565,9 +565,17 @@ pub fn prefs(id: &str) -> Value {
     out
 }
 
-/// 这段会话上选过的权限模式（没选过是 None）
-pub fn mode_of(id: &str) -> Option<String> {
-    read()["settings"][id.to_lowercase()]["permissionMode"].as_str().map(str::to_string)
+/// 这段会话上选过的（没选过的是 None）
+pub fn chosen_prefs(id: &str) -> crate::brain::Prefs {
+    let chosen = &read()["settings"][id.to_lowercase()];
+    let mut out = json!({});
+    for (name, key) in PREFS {
+        out[name] = chosen[key].clone();
+    }
+    if out["team"].as_str().is_some_and(|team| !["ultra", "workflow"].contains(&team)) {
+        out["team"] = json!("default");
+    }
+    crate::brain::Prefs::from_params(&out)
 }
 
 /// 改选的（给了哪几样改哪几样）

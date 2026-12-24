@@ -65,6 +65,7 @@ mod moved;
 mod pack;
 mod permissions;
 mod pictures;
+mod plugins;
 mod protocol;
 mod question;
 mod secrets;
@@ -194,7 +195,7 @@ fn watch_interrupt(exit_anyway: bool) {
         loop {
             wait_interrupt();
             let focus = mind::focus();
-            if !exit_anyway && mind::stop(&focus) {
+            if !exit_anyway && mind::stop(&focus).is_some() {
                 mind::wait_idle(&focus);
                 INTERRUPTED.store(false, Ordering::SeqCst);
                 continue;

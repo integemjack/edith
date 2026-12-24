@@ -92,6 +92,8 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
 - **技能**：`<名字>/SKILL.md`（开头 YAML 头 name / description，和 Claude Code 的 Agent Skills 通用），从项目的 `.edith/skills/`、`.claude/skills/`
   （要信任这个目录）、`~/.edith/skills/`、`~/.claude/skills/`、Friday 的 Skills 目录找。系统提示里只列名字和用途，用到时 `use_skill` 读全文；
   技能文件夹里的脚本、参考资料读的时候不算工作目录外。`edith skills` 列出来。
+- **插件**（`src/plugins.rs`；装、关、卸由 edith-friday 管，在 `~/.edith/friday/plugins/`）：里面的命令、技能直接从它的文件夹读，名字是「插件:名字」；
+  写着的 `${CLAUDE_PLUGIN_ROOT}` 换成它的文件夹（正文、!`命令`、allowed-tools 都换）。Claude Code 的插件照样能用。
 - **工具合并**（`src/merge.rs`，同 Friday v2.90）：发给模型的同一组合成一个，参数取并集、靠参数选——`search_files` 给 `keywords` 是按关键词搜
   （`search_keywords`），`find_files` 不给 `pattern` 是列目录（`list_directory`），`delegate_task` 给 `tasks` 是并联派（`run_parallel_tasks`）。
   调进来时换回细分的，权限、批准、钩子、执行都按它；旧名照样能调，限定工具的列表里写合并名也认。edith-friday 的管理类动作在网关那边合
@@ -121,6 +123,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   Friday 的任务模式选「工作流」）：`run_workflow` 直接给主智能体，系统提示接上 `edith.workflow-mode`——要动手做的事先定完整流程交给子 Agent
   并联 / 串联去做，回来逐步验收、不合格打回，全部合格才交付；闲聊、一两句能答完的照常直接答。子 Agent 两种方式下一样。
 - `read_agent_log`、`message_agent`、`stop_agent`：看运行记录、追加指示、停掉（停掉工作流的 id 就停整个工作流）。停下这一轮（Ctrl+C、`sessions.stop`）时它派出去的也停。
+- 排着的话照轮到时会话上选着的模型、权限做；停下时用户说了还没轮到的几句还给叫停的界面，不丢。
 - 还没交回的、排着还没轮到的话记在 `sessions/<id>.ledger`（锁着，都空了删掉）。大脑中途没了会留下来：下次读这段会话时接进历史（派出去的一句：做完的带结果、没做完的写明；话照原样），`agents.list` 里没做完的是 `failed`。
 - 子 Agent 看不到对话：系统提示（`edith.sub`）写明它是临时子 Agent、交回结果的格式（结论 / 依据 / 改动 / 未完成与风险），任务后面附用户的原话。
   交回前自己查一遍（没写结果、只说下一步、只交方案、写完没验证 → 原地打回），交给上级的结果后面附验收提示；结果太长的全文存进 `~/.edith/projects/<目录>/agents/`。
