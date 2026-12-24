@@ -364,6 +364,46 @@ fn change(arguments: &Map<String, Value>) -> Change {
     }
 }
 
+/// 命令打的字：开头和结尾各留这么多字节，中间的不留（几十 MB 的输出全攒着要一两 GB 内存，反正最后也只交开头和结尾）
+const SPOOL: usize = 1 << 20;
+
+#[derive(Default)]
+struct Spool {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    dropped: u64,
+}
+
+impl Spool {
+    fn push(&mut self, data: &[u8]) {
+        let (first, rest) = data.split_at(data.len().min(SPOOL - self.head.len()));
+        self.head.extend_from_slice(first);
+        self.tail.extend_from_slice(rest);
+        if self.tail.len() > SPOOL * 2 {
+            let extra = self.tail.len() - SPOOL;
+            self.tail.drain(..extra);
+            self.dropped += extra as u64;
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.dropped == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], &self.tail[..]].concat()).into_owned();
+        }
+        // 同 tool_files::truncate 的样子；短一点，不会再被它截一次
+        let most = tool_files::MAX_OUTPUT - 200;
+        let (head, tail) = (String::from_utf8_lossy(&self.head), String::from_utf8_lossy(&self.tail));
+        let from = tail.char_indices().rev().nth(most / 4 - 1).map_or(0, |(at, _)| at);
+        let all = (self.head.len() + self.tail.len()) as u64 + self.dropped;
+        format!(
+            "{}\n…（已截断：一共 {}，只有开头和结尾；要看中间就写到文件里再分段读，或者缩小输出范围）…\n{}",
+            head.chars().take(most * 3 / 4).collect::<String>(),
+            tool_files::byte_count(all as i64),
+            &tail[from..]
+        )
+    }
+}
+
 /// 跑命令：Unix 用登录时的 shell（$SHELL，没有用 /bin/sh），Windows 用 PowerShell；标准输出和错误按到达顺序合在一起；
 /// 超时或被停下时整组进程一起结束
 pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &AtomicBool) -> Outcome {
@@ -395,7 +435,7 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
         Ok(child) => child,
         Err(error) => return Outcome::failed(format!("起不了命令行：{error}")),
     };
-    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let output = Arc::new(Mutex::new(Spool::default()));
     let mut readers = Vec::new();
     let pipes: Vec<Box<dyn Read + Send>> = [
         child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
@@ -412,7 +452,7 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
                 if count == 0 {
                     break;
                 }
-                output.lock().unwrap().extend_from_slice(&buffer[..count]);
+                output.lock().unwrap().push(&buffer[..count]);
             }
         }));
     }
@@ -433,7 +473,7 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
     for reader in readers {
         let _ = reader.join();
     }
-    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    let text = output.lock().unwrap().text();
     let mut result = shell_rules::result(code, &text);
     result.push_str(&shell_rules::hint(command, "edith"));
     Outcome { ok: code == Some(0), text: result }
@@ -483,4 +523,24 @@ pub fn shell_title() -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "sh".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_output_keeps_both_ends() {
+        let mut spool = Spool::default();
+        spool.push("头一行\n".as_bytes());
+        assert_eq!(spool.text(), "头一行\n");
+        for _ in 0..1000 {
+            spool.push(&[b'x'; 8192]);
+        }
+        spool.push("\n最后一行".as_bytes());
+        assert!(spool.head.len() + spool.tail.len() <= SPOOL * 3);
+        let text = spool.text();
+        assert!(text.starts_with("头一行\n") && text.ends_with("\n最后一行") && text.contains("一共 8.2 MB"), "{}", &text[..60]);
+        assert_eq!(tool_files::truncate(&text), text);
+    }
 }
