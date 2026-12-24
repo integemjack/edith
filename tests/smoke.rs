@@ -315,7 +315,25 @@ fn settings_can_be_carried_over() {
             {"id": "2", "kind": "fact", "text": "项目里的", "project": "/w", "state": "active"},
             {"id": "3", "kind": "fact", "text": "忘了的", "project": "", "state": "archived"}]}"#,
     );
-    put(&here, "mcp.json", r#"{"mcpServers": {"docs": {"command": "npx", "args": ["docs"], "env": {"T": "tok-1"}}}}"#);
+    // 插件带的 MCP 服务跟着插件走，不单带
+    put(
+        &here,
+        "mcp.json",
+        r#"{"mcpServers": {"docs": {"command": "npx", "args": ["docs"], "env": {"T": "tok-1"}},
+            "box-s": {"command": "/这台的路径/s", "fridayPlugin": "box"}}}"#,
+    );
+    put(
+        &here,
+        "friday/plugins/plugins.json",
+        r#"{"plugins": [{"name": "box", "version": "0.2", "enabled": true, "source": {"type": "file", "path": "/这台/box"}, "contentHash": "h"},
+            {"name": "off", "enabled": false}, {"name": "had", "enabled": true}, {"name": "../跑", "enabled": true}]}"#,
+    );
+    put(&here, "friday/plugins/box/.claude-plugin/plugin.json", r#"{"name": "box", "description": "一盒"}"#);
+    put(&here, "friday/plugins/box/commands/go.md", "走");
+    put(&here, "friday/plugins/box/scripts/go.sh", "echo 走");
+    put(&here, "friday/plugins/off/plugin.json", "{}");
+    put(&here, "friday/plugins/had/plugin.json", "{}");
+    put(&there, "friday/plugins/plugins.json", r#"{"plugins": [{"name": "had", "enabled": false, "version": "旧的"}]}"#);
     put(&here, "skills/draw/SKILL.md", "---\ndescription: 画图\n---\n画");
     put(&here, "skills/draw/scripts/a.sh", "echo a");
     put(&here, "commands/git/ship.md", "发 $1");
@@ -335,7 +353,7 @@ fn settings_can_be_carried_over() {
     assert!(!listed.contains("key-") && !listed.contains("tok-"), "{listed}");
     let missing = json(&edith(&there, &["--unpack", "--list"], &listed))["items"].clone();
     let kinds: Vec<&str> = missing.as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["model", "model", "service", "service", "memory", "mcp", "skill", "agent"], "{missing}");
+    assert_eq!(kinds, ["model", "model", "service", "service", "memory", "mcp", "plugin", "skill", "agent"], "{missing}");
 
     // 挑了的才带
     let picked: Vec<_> = missing.as_array().unwrap().iter().filter(|item| item["kind"] != "agent").map(|item| &item["id"]).collect();
@@ -344,7 +362,7 @@ fn settings_can_be_carried_over() {
     let done = json(&edith(&there, &["--unpack"], &bundle));
     assert_eq!(
         done,
-        serde_json::json!({ "model": 2, "service": 2, "key": 0, "memory": 1, "mcp": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
+        serde_json::json!({ "model": 2, "service": 2, "key": 0, "memory": 1, "mcp": 1, "plugin": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
     );
     let (config, secrets) = (read("config.json"), read("secrets.json"));
     assert_eq!((&config["defaultEngine"], &config["engines"][0]["apiKeySecret"]), (&serde_json::json!("E1"), &serde_json::json!("K_B")));
@@ -361,6 +379,12 @@ fn settings_can_be_carried_over() {
     assert_eq!(read("mcp.json")["mcpServers"]["docs"]["env"]["T"], "tok-1");
     assert_eq!(std::fs::read_to_string(there.join("skills/draw/scripts/a.sh")).unwrap(), "echo a");
     assert_eq!(std::fs::read_to_string(there.join("commands/git/ship.md")).unwrap(), "那台自己的");
+    let plugins = read("friday/plugins/plugins.json");
+    let (had, new) = (&plugins["plugins"][0], &plugins["plugins"][1]);
+    assert_eq!((&had["version"], &had["enabled"]), (&serde_json::json!("旧的"), &serde_json::json!(false)));
+    assert_eq!((&new["name"], &new["version"], &new["enabled"]), (&"box".into(), &"0.2".into(), &true.into()));
+    assert_eq!(new["source"]["path"], "/这台/box");
+    assert_eq!(std::fs::read_to_string(there.join("friday/plugins/box/scripts/go.sh")).unwrap(), "echo 走");
     let left = json(&edith(&there, &["--unpack", "--list"], &edith(&here, &["--pack", "--list"], "")))["items"].clone();
     assert_eq!((left.as_array().unwrap().len(), &left[0]["name"]), (1, &serde_json::json!("look")));
 

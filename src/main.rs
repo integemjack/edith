@@ -551,7 +551,7 @@ fn run(options: Options) -> Result<(), String> {
         }
         if capabilities::visitors() > 0 || working {
             idle_since = std::time::Instant::now();
-        } else if idle_since.elapsed().as_secs() >= linger {
+        } else if idle_since.elapsed().as_secs() >= linger && instance::close_if_alone() {
             eprintln!("闲了 {linger} 秒，没有连接：退出");
             shutdown(0);
         }

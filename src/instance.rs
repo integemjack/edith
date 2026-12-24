@@ -18,6 +18,23 @@ use crate::{capabilities, home};
 /// 接入地址和令牌（serve 之后才有）
 static SERVING: Mutex<Option<(String, String)>> = Mutex::new(None);
 
+/// 门：关了没有、正在进来（还没握完手，不算连着）的有几个
+static DOOR: Mutex<(bool, usize)> = Mutex::new((false, 0));
+
+/// 没人连着、要走了：把门关上，之后来的不开口就断（bridge.rs 会再起一个）。正好有人在进来、刚进来的就不走，回 false
+pub fn close_if_alone() -> bool {
+    {
+        let mut door = DOOR.lock().unwrap();
+        if door.1 > 0 {
+            return false;
+        }
+        door.0 = true;
+    }
+    let alone = capabilities::visitors() == 0;
+    DOOR.lock().unwrap().0 = alone;
+    alone
+}
+
 /// 这个大脑的 id：工作目录的键（同一个目录重启后不变，能力拿它认出是同一个大脑）
 pub fn brain_id() -> String {
     home::workspace_key(&home::workspace())
@@ -85,7 +102,16 @@ fn accept(stream: TcpStream, token: &str) {
     // 在读的那个副本上取消：Windows 上超时是各副本自己的，只在 stream 上取消的话，对方安静 10 秒就被当成断了
     let _ = reader.get_ref().set_read_timeout(None);
     let _ = stream.set_read_timeout(None);
-    if let Err(error) = capabilities::accept(Box::new(reader), Box::new(SocketWriter(stream)), authority) {
+    {
+        let mut door = DOOR.lock().unwrap();
+        if door.0 {
+            return;
+        }
+        door.1 += 1;
+    }
+    let result = capabilities::accept(Box::new(reader), Box::new(SocketWriter(stream)), authority);
+    DOOR.lock().unwrap().1 -= 1;
+    if let Err(error) = result {
         eprintln!("\x1b[33m连进来的没握上手：{error}\x1b[0m");
     }
 }
@@ -156,6 +182,7 @@ fn restrict(_: &std::path::Path, _: u32) {}
 /// 退出前：删登记
 pub fn release() {
     let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    DOOR.lock().unwrap().0 = true;
     if SERVING.lock().unwrap().take().is_some() {
         let _ = std::fs::remove_file(registry_path());
     }

@@ -1,4 +1,4 @@
-//! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、在线服务（语音、生图这些）、通用的记忆、MCP 服务、技能、「/」命令、子智能体，
+//! 把这台的配置带到另一台：`edith --pack | ssh 主机 edith --unpack`。模型和密钥、在线服务（语音、生图这些）、通用的记忆、MCP 服务、插件、技能、「/」命令、子智能体，
 //! 只带自己的（项目里的跟着仓库走），那台已经有的不盖（两边密钥不一样的：`--list` 列成 `key`，`--pick` 点了名才换）。桌面端先用 `--list` 看那台缺什么：
 //! `edith --pack --list | ssh 主机 edith --unpack --list`，挑好了把 id 从标准输入给 `edith --pack --pick`。
 //!
@@ -17,11 +17,11 @@ use sha2::Digest;
 use crate::capabilities::Layer;
 use crate::import::{command_line, file_name, memory_key, without_secrets};
 use crate::skills::{field, split_header};
-use crate::{desk, home, mcp, memory, skills, subagents};
+use crate::{desk, home, mcp, memory, plugins, skills, subagents};
 
-/// 一个技能最多这么多文件、这么多字节
-const FILES: usize = 2000;
-const BYTES: u64 = 10 << 20;
+/// 一个技能、一个插件最多这么多文件、这么多字节
+const FILES: usize = 5000;
+const BYTES: u64 = 20 << 20;
 
 /// `edith --pack …` / `edith --unpack …`；不是这两个的回 None
 pub fn command(arguments: &[String]) -> Option<Result<(), String>> {
@@ -246,7 +246,9 @@ impl Packing<'_> {
 
     fn servers(&mut self) {
         let config = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
-        for (name, server) in config["mcpServers"].as_object().into_iter().flatten() {
+        // 插件带的跟着插件走：里面写的是它在这台上的文件夹
+        let own = config["mcpServers"].as_object().into_iter().flatten().filter(|(_, server)| server["fridayPlugin"].is_null());
+        for (name, server) in own {
             let line = match server["url"].as_str() {
                 Some(url) => url.split('?').next().unwrap_or("").to_string(),
                 None => without_secrets(&command_line(server)),
@@ -257,20 +259,27 @@ impl Packing<'_> {
         }
     }
 
+    /// 关着的不带。装着的 node_modules 是它要用的，一起带
+    fn plugins(&mut self) {
+        let known = plugins::registry();
+        for plugin in plugins::enabled() {
+            let about = known.iter().find(|one| one["name"] == plugin.name.as_str()).cloned().unwrap_or_default();
+            self.add(json!({ "kind": "plugin", "name": plugin.name, "text": plugin.about() }), || {
+                Ok(json!({ "about": about, "files": folder(&plugin.dir, "")? }))
+            });
+        }
+    }
+
     fn skills(&mut self) {
         for (root, source) in skills::roots() {
             if source == "项目" {
                 continue;
             }
             // 插件带的不单带：离了插件的文件夹，里面写的脚本找不着
-            for folder in skills::folders(&root) {
-                let Ok(about) = std::fs::read_to_string(folder.join("SKILL.md")) else { continue };
+            for dir in skills::folders(&root) {
+                let Ok(about) = std::fs::read_to_string(dir.join("SKILL.md")) else { continue };
                 let about = field(&split_header(&about).0, "description").unwrap_or_default();
-                let one = json!({ "kind": "skill", "name": file_name(&folder), "text": about });
-                self.add(one, || {
-                    let mut files = Vec::new();
-                    read_folder(&folder, "", 0, &mut BYTES.clone(), &mut files).map(|_| json!(files))
-                });
+                self.add(json!({ "kind": "skill", "name": file_name(&dir), "text": about }), || folder(&dir, "node_modules"));
             }
         }
     }
@@ -294,20 +303,26 @@ impl Packing<'_> {
     }
 }
 
-/// 文件夹里的每个文件：`{path, data, run（能不能跑）}`
-fn read_folder(dir: &Path, prefix: &str, depth: usize, left: &mut u64, files: &mut Vec<Value>) -> Result<(), String> {
+/// 文件夹里的每个文件：`[{path, data, run（能不能跑）}]`；without 是另外不带的
+fn folder(dir: &Path, without: &str) -> Result<Value, String> {
+    let (mut files, mut left) = (Vec::new(), BYTES);
+    read_folder(dir, "", 0, without, &mut left, &mut files)?;
+    Ok(json!(files))
+}
+
+fn read_folder(dir: &Path, prefix: &str, depth: usize, without: &str, left: &mut u64, files: &mut Vec<Value>) -> Result<(), String> {
     if depth > 12 {
         return Err("文件夹套得太深，没带".into());
     }
     for entry in std::fs::read_dir(dir).map_err(|error| format!("读不了 {}：{error}", dir.display()))?.flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-        if [".git", ".DS_Store", "node_modules", "__pycache__", ".venv"].contains(&name.as_str()) {
+        if [".git", ".DS_Store", "__pycache__", ".venv", without].contains(&name.as_str()) {
             continue;
         }
         let Ok(about) = std::fs::metadata(&path) else { continue };
         let relative = format!("{prefix}{name}");
         if about.is_dir() {
-            read_folder(&path, &format!("{relative}/"), depth + 1, left, files)?;
+            read_folder(&path, &format!("{relative}/"), depth + 1, without, left, files)?;
         } else if about.is_file() {
             if files.len() >= FILES || *left < about.len() {
                 return Err("太大了，没带".into());
@@ -330,6 +345,7 @@ fn pack(list: bool, wanted: Option<&HashSet<String>>) -> Value {
     packing.services();
     packing.memories();
     packing.servers();
+    packing.plugins();
     packing.skills();
     packing.defs("command", crate::commands::roots());
     packing.defs("agent", subagents::roots());
@@ -345,6 +361,8 @@ fn have() -> HashSet<String> {
         memory::book().load().iter().map(|item| memory_key(text(item, "text"), text(item, "project"))).collect();
     let known = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
     have.extend(known["mcpServers"].as_object().into_iter().flatten().map(|(name, _)| key(&json!({ "kind": "mcp", "name": name }))));
+    // 关着的也算有
+    have.extend(plugins::registry().iter().map(|plugin| format!("plugin|{}", text(plugin, "name").to_lowercase())));
     for (root, source) in skills::roots() {
         if source != "项目" {
             let folders = crate::import::children(&root).into_iter().filter(|folder| folder.join("SKILL.md").is_file());
@@ -443,9 +461,9 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(bad)
 }
 
-/// 先放到旁边再换名，放到一半不会被当成技能
-fn put_skill(name: &str, files: &Value) -> Result<(), String> {
-    let to = inside(&home::dir().join("skills"), name)?;
+/// 先放到旁边再换名，放到一半不会被当成技能、插件
+fn put_folder(root: &Path, name: &str, files: &Value) -> Result<(), String> {
+    let to = inside(root, name)?;
     let half = to.with_file_name(format!(".{}-{}", file_name(&to), std::process::id()));
     let all = || {
         for file in files.as_array().ok_or("包里没有它的文件")? {
@@ -476,7 +494,12 @@ fn put(item: &Value) -> Result<(), String> {
         }
         "key" => desk::change_key(text(item, "here"), text(data, "key")),
         "mcp" => mcp::save(name, data.clone(), Layer::Global),
-        "skill" => put_skill(name, data),
+        "skill" => put_folder(&home::dir().join("skills"), name, data),
+        "plugin" if name.starts_with('.') || name.contains('/') => Err("名字不对".into()),
+        "plugin" => {
+            put_folder(&plugins::root(), name, &data["files"])?;
+            plugins::register(name, &data["about"])
+        }
         kind @ ("command" | "agent") => {
             let path = inside(&home::dir().join(format!("{kind}s")), &format!("{name}.md"))?;
             write(&path, data.as_str().ok_or("包里没有它的内容")?.as_bytes())
@@ -487,7 +510,8 @@ fn put(item: &Value) -> Result<(), String> {
 
 /// 放进来：各几个，没成的为什么
 fn unpack(bundle: &Value) -> Result<Value, String> {
-    let mut counts = HashMap::from(["model", "service", "key", "memory", "mcp", "skill", "command", "agent"].map(|kind| (kind, 0)));
+    let mut counts =
+        HashMap::from(["model", "service", "key", "memory", "mcp", "plugin", "skill", "command", "agent"].map(|kind| (kind, 0)));
     let mut failed: Vec<String> = bundle["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut memories = Vec::new();
     // 换密钥要点了名：整包带过来的不动这台的

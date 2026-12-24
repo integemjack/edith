@@ -93,7 +93,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   （要信任这个目录）、`~/.edith/skills/`、`~/.claude/skills/`、Friday 的 Skills 目录找。系统提示里只列名字和用途，用到时 `use_skill` 读全文；
   技能文件夹里的脚本、参考资料读的时候不算工作目录外。`edith skills` 列出来。
 - **插件**（`src/plugins.rs`；装、关、卸由 edith-friday 管，在 `~/.edith/friday/plugins/`）：里面的命令、技能直接从它的文件夹读，名字是「插件:名字」；
-  写着的 `${CLAUDE_PLUGIN_ROOT}` 换成它的文件夹（正文、!`命令`、allowed-tools 都换）。Claude Code 的插件照样能用。
+  写着的 `${CLAUDE_PLUGIN_ROOT}` 换成它的文件夹（正文、!`命令`、allowed-tools 都换）。Claude Code 的插件照样能用。`edith --pack` 把开着的整个带到另一台。
 - **工具合并**（`src/merge.rs`，同 Friday v2.90）：发给模型的同一组合成一个，参数取并集、靠参数选——`search_files` 给 `keywords` 是按关键词搜
   （`search_keywords`），`find_files` 不给 `pattern` 是列目录（`list_directory`），`delegate_task` 给 `tasks` 是并联派（`run_parallel_tasks`）。
   调进来时换回细分的，权限、批准、钩子、执行都按它；旧名照样能调，限定工具的列表里写合并名也认。edith-friday 的管理类动作在网关那边合
