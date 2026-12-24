@@ -944,6 +944,31 @@ impl Desk {
     }
 }
 
+/// 模型什么也不回：再问两次，还是空的就说出来，历史里不留空话；一直做一模一样的一步：先拦下，再停下
+#[test]
+fn a_model_that_makes_no_sense_is_stopped() {
+    let (work, home) = scratch("odd");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e89";
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    assert!(desk.say(id, "空着回")["error"].as_str().unwrap().contains("什么也没回"));
+    assert_eq!(requests(&home).len(), 3);
+    assert!(desk.say(id, "老调一个")["error"].as_str().unwrap().contains("一模一样"));
+    let sent = requests(&home);
+    assert_eq!(sent.len(), 3 + 10);
+    let last = sent.last().unwrap()["messages"].as_array().unwrap();
+    let ran = |text: &str| last.iter().filter(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains(text)).count();
+    assert_eq!((ran("没有执行"), last.iter().filter(|m| m["role"] == "tool").count()), (4, 9), "前 5 次真的做，后面拦下");
+    let ids: std::collections::HashSet<String> =
+        last.iter().filter_map(|m| m["tool_calls"][0]["id"].as_str().map(str::to_string)).collect();
+    assert_eq!(ids.len(), 9, "编号不重");
+    assert!(desk.say(id, "只聊天")["error"].is_null());
+    let sent = requests(&home);
+    let blank = |m: &&Value| m["role"] == "assistant" && m["tool_calls"].is_null() && m["content"].as_str().unwrap().trim().is_empty();
+    assert_eq!(sent.last().unwrap()["messages"].as_array().unwrap().iter().filter(blank).count(), 0);
+}
+
 /// GBK 的文件：读出来是正常的字，改完还是 GBK，搜得到，改动看得了、撤得回，界面拿得到编码
 #[test]
 fn old_encodings_stay_what_they_were() {

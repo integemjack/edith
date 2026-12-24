@@ -141,15 +141,24 @@ pub fn post_sse_within(
         return Err(Failure::Status { status, body, retry_after });
     }
     let mut reader = BufReader::new(response.body_mut().as_reader());
-    let mut line = String::new();
+    let mut bytes = Vec::new();
+    // 有的服务不管要没要流，一次回整段 JSON：攒着，读完当成一块
+    let mut whole = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Ok(false),
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => return Ok(serde_json::from_str::<Value>(&whole).is_ok() && on_data(&whole)),
             Ok(_) => {}
             Err(error) => return Err(Failure::Network(format!("回答到一半断了（{error}）"))),
         }
-        let Some(data) = line.trim_end_matches(['\r', '\n']).strip_prefix("data:") else { continue };
+        // 夹了坏字节的只坏那几个字，不算断了
+        let line = String::from_utf8_lossy(&bytes);
+        let Some(data) = line.trim_end_matches(['\r', '\n']).strip_prefix("data:") else {
+            if !whole.is_empty() || line.trim_start().starts_with('{') {
+                whole += &line;
+            }
+            continue;
+        };
         let data = data.trim_start();
         if data == "[DONE]" {
             return Ok(true);
@@ -180,5 +189,31 @@ mod tests {
         let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), |_| true).unwrap_err().message();
         assert!(gone.contains("那边没在跑"), "{gone}");
         assert!(network("https://no.example/v1", "io: failed to lookup address").starts_with("连不上 no.example：找不到它"));
+    }
+
+    /// 不按流回的、夹了坏字节的
+    #[test]
+    fn replies_that_are_not_quite_streams() {
+        let ask = |reply: &'static [u8]| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut buffer = [0; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buffer);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+                std::io::Write::write_all(&mut stream, &[head.as_bytes(), reply].concat()).unwrap();
+            });
+            let mut got = Vec::new();
+            let done = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), |data| {
+                got.push(data.to_string());
+                true
+            });
+            served.join().unwrap();
+            (done.unwrap(), got)
+        };
+        assert_eq!(ask(b"{\n \"a\":\n 1}\n"), (true, vec!["{\n \"a\":\n 1}\n".into()]));
+        assert_eq!(ask(b"data: x\xff\n\n: ping\n\ndata: [DONE]\n"), (true, vec!["x\u{fffd}".into()]));
+        assert_eq!(ask(b"data: x\n"), (false, vec!["x".into()]));
     }
 }

@@ -252,6 +252,10 @@ class Handler(BaseHTTPRequestHandler):
             noted = "有说明" if "这里原来的图片没有发出去" in everything else "没说明"
             located = "有路径" if "chart.png）" in everything else "没路径"
             events.append(say(f"看不了图：{noted}、{located}"))
+        elif "空着回" in last_user:
+            events.append(say(""))
+        elif "老调一个" in last_user:
+            events.append(call("read_file", {"path": "没有.txt"}))
         elif called and not tools_since:
             # 「调用工具 X」：调 X（没参数），再把结果原样答出来
             events.append(chunk({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_t", "type": "function", "function": {"name": called.group(1), "arguments": called.group(2) or "{}"}}]}, "tool_calls"))

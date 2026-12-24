@@ -698,6 +698,43 @@ fn endpoint(model: &Model, context: &Context) -> Result<(String, String, Map<Str
     Ok((base.trim_end_matches('/').to_string(), key, endpoint["body"].as_object().cloned().unwrap_or_default()))
 }
 
+/// 一句没说、一个工具没调（写到一半被长度截断的、复读的不算，friday-core 会接着处理）
+fn silent(pass: &engine_loop::Pass) -> bool {
+    pass.content.trim().is_empty()
+        && pass.tool_calls.is_empty()
+        && pass.repetition.is_none()
+        && pass.finish_reason.as_deref() != Some("length")
+}
+
+/// 模型一步步原样重复：调的一样、结果也一样，而且马上又来（等着看进度的隔一会儿才来一次，不算）
+#[derive(Default)]
+struct Stuck {
+    calls: String,
+    results: String,
+    times: usize,
+}
+
+impl Stuck {
+    /// 连着这么多次一样的，下一次不再执行、告诉它换个做法；还这样就停下
+    const WARN: usize = 5;
+    const STOP: usize = 10;
+
+    fn calls_of(calls: &Value) -> String {
+        calls.as_array().into_iter().flatten().map(|call| format!("{}{}{}\n", call["name"], call["arguments"], call["rejected"])).collect()
+    }
+
+    fn blocks(&self, calls: &str) -> bool {
+        self.times >= Self::WARN && self.calls == calls
+    }
+
+    fn note(&mut self, calls: String, results: String, quick: bool) {
+        // 拦下的那几次结果是拦下的话，和前面不一样，照样算重复
+        let same = quick && self.calls == calls && (self.results == results || self.times >= Self::WARN);
+        self.times = if same { self.times + 1 } else { 1 };
+        (self.calls, self.results) = (calls, results);
+    }
+}
+
 /// 对话太长了：压短重发；(这次多少 token, 最多多少)，报错里没写的是 0
 fn shorten(brain: &mut Loop, (asked, most): (i64, i64), attempt: i64, on: &mut dyn FnMut(Event)) -> Request {
     if brain.overflow(asked, most)["retry"] == true && attempt < MAX_ATTEMPTS {
@@ -1024,6 +1061,7 @@ pub fn run(
     let mut answer = String::new();
     // 2026-11-26 这一轮带图用了能不能看图还没确认的模型、接口收了图（做完时等核对的结果，images_dropped）
     let mut unverified = false;
+    let mut stuck = Stuck::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return finish(&brain, answer, None, true);
@@ -1045,6 +1083,7 @@ pub fn run(
         let mut quota_waits = 0;
         // 这一段被限流了几次、累计等了多久（秒）
         let (mut rate_limits, mut throttled) = (0, 0.0);
+        let mut empty = 0;
         let (pass, started, finished, first) = loop {
             match request(&mut brain, model, context, include_tools, show_reasoning, attempt, cancel, on) {
                 Request::Done { pass, started, finished, first, images } => {
@@ -1053,7 +1092,19 @@ pub fn run(
                         vision::confirm(model);
                         unverified = true;
                     }
-                    break (pass, started, finished, first);
+                    if !silent(&pass) || cancel.load(Ordering::Relaxed) || is_agent_power(model) {
+                        break (pass, started, finished, first);
+                    }
+                    // 这一轮前面说过话的（干完活了没别的要说）就到这；一句没说过的再问两次，还是空的才算出错。空话不记进历史
+                    if !answer.is_empty() {
+                        on(Event::Stats(brain.pass_done(pass, started, finished, first, 1_000_000)));
+                        return finish(&brain, answer, None, false);
+                    }
+                    empty += 1;
+                    if empty > 2 {
+                        return finish(&brain, answer, Some("模型连着 3 次什么也没回：再说一次，或者换个模型".into()), false);
+                    }
+                    on(Event::Notice(format!("模型什么也没回，再问一次（第 {empty} 次）")));
                 }
                 Request::Retry => attempt += 1,
                 Request::RateLimited { status, reset, message } => {
@@ -1099,7 +1150,9 @@ pub fn run(
                 return finish(&brain, answer, None, true);
             }
         };
-        answer = pass.content.clone();
+        if !pass.content.trim().is_empty() {
+            answer = pass.content.clone();
+        }
         on(Event::Stats(brain.pass_done(pass, started, finished, first, 1_000_000)));
         let decision = brain.decide(!cancel.load(Ordering::Relaxed), None);
         for chunk in decision["chunks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -1123,6 +1176,8 @@ pub fn run(
         crate::tools::set_vision(sees(model));
         crate::tools::take_images();
         let mut images: Vec<String> = Vec::new();
+        let (doing, begun) = (Stuck::calls_of(&decision["calls"]), std::time::Instant::now());
+        let blocked = stuck.blocks(&doing);
         for call in decision["calls"].as_array().into_iter().flatten() {
             let id = call["id"].as_str().unwrap_or("").to_string();
             let name = call["name"].as_str().unwrap_or("").to_string();
@@ -1133,6 +1188,14 @@ pub fn run(
                 Outcome { ok: false, text: rejected.to_string() }
             } else if cancel.load(Ordering::Relaxed) {
                 Outcome { ok: false, text: "（用户停下了，没有执行）".into() }
+            } else if blocked {
+                let times = stuck.times;
+                Outcome {
+                    ok: false,
+                    text: format!(
+                        "没有执行：这一步和前面 {times} 次一模一样，结果也一样。换个做法；是在等什么就先等一会儿（sleep）再看；做不下去就直接说卡在哪"
+                    ),
+                }
             } else if name == crate::history::NAME && context.me.is_none() {
                 // v2.86 看这段会话较早的原文：存档 + 这一轮还没存的
                 crate::history::run(&arguments, context, brain.appended())
@@ -1144,6 +1207,8 @@ pub fn run(
             on(Event::Result { id: id.clone(), name: name.clone(), ok: outcome.ok, text: outcome.text.clone(), lines });
             results.push((id, name, outcome.text));
         }
+        let texts = results.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        stuck.note(doing, texts, begun.elapsed().as_secs() < 2);
         let added: Vec<Value> = interject().into_iter().map(|text| json!({ "role": "user", "content": text })).collect();
         if !added.is_empty() {
             on(Event::Notice(format!("收到 {} 段补充，接着做时一起考虑", added.len())));
@@ -1156,6 +1221,14 @@ pub fn run(
             json!({ "role": "user", "content": parts })
         });
         brain.tool_results(results, images.len(), image_message, added, None);
+        if stuck.times >= Stuck::STOP {
+            return finish(
+                &brain,
+                answer,
+                Some(format!("模型连着 {} 次做一模一样的一步，先停下了：换个说法，或者换个模型", stuck.times)),
+                false,
+            );
+        }
         // 这一步取回了工具（load_tools）、或者调了还没给的按需工具：下一段请求就给它们
         if let Some(last) = brain.appended().iter().rev().find(|message| message["tool_calls"].is_array()) {
             calls.extend(calls_of(std::slice::from_ref(last)));
