@@ -63,7 +63,7 @@ pub const EVENT_TYPES: &[&str] = &[
 ];
 
 /// 会话本身变了（改名、删掉、换分支、排着的话……）：不算在 `*` 里，要单独写明——老的界面不认识，会以为那段会话在干活
-const CHANGED: &str = "changed";
+pub const CHANGED: &str = "changed";
 
 /// 一个连着的能力
 pub struct Capability {
@@ -797,7 +797,7 @@ impl Capability {
         // 客人说 user 照样当能力传来的；agent 是子智能体交回的专用说法，能力不能冒用
         let kind = match params.get("kind").and_then(Value::as_str).unwrap_or("") {
             "user" if !self.full() => "message",
-            "agent" => "message",
+            "agent" | "session" => "message",
             kind => kind,
         };
         // 权限模式、思考档位、模型、附图：只有全权的连接说了算（客人不能替自己放开审批，也不能拿这台的文件给模型看）
@@ -819,6 +819,7 @@ impl Capability {
             prefs: if full { crate::brain::Prefs::from_params(params) } else { Default::default() },
             images,
             commands: full && params["commands"] == true,
+            between: Default::default(),
         }
     }
 
@@ -1093,6 +1094,11 @@ impl Capability {
                     if let Some(owner) = params.get("owner").and_then(Value::as_str).filter(|owner| owner.starts_with('#')) {
                         session.owner = owner.to_string();
                     }
+                    // 用户在一段会话下面开的
+                    if let Some(parent) = params.get("parent").and_then(Value::as_str) {
+                        let parent = sessions::head_of(&parent.to_lowercase()).filter(|parent| parent.owner.is_empty());
+                        session.under(&parent.ok_or_else(|| invalid("parent 不是这里的会话"))?.id);
+                    }
                 }
                 session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
                 if params.get("focus").and_then(Value::as_bool) == Some(true) && self.full() {
@@ -1175,6 +1181,7 @@ impl Capability {
                         fork.history = session.history[..keep.unwrap_or(session.history.len()).min(session.history.len())].to_vec();
                         fork.title = session.title.clone();
                         fork.instructions = session.instructions.clone();
+                        fork.under(&session.parent);
                         if params.get("hidden").and_then(Value::as_bool) == Some(true) {
                             fork.owner = sessions::ARCHIVED.into();
                         } else if !self.full() {
@@ -1320,7 +1327,7 @@ impl Capability {
             }
             Some(id) => Session::find(id).map(|session| session.id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?,
         };
-        if let Some(cwd) = sessions::cwd(&session) {
+        if let Some(cwd) = sessions::head_of(&session).map(|session| session.cwd) {
             mind::place(&cwd).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
         }
         let (text, kept) = crate::secrets::take(text, crate::secrets::SAID);
@@ -1550,6 +1557,7 @@ fn tools_listing() -> Value {
     let mut tools: Vec<Value> = crate::tools::specs().iter().map(|spec| entry(spec, "builtin".into())).collect();
     tools.extend(crate::memory::specs().iter().map(|spec| entry(spec, "builtin".into())));
     tools.extend(crate::team::specs(&context).iter().map(|spec| entry(spec, "agents".into())));
+    tools.extend(crate::between::specs(&context).iter().map(|spec| entry(spec, "sessions".into())));
     tools.extend(specs(&permissions::Tools::All, "").iter().map(|spec| entry(spec, "capability".into())));
     for (server, listed) in crate::mcp::known() {
         for tool in listed {

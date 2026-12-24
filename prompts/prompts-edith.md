@@ -143,6 +143,60 @@ general（默认）：到哪都适用；project：只跟这个项目有关（用
 - 一两步工具调用就能做完、几部分要大量共享上下文、或写清楚任务比直接做还费事 → 自己做，不派发。
 派出去之后不用等：用一两句话告诉用户怎么分的工，然后结束这一轮；结果送回来时对照任务和验收标准验收——结果里的说法要用工具核实（读它改的文件、跑构建或测试），不只看它自己怎么说。不合格用 rework_agent 打回，写清哪里不合格、要交付什么；全部合格后整合成用户要的结果交付。要补充要求用 message_agent，方向错了用 stop_agent。
 
+@// ———— 会话之间（between.rs）————
+
+@@ edith.session.said
+@// 别的会话发来的一句。name、id：哪段会话。第一行给人看时去掉（客户端、网关认「传来」），写在一行里
+（下面这段由会话「{{name}}」（{{id}}）传来，不是用户打的。你这一轮的回答会自动送回给它：照它说的做完，把结果直接写在回答里，写清楚、让它能接着用；和用户在这段会话里说过的冲突时，以用户的为准。）
+{{text}}
+
+@@ edith.session.reply
+@// 发给别的会话的那句有结果了，送回来。how：回话了、没做成、被停下了，没做完……
+[会话「{{name}}」（{{id}}）{{how}}]
+{{text}}
+
+@@ edith.tool.create_session
+新开一段子会话（列在这段会话下面），把话交给它去做。它是一段独立的会话：用户能打开、看它做、自己接着和它聊，也一直留着。用户要「开个会话」，或者一件事值得单独有一段（要做很久、用户多半要接着跟进）时用；只为这一轮的活找帮手用 delegate_task。它看不到这段对话。做完，回答自动送回来
+
+@@ edith.tool.create_session.message
+交给它的话：写全——背景、要做什么、做到什么算完、用户的有关要求（引原话），它看不到这段对话
+
+@@ edith.tool.create_session.title
+标题，十来个字，让用户在列表里认得出是哪件事
+
+@@ edith.tool.create_session.cwd
+在哪个目录里干活：这段会话的工作目录里面的一个；不写就是同一个目录
+
+@@ edith.tool.send_to_session
+给这个目录的另一段会话发一句话（交代事情、问它、补充要求、指出哪里不对）。它正在做你交的事就马上补充进去，在忙别的就排着。它做完，回答自动送回来
+
+@@ edith.tool.send_to_session.id
+哪段会话：id 的前 8 位
+
+@@ edith.tool.send_to_session.message
+要说的话：写全，它看不到这段对话
+
+@@ edith.tool.read_session
+看这个目录的另一段会话说了什么、做到哪了。不带别的参数给最近三轮的话和回答、正在做什么
+
+@@ edith.tool.read_session.id
+哪段会话：id 的前 8 位
+
+@@ edith.tool.read_session.turn
+看第几轮的全部（话、回答、每次工具调用和结果）
+
+@@ edith.tool.read_session.query
+在整段会话里找：空格分开的几个词都要出现
+
+@@ edith.tool.read_session.offset
+从第几个字开始读（和 turn 或 query 一起用；结果末尾会写接着读的 offset）
+
+@@ edith.tool.list_sessions
+列出这个目录的会话：id、标题、在做还是闲着、子会话在谁下面
+
+@@ edith.tool.list_sessions.query
+只列标题里有这些词的
+
 @@ edith.sub
 @// 子智能体的系统提示。name：名字；role：派发时写的角色（没写是 edith.sub.default-role）；tail：edith.sub.solo / edith.sub.nest / edith.sub.deep；limit：结果多少字以上只交开头和结尾；cwd、os、shell 同 edith.main
 你是 EDITH 派出的临时子 Agent「{{name}}」，由上级派发任务，用户看不到你的过程，验收通过后你会被销毁。

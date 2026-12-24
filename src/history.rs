@@ -48,13 +48,18 @@ fn original(context: &Context, appended: &[Value]) -> (Vec<Value>, Map<String, V
 
 pub fn run(arguments: &Map<String, Value>, context: &Context, appended: &[Value]) -> Outcome {
     let (history, marks) = original(context, appended);
+    look(arguments, &history, &marks)
+}
+
+/// 看一段历史：各轮一览、某一轮的原文、按关键词找（read_session 看别的会话也用它）
+pub fn look(arguments: &Map<String, Value>, history: &[Value], marks: &Map<String, Value>) -> Outcome {
     let offset = arguments.get("offset").and_then(Value::as_i64);
     let page = |text: String| Outcome { ok: true, text: friday_core::tool_files::page(&text, offset) };
     if let Some(query) = arguments.get("query").and_then(Value::as_str).map(str::trim).filter(|query| !query.is_empty()) {
-        return page(search(query, &history));
+        return page(search(query, history));
     }
     if let Some(turn) = arguments.get("turn").and_then(Value::as_i64) {
-        let groups = folds::groups(&history);
+        let groups = folds::groups(history);
         let last = groups.iter().map(|group| group.number).max().unwrap_or(0);
         let Some(group) = groups.iter().find(|group| group.number == turn && turn > 0) else {
             return Outcome {
@@ -62,9 +67,9 @@ pub fn run(arguments: &Map<String, Value>, context: &Context, appended: &[Value]
                 text: format!("这段会话只有第 1–{last} 轮（用户交来一条消息算一轮）。不带参数调用可以看各轮一览。"),
             };
         };
-        return page(text(group, &history));
+        return page(text(group, history));
     }
-    page(overview(&history, &marks))
+    page(overview(history, marks))
 }
 
 fn clip(text: &str, limit: usize) -> String {

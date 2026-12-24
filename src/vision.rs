@@ -216,17 +216,27 @@ fn ask(model: &Model, prompt: &str, image: Option<&str>) -> Result<String, Asked
         let mut parser = Parser::for_engine(false, true, &engine_id);
         let mut failed: Option<String> = None;
         let mut headers = Vec::new();
-        let outcome = http::post_sse_within(&url, &model.api_key, &body, &mut headers, Some(left), |data| {
-            let Ok(chunk) = serde_json::from_str::<Value>(data) else { return true };
-            let feed = parser.feed(&chunk, chrono::Utc::now());
-            if let Some(error) = feed.error {
-                failed = Some(match error {
-                    StreamError::RateLimit { message } | StreamError::Quota { message, .. } | StreamError::Failed { message } => message,
-                });
-                return false;
-            }
-            !feed.done
-        });
+        let outcome = http::post_sse(
+            &url,
+            &model.api_key,
+            &body,
+            &mut headers,
+            Some(left),
+            || false,
+            |data| {
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else { return true };
+                let feed = parser.feed(&chunk, chrono::Utc::now());
+                if let Some(error) = feed.error {
+                    failed = Some(match error {
+                        StreamError::RateLimit { message } | StreamError::Quota { message, .. } | StreamError::Failed { message } => {
+                            message
+                        }
+                    });
+                    return false;
+                }
+                !feed.done
+            },
+        );
         match outcome {
             Ok(_) => {
                 if let Some(message) = failed {

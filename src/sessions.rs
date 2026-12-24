@@ -26,6 +26,10 @@ pub struct Session {
     pub history: Vec<Value>,
     /// 谁的会话：空是主人的（终端、全权的能力）；权限不全的连接（中转的远程设备、收窄过的能力）只能用自己名下的
     pub owner: String,
+    /// 在哪段会话下面（会话里开的，between.rs）；空是最外面的。上级删了的照最外面的算
+    pub parent: String,
+    /// 什么时候开在它下面的（毫秒：一口气开几段也分得出先后）
+    pub born: i64,
     /// 这段会话专用的系统提示（接在主智能体的后面；建会话时能力给的，如 Friday 助手的人设）
     pub instructions: String,
     /// v2.86 较早的部分怎么交给模型（folds.rs；历史下标 → 标记）。history 是原样的
@@ -54,6 +58,7 @@ struct Saved {
     title: String,
     cwd: String,
     owner: String,
+    parent: String,
     instructions: String,
     folds: Map<String, Value>,
 }
@@ -112,9 +117,9 @@ pub fn exists(id: &str) -> bool {
     valid(id) && (file(id).exists() || dir().join(format!("{id}.json")).exists())
 }
 
-/// 这段会话在哪个目录里干活（不解析对话）
-pub fn cwd(id: &str) -> Option<String> {
-    head(&file(id)).map(|session| session.cwd)
+/// 标题、目录、在谁下面（不解析对话）
+pub fn head_of(id: &str) -> Option<Session> {
+    valid(id).then(|| head(&file(id))).flatten()
 }
 
 /// 会话 id 只认 uuid 的字符（防止拼出别的路径）
@@ -142,6 +147,8 @@ impl Session {
             updated: now,
             history: Vec::new(),
             owner: String::new(),
+            parent: String::new(),
+            born: 0,
             instructions: String::new(),
             folds: Map::new(),
             saved: Saved::default(),
@@ -225,6 +232,10 @@ impl Session {
                     if let Some(owner) = field("owner") {
                         session.owner = owner;
                     }
+                    if let Some(parent) = field("parent") {
+                        session.parent = parent;
+                        session.born = entry["born"].as_i64().unwrap_or(0);
+                    }
                     if let Some(instructions) = field("instructions") {
                         session.instructions = instructions;
                     }
@@ -249,6 +260,7 @@ impl Session {
             title: session.title.clone(),
             cwd: session.cwd.clone(),
             owner: session.owner.clone(),
+            parent: session.parent.clone(),
             instructions: session.instructions.clone(),
             folds: session.folds.clone(),
         };
@@ -305,11 +317,16 @@ impl Session {
         if !self.saved.exists
             || self.saved.cwd != self.cwd
             || self.saved.owner != self.owner
+            || self.saved.parent != self.parent
             || self.saved.instructions != self.instructions
         {
             let mut meta = json!({ "type": "meta", "id": self.id, "cwd": self.cwd, "created": self.created });
             if !self.owner.is_empty() || self.saved.exists {
                 meta["owner"] = json!(self.owner);
+            }
+            if !self.parent.is_empty() || self.saved.parent != self.parent {
+                meta["parent"] = json!(self.parent);
+                meta["born"] = json!(self.born);
             }
             if !self.instructions.is_empty() || self.saved.instructions != self.instructions {
                 meta["instructions"] = json!(self.instructions);
@@ -368,6 +385,7 @@ impl Session {
             title: self.title.clone(),
             cwd: self.cwd.clone(),
             owner: self.owner.clone(),
+            parent: self.parent.clone(),
             instructions: self.instructions.clone(),
             folds: self.folds.clone(),
         };
@@ -380,7 +398,17 @@ impl Session {
         if !self.owner.is_empty() {
             value["owner"] = json!(self.owner);
         }
+        if !self.parent.is_empty() {
+            value["parent"] = json!(self.parent);
+            value["born"] = json!(self.born);
+        }
         value
+    }
+
+    /// 开在这段下面
+    pub fn under(&mut self, parent: &str) {
+        self.parent = parent.to_string();
+        self.born = crate::mind::now_ms();
     }
 
     pub fn to_json(&self) -> Value {

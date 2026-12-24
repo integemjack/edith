@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::sync::LazyLock;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -99,27 +100,48 @@ fn network(url: &str, error: &str) -> String {
     format!("连不上 {host}：{why}（{error}）")
 }
 
+/// 读的那边一样样交过来的
+enum Got {
+    Headers(Vec<(String, String)>),
+    Data(String),
+    End(Result<bool, Failure>),
+}
+
 /// POST 一个 JSON、按 SSE 读回来：每个 `data:` 负载交给 on_data（返回 false 就不读了）；读到 [DONE] 返回 Ok(true)，流自己结束 Ok(false)
-/// headers：收到的响应头（名字小写；成功、出错都填，记限流余量、算额度几时恢复用）
+/// headers：收到的响应头（名字小写；成功、出错都填，记限流余量、算额度几时恢复用）。
+/// stop：不要了（用户点了停止），当流自己结束——服务一个字都没回的时候也马上停，不干等它回话；连接留给读的那个线程，来了下一块就断开
 pub fn post_sse(
     url: &str,
     api_key: &str,
     body: &Value,
     headers: &mut Vec<(String, String)>,
-    on_data: impl FnMut(&str) -> bool,
-) -> Result<bool, Failure> {
-    post_sse_within(url, api_key, body, headers, None, on_data)
-}
-
-/// 同 post_sse，timeout：这次请求整个最多多久（看图核对这类后台的小请求用，到点算网络出错）
-pub fn post_sse_within(
-    url: &str,
-    api_key: &str,
-    body: &Value,
-    headers: &mut Vec<(String, String)>,
     timeout: Option<Duration>,
+    stop: impl Fn() -> bool,
     mut on_data: impl FnMut(&str) -> bool,
 ) -> Result<bool, Failure> {
+    let (give, take) = std::sync::mpsc::sync_channel::<Got>(64);
+    let (url, api_key, body) = (url.to_string(), api_key.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let end = read_sse(&url, &api_key, body, timeout, &give);
+        let _ = give.send(Got::End(end));
+    });
+    loop {
+        match take.recv_timeout(Duration::from_millis(200)) {
+            Ok(Got::Headers(all)) => *headers = all,
+            Ok(Got::Data(data)) => {
+                if !on_data(&data) {
+                    return Ok(false);
+                }
+            }
+            Ok(Got::End(end)) => return end,
+            Err(RecvTimeoutError::Timeout) if stop() => return Ok(false),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(Failure::Network("读回答的线程没了".into())),
+        }
+    }
+}
+
+fn read_sse(url: &str, api_key: &str, body: String, timeout: Option<Duration>, give: &SyncSender<Got>) -> Result<bool, Failure> {
     let mut request = agent().post(url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
     if timeout.is_some() {
         request = request.config().timeout_global(timeout).build();
@@ -127,13 +149,15 @@ pub fn post_sse_within(
     if !api_key.is_empty() && api_key != "none" {
         request = request.header("Authorization", format!("Bearer {api_key}"));
     }
-    let mut response = request.send(body.to_string()).map_err(|error| Failure::Network(network(url, &error.to_string())))?;
+    let mut response = request.send(body).map_err(|error| Failure::Network(network(url, &error.to_string())))?;
     let status = response.status().as_u16();
-    *headers = response
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str().to_lowercase(), value.to_string())))
-        .collect();
+    let headers = response.headers().iter();
+    let headers = headers.filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str().to_lowercase(), value.to_string())));
+    // 那边不收了（停下了）：不用再读
+    let on_data = {
+        let _ = give.send(Got::Headers(headers.collect()));
+        |data: &str| give.send(Got::Data(data.to_string())).is_ok()
+    };
     if !(200..300).contains(&status) {
         let retry_after =
             response.headers().get("retry-after").and_then(|value| value.to_str().ok()).and_then(friday_core::chat_request::header_seconds);
@@ -186,9 +210,21 @@ mod tests {
         assert!(status(400, r#"{"detail":"bad  input"}"#).ends_with("（HTTP 400：bad input）"));
         // 真的连一下没人听的端口、没有的名字
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), |_| true).unwrap_err().message();
+        let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), None, || false, |_| true)
+            .unwrap_err()
+            .message();
         assert!(gone.contains("那边没在跑"), "{gone}");
         assert!(network("https://no.example/v1", "io: failed to lookup address").starts_with("连不上 no.example：找不到它"));
+    }
+
+    /// 服务收下了、一个字都没回：点了停止马上停
+    #[test]
+    fn stops_before_the_first_word() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let begun = std::time::Instant::now();
+        let done = post_sse(&url, "", &Value::Null, &mut Vec::new(), None, || begun.elapsed().as_millis() > 300, |_| true);
+        assert!(!done.unwrap() && begun.elapsed().as_secs() < 3);
     }
 
     /// 不按流回的、夹了坏字节的
@@ -205,10 +241,18 @@ mod tests {
                 std::io::Write::write_all(&mut stream, &[head.as_bytes(), reply].concat()).unwrap();
             });
             let mut got = Vec::new();
-            let done = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), |data| {
-                got.push(data.to_string());
-                true
-            });
+            let done = post_sse(
+                &format!("http://127.0.0.1:{port}/v1"),
+                "",
+                &Value::Null,
+                &mut Vec::new(),
+                None,
+                || false,
+                |data| {
+                    got.push(data.to_string());
+                    true
+                },
+            );
             served.join().unwrap();
             (done.unwrap(), got)
         };

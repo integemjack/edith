@@ -40,6 +40,7 @@ pub fn available(context: &Context) -> Vec<Value> {
     if context.me.is_none() && allowed.allows(crate::history::NAME, true) {
         specs.push(crate::history::spec());
     }
+    specs.extend(crate::between::specs(context));
     specs.extend(crate::capabilities::specs(allowed, &context.session));
     specs.extend(crate::mcp::specs(allowed));
     // 现成的子智能体限定了工具：只列这些（写合并名也认）
@@ -73,6 +74,9 @@ fn hidden(name: &str) -> bool {
 fn group(name: &str) -> String {
     if crate::team::TOOLS.contains(&name) {
         return "派子智能体".into();
+    }
+    if crate::between::TOOLS.contains(&name) {
+        return "会话".into();
     }
     if crate::tools::DEFERRED.contains(&name) {
         return "网页".into();
@@ -145,6 +149,10 @@ pub fn loaded(history: &[Value], specs: &[Value]) -> Vec<String> {
                 }
             } else {
                 add(name.to_string(), &mut names);
+                // 开过会话、发过话的：看、再发也用得着
+                if crate::between::TOOLS[..2].contains(&name) {
+                    crate::between::TOOLS[1..3].iter().for_each(|tool| add(tool.to_string(), &mut names));
+                }
                 if DISPATCH.contains(&name) {
                     for manage in MANAGE {
                         add(manage.to_string(), &mut names);

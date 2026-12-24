@@ -165,6 +165,11 @@ fn pending(session: &str, change: isize) {
 /// 上一个大脑派出去、没交回就没了的这几个：补进历史的一句
 pub fn lost(session: &str, ids: &[String]) -> Option<String> {
     let known = stored(session, &[]);
+    // 发给别的会话、还没回话的
+    let asked = ids.iter().filter_map(|id| id.strip_prefix(crate::between::TICKET)?.split(':').next()).map(|id| {
+        let title = crate::sessions::head_of(id).map(|session| session.title).unwrap_or_default();
+        format!("- 会话「{title}」（{}）没回话", id.get(..8).unwrap_or(id))
+    });
     let lines: Vec<String> = ids
         .iter()
         .filter_map(|id| known.iter().find(|agent| agent["id"] == id.as_str()))
@@ -177,6 +182,7 @@ pub fn lost(session: &str, ids: &[String]) -> Option<String> {
             let task: String = field("task").lines().next().unwrap_or("").chars().take(200).collect();
             format!("- 「{}」没做完。任务：{task}", field("name"))
         })
+        .chain(asked)
         .collect();
     (!lines.is_empty()).then(|| text("edith.team.lost", &[("agents", lines.join("\n"))]))
 }

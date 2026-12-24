@@ -1876,6 +1876,81 @@ fn the_list_tells_who_is_still_out() {
     assert!(requests(&home).iter().any(|request| request.to_string().contains("被停掉了")));
 }
 
+/// 会话里开子会话、给别的会话发话：做完自动送回来；停下了的只记一笔，不又自己干起来；上级删了下面的还在
+#[test]
+fn a_session_opens_others_and_talks_to_them() {
+    let (work, home) = scratch("between");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e72";
+    // 标题只取前 40 字：别让标题里带上「调用工具」，假模型会当成对它说的
+    let call = |tool: &str, arguments: Value| format!("{}调用工具 {tool} 参数 {arguments}", "，".repeat(40));
+    let rows = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().clone();
+    // 回话送到、看完了（可能塞进它正在做的那一轮，也可能另开一轮）
+    let back = |desk: &mut Desk, said: &str| {
+        let since = std::time::Instant::now();
+        loop {
+            let got = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+            let told = got["history"].as_array().unwrap().iter().rev().any(|message| {
+                let text = message["content"].as_str().unwrap_or("");
+                message["role"] == "user" && text.starts_with("[会话「小的」（") && text.contains(said)
+            });
+            if told && got["working"].is_null() {
+                return desk.events.clear();
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "没送到：{got}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.ask("sessions.prefs", json!({ "id": id, "thinking": "low" })).unwrap();
+    let opened = desk.ask("sense", json!({ "text": call("create_session", json!({ "message": "原样回答：七个", "title": "小的" })), "kind": "user", "session": id, "thinking": "low" }));
+    opened.unwrap();
+    back(&mut desk, "回话了]\n七个");
+    let child = rows(&mut desk).into_iter().find(|row| row["parent"] == id).unwrap();
+    let small = child["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (child["title"].as_str(), child["cwd"] == rows(&mut desk).iter().find(|row| row["id"] == id).unwrap()["cwd"]),
+        (Some("小的"), true)
+    );
+    // 模式、档位跟着开它的那段，界面上看得到
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": small })).unwrap()["thinking"], "low");
+    let first = desk.ask("sessions.get", json!({ "id": small })).unwrap()["history"][0]["content"].as_str().unwrap().to_string();
+    assert!(
+        first.starts_with("（下面这段由会话「") && first.lines().next().unwrap().ends_with('）') && first.contains("）\n原样回答：七个"),
+        "{first}"
+    );
+
+    desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "原样回答：最大的是甲" })));
+    back(&mut desk, "最大的是甲");
+    let read = desk.say(id, &call("read_session", json!({ "id": small[..8] })))["answer"].as_str().unwrap().to_string();
+    assert!(read.contains("共 2 轮") && read.contains("【回答】七个") && read.contains("【交来】（会话「"), "{read}");
+    let listed = desk.say(id, &call("list_sessions", json!({})))["answer"].as_str().unwrap().to_string();
+    assert!(listed.contains("（就是这段）") && listed.contains(&format!("\n  - {}「小的」 · 闲着", &small[..8])), "{listed}");
+
+    // 用户停下了下面那段：开它的只记一笔，不自己接着干
+    desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "慢" })));
+    desk.events.clear();
+    desk.ask("sessions.stop", json!({ "id": small })).unwrap();
+    desk.until("记下", |message| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "history");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rows(&mut desk).iter().all(|row| row["working"] == false));
+    let history = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().clone();
+    assert!(history.last().unwrap()["content"].as_str().unwrap().contains("被停下了"), "{history:?}");
+
+    // 不是主人的、藏起来的会话没有这几样
+    let hidden = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e73";
+    desk.ask("sessions.create", json!({ "id": hidden, "cwd": work, "owner": "#x" })).unwrap();
+    assert!(desk.say(hidden, "调用工具 list_sessions")["answer"].as_str().unwrap().contains("用不了"));
+
+    // 用户自己也能在一段下面开
+    let own = desk.ask("sessions.create", json!({ "cwd": work, "parent": id })).unwrap();
+    assert_eq!(own["parent"], id);
+    assert!(desk.ask("sessions.create", json!({ "cwd": work, "parent": "7f0c2f4e-2b0a-4c7e-9d5e-000000000000" })).is_err());
+    desk.ask("sessions.remove", json!({ "id": id })).unwrap();
+    assert!(rows(&mut desk).iter().any(|row| row["id"] == small.as_str()));
+}
+
 /// 工作流半路停：没轮到的那步也告诉界面停了（不然一直「等着」）；单独停没轮到的那步，马上算数、到时候不跑
 #[test]
 fn workflow_steps_not_started_yet_can_be_stopped() {

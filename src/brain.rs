@@ -90,6 +90,9 @@ pub struct Context {
     pub draft: Option<std::sync::Arc<crate::draft::Draft>>,
     /// 用户这一轮打的命令（allowed-tools）放开的调用：不用批准（子智能体不带）
     pub grants: Vec<crate::commands::Grant>,
+    /// 会话之间来回了几次、手上在答哪几句（between.rs）
+    pub hops: u32,
+    pub cause: Vec<u64>,
 }
 
 /// 这一轮按什么来（sense 带来的，只认全权的连接；没给的照 EDITH 自己的规则和 config.json）
@@ -473,6 +476,7 @@ fn dispatch(
     let kept = name.rsplit(capabilities::SEPARATOR).next().is_some_and(|action| action.starts_with("create_"));
     if let Some(outcome) = tools::run(name, arguments, cwd, cancel, &context.session, private_ok)
         .or_else(|| crate::team::call(name, named, cwd, context, call))
+        .or_else(|| crate::between::call(name, named, cwd, context))
         .or_else(|| capabilities::call(name, if kept { named } else { arguments }, context, cancel))
         .or_else(|| crate::mcp::call(name, arguments, cancel))
     {
@@ -778,7 +782,8 @@ fn request(
     let mut in_reasoning = false;
     let mut finished = false;
     let mut headers: Vec<(String, String)> = Vec::new();
-    let outcome = http::post_sse(&url, &api_key, &body, &mut headers, |data| {
+    let stop = || cancel.load(Ordering::Relaxed);
+    let outcome = http::post_sse(&url, &api_key, &body, &mut headers, None, stop, |data| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -865,8 +870,11 @@ fn request(
                 }
                 on(Event::Notice(message));
             }
-            let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
-            note_usage(model, context, recovered);
+            // 还没回话就被停下的，不知道成没成
+            if !headers.is_empty() {
+                let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
+                note_usage(model, context, recovered);
+            }
             Request::Done {
                 pass: engine_loop::pass_from(object),
                 started,

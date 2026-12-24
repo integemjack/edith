@@ -61,6 +61,8 @@ pub struct Origin {
     pub images: Vec<String>,
     /// 「/名字 参数」认不认（commands.rs；只认全权的连接）
     pub commands: bool,
+    /// 会话之间发的、会话交回的（between.rs）
+    pub between: crate::between::Tag,
 }
 
 impl Origin {
@@ -106,7 +108,7 @@ impl Origin {
 
     /// 交给模型的那段话（终端里打的原样；子智能体交回的自带说明，也原样；助手替用户转达的带转达说明）
     fn wrap(&self, key: &str, text: &str) -> String {
-        if self.capability.is_empty() && self.kind == "agent" {
+        if self.capability.is_empty() && self.kind == "agent" || self.kind == "session" {
             return text.to_string();
         }
         let relayed = self.relayed(text);
@@ -146,6 +148,11 @@ struct Input {
     turn: String,
     /// 补充没赶上那一轮（它直接答完了）、紧接着单独干的：照补充的说法交给模型
     interjected: bool,
+}
+
+/// 交来的原话：别的会话发来的去掉开头标来源的那一行
+fn plain<'a>(origin: &Origin, text: &'a str) -> &'a str {
+    if origin.kind == "session" { text.split_once('\n').map_or(text, |parts| parts.1) } else { text }
 }
 
 impl State {
@@ -227,6 +234,8 @@ struct State {
     notes: Vec<String>,
     /// 正在干的这一轮许可的工具（补充 / 打断只在不越过它时生效）
     tools: crate::permissions::Tools,
+    /// 正在干的这一轮答的是别的会话发来的哪句（between.rs；0 不是）
+    ask: u64,
     /// 用户（或能力）最近交来的原话：交付检查、派给子智能体的背景按它（子智能体交回的不算）
     request: String,
     /// 最近交话来的界面能答题（子智能体交回的那一轮照它：工具表不变）
@@ -343,6 +352,11 @@ pub fn emit(session: &str, turn: &str, kind: &'static str, data: Value) {
     }
 }
 
+/// 这段会话变了（多出来的、没了的、历史多了一句），告诉连着的界面
+pub fn changed(session: &str, what: &str) {
+    emit(session, "", crate::capabilities::CHANGED, json!({ "what": what, "by": "" }));
+}
+
 pub fn new_turn_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
@@ -368,10 +382,12 @@ pub fn queue_of(session: &str) -> Vec<(String, String)> {
 pub fn dequeue(session: &str, turn: &str) -> bool {
     let mut sessions = SESSIONS.lock().unwrap();
     let Some(state) = sessions.get_mut(session) else { return false };
-    let before = state.queue.len();
-    state.queue.retain(|input| input.turn != turn);
+    let Some(at) = state.queue.iter().position(|input| input.turn == turn) else { return false };
+    let ask = state.queue.remove(at).map_or(0, |input| input.origin.between.ask);
     state.keep(session);
-    state.queue.len() != before
+    drop(sessions);
+    crate::between::dropped(session, ask);
+    true
 }
 
 /// 在干的那一轮：(轮, 交来的原话)
@@ -395,11 +411,18 @@ pub fn any_working() -> bool {
 pub fn stop(session: &str) -> bool {
     crate::team::stop_session(session);
     let mut sessions = SESSIONS.lock().unwrap();
-    let Some(state) = sessions.get_mut(session).filter(|state| state.working) else { return false };
+    let Some(state) = sessions.get_mut(session).filter(|state| state.working) else {
+        drop(sessions);
+        crate::between::stopped(session, 0);
+        return false;
+    };
     state.queue.clear();
     state.interjections.clear();
     state.keep(session);
+    let running = state.ask;
     state.cancel.store(true, Ordering::Relaxed);
+    drop(sessions);
+    crate::between::stopped(session, running);
     true
 }
 
@@ -422,11 +445,17 @@ pub fn submit(
     let urgency = if urgency == Urgency::Interject && origin.commands && crate::commands::known(text) { Urgency::Queue } else { urgency };
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
+    // 手上正是那段会话交的事：补充进去；在忙别的：排着
+    let urgency = match origin.between.ask {
+        0 => urgency,
+        ask if state.working && crate::between::same(ask, state.ask) => Urgency::Interject,
+        _ => Urgency::Queue,
+    };
     if !state.working && !crate::sessions::exists(session) {
         return Err(format!("没有会话 {session}"));
     }
     if origin.kind != "agent" && urgency != Urgency::Note {
-        state.request = text.to_string();
+        state.request = plain(&origin, text).to_string();
     }
     if urgency == Urgency::Note {
         let note = origin.wrap("edith.note", text);
@@ -451,6 +480,7 @@ pub fn submit(
         let input = Input { text: text.to_string(), origin, turn: new_turn_id(), interjected: false };
         let turn = input.turn.clone();
         state.tools = input.origin.tools.clone();
+        state.ask = input.origin.between.ask;
         state.working = true;
         state.turn = turn.clone();
         state.cancel = Arc::new(AtomicBool::new(false));
@@ -491,6 +521,7 @@ fn work(session_id: String, first: Input) {
             state.turn = input.turn.clone();
             state.text = input.text.clone();
             state.tools = input.origin.tools.clone();
+            state.ask = input.origin.between.ask;
             state.cancel.clone()
         };
         let turn = input.turn.clone();
@@ -498,7 +529,14 @@ fn work(session_id: String, first: Input) {
         let done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
             .unwrap_or_else(|message| json!({ "answer": "", "stopped": false, "error": message }));
         forget(&session_id);
-        emit(&session_id, &turn, "done", done);
+        emit(&session_id, &turn, "done", done.clone());
+        // 交回来的、来不及塞进这一轮的：接着就是下一轮
+        let more = SESSIONS
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .is_some_and(|state| state.interjections.iter().chain(&state.queue).any(|input| input.origin.kind == "agent"));
+        crate::between::finished(&session_id, input.origin.between.ask, &done, more);
         // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.clone()).or_default();
@@ -506,6 +544,7 @@ fn work(session_id: String, first: Input) {
         if !state.interjections.is_empty() {
             let leftovers: Vec<Input> = std::mem::take(&mut state.interjections);
             let origin = leftovers[0].origin.clone();
+            leftovers[1..].iter().for_each(|item| crate::between::joined(item.origin.between.ask));
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input { text, origin, turn: new_turn_id(), interjected: true };
             state.keep(&session_id);
@@ -520,6 +559,7 @@ fn work(session_id: String, first: Input) {
                     .is_some_and(|following| following.origin.kind == "agent" && following.origin.tools == next.origin.tools)
                 {
                     let following = state.queue.pop_front().unwrap();
+                    next.origin.between.hops = next.origin.between.hops.max(following.origin.between.hops);
                     next.text = format!("{}\n\n{}", next.text, following.text);
                 }
                 input = next;
@@ -556,7 +596,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let Some(mut session) = Session::load(session_id) else { return failed(format!("没有会话 {session_id}")) };
     // 标题用原话（交给模型的那段带着来源说明）
     if session.title.is_empty() {
-        session.title = input.text.replace('\n', " ").chars().take(40).collect();
+        session.title = plain(&input.origin, &input.text).replace('\n', " ").chars().take(40).collect();
         // 先存一下：别的目录里列会话的（sessions.elsewhere）读的是存档，不然头一轮做完之前没名字
         let _ = session.save();
     }
@@ -591,8 +631,10 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.to_string()).or_default();
         if input.origin.kind != "agent" {
-            state.asks = crate::capabilities::can_answer(&input.origin.capability);
-            state.keys = crate::capabilities::can_fill(&input.origin.capability);
+            // 别的会话发来的：照发话那边的界面
+            let between = &input.origin.between;
+            state.asks = between.asks || crate::capabilities::can_answer(&input.origin.capability);
+            state.keys = between.keys || crate::capabilities::can_fill(&input.origin.capability);
             if expanded.is_some() {
                 state.request = said.to_string();
             }
@@ -621,13 +663,15 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         prior_calls: Some(Arc::new(brain::calls_with_folds(&session.history, &session.folds))),
         pending: Some(pending.clone()),
         draft: draft.clone(),
+        hops: input.origin.between.hops,
+        cause: crate::between::cause(session_id, &input.origin),
         grants: expanded.as_ref().map(|command| command.grants.clone()).unwrap_or_default(),
     };
     let recorder = Mutex::new(crate::checks::Recorder::default());
     let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
     if input.origin.kind != "agent" && crate::capabilities::has_hook("UserPromptSubmit") {
-        let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": input.text });
+        let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text) });
         let outcome = crate::capabilities::run_hook("UserPromptSubmit", fields);
         if outcome.block || outcome.permission.as_deref() == Some("deny") {
             if let Some(draft) = &draft {
@@ -702,6 +746,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         };
         // 一条条塞进去的那一刻告诉界面（Friday 网关把它当一条用户消息接在这一轮里）
         for item in &taken {
+            crate::between::joined(item.origin.between.ask);
             emit(session_id, &input.turn, "input", json!({ "text": item.text, "origin": item.origin.to_json() }));
         }
         taken.iter().map(|item| stamped(&item.origin, item.origin.wrap("edith.interjection", &item.text))).collect::<Vec<_>>()
