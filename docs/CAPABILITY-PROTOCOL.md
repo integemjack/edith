@@ -257,7 +257,7 @@ EDITH                                  能力
 | `prompt.stops` | `{key?, on?}` | `{items: [{key, title, on}]}`：哪些事停下来交给用户（`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`），加一样 `paid`（用按量计费的能力前先问）；给了 `key` 就先改成 `on`。和 Friday 设置里的是同一份（`config.json` 的 `userStopsOff`、`confirmPaidCalls`） |
 | `models.offered` | `{baseURL, apiKey?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用接口地址相同的那个存着的 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
-| `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
+| `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated, parent, pinned}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
 | `sessions.touch` | `{id, what?}` | 没经过 EDITH 改了会话（直接写了 `friday.json`、存档）的来说一声，别的连接收到 `changed`；`what` 是 `list`（缺省）/ `prefs` / `history`。改了模型表（`config.json`）写 `{what: "models"}`，不带 `id` |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活时也能改 |

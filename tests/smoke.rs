@@ -494,7 +494,8 @@ fn carries_a_conversation_to_another_place() {
     assert_eq!(found["need"].as_array().unwrap().iter().filter(|one| one["what"] == "changes").count(), 2);
     assert_eq!(
         (&found["state"], &found["exists"], &found["count"]["fresh"], &found["count"]["attached"]),
-        (&"new".into(), &false.into(), &2.into(), &2.into())
+        (&"new".into(), &false.into(), &2.into(), &2.into()),
+        "{found}"
     );
     assert!(!dest.exists());
     // 半路断了：到了的文件留着，会话不放

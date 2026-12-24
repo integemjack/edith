@@ -314,6 +314,19 @@ impl Session {
         if matches.len() == 1 { Session::load(&matches[0]) } else { None }
     }
 
+    /// 换个名字。没聊什么：什么时候动过的照旧，列表里不跑到最前面去
+    pub fn rename(&mut self, title: &str) -> Result<(), String> {
+        let path = file(&self.id);
+        let was = std::fs::metadata(&path).and_then(|meta| meta.modified());
+        self.title = title.to_string();
+        self.save()?;
+        if let Ok(was) = was {
+            // 改不了时间的盘：就算刚动过
+            let _ = std::fs::File::options().append(true).open(&path).and_then(|file| file.set_modified(was));
+        }
+        Ok(())
+    }
+
     /// 存：只把文件里还没有的追加上（历史整个换了的——上下文压缩——记一个 reset 再写全部）
     pub fn save(&mut self) -> Result<(), String> {
         self.updated = now();
@@ -626,12 +639,13 @@ fn head(path: &Path) -> Option<Session> {
     Some(session)
 }
 
-/// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段）。
+/// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段，置顶的都在）。
 /// 目录没了的、在全局数据目录里面的（做实验用的）不算
 pub fn elsewhere() -> Vec<Value> {
     // 会话记的目录是 canonicalize 过的（Windows 上带 \\?\），数据目录也一样过一遍才比得上
     let (own, home) = (home::project_dir(), home::dir());
     let inside = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let pinned = crate::desk::pinned();
     let mut all: Vec<(String, Value)> = Vec::new();
     for project in std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()) {
         if project == own {
@@ -645,7 +659,16 @@ pub fn elsewhere() -> Vec<Value> {
             .map(|session| session.summary())
             .collect();
         sessions.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
-        sessions.truncate(100);
+        for session in &mut sessions {
+            if session["id"].as_str().is_some_and(|id| pinned.contains(&id.to_lowercase())) {
+                session["pinned"] = json!(true);
+            }
+        }
+        let mut listed = 0;
+        sessions.retain(|session| {
+            listed += 1;
+            listed <= 100 || session["pinned"] == true
+        });
         let Some((updated, dir)) =
             sessions.first().and_then(|newest| Some((newest["updated"].as_str()?.to_string(), newest["cwd"].clone())))
         else {

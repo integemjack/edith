@@ -977,8 +977,7 @@ impl Capability {
                 }
                 let mut session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 // 在干着也能改：存档只追加，这里只多一行标题，那一轮手里的标题没变就不会再写
-                session.title = title.clone();
-                session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                session.rename(&title).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
                 Ok(json!({ "title": title }))
             }
             "files.list" => {
