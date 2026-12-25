@@ -181,14 +181,15 @@ impl Session {
         let path = file(id);
         // 坏了几个字节的只丢那一行，别整段读不出来
         let read = |path: &Path| Some(Session::replay(id, &String::from_utf8_lossy(&std::fs::read(path).ok()?), modified(path)));
+        // 有没有要补的：先看这个再读正文，倒过来的话正好在中间被别人补完了，就拿着没补的回去了
+        let left = || [going(id), ledger(id)].iter().filter(|path| path.exists()).count();
+        let before = left();
         let mut session = match read(&path) {
             Some(session) => session,
             None => Session::convert_legacy(id)?,
         };
         // 下面两样一次只一个补：界面重连时几个请求一起来读，后到的等先到的补完再读，不然看不到补的那句
         static MENDING: Mutex<()> = Mutex::new(());
-        let left = || [going(id), ledger(id)].iter().filter(|path| path.exists()).count();
-        let before = left();
         let _one = (before > 0).then(|| MENDING.lock().unwrap_or_else(|broken| broken.into_inner()));
         if before > 0 && left() < before {
             session = read(&path).unwrap_or(session);
@@ -750,6 +751,36 @@ mod tests {
         assert_eq!(part(&[], None, None, Some(5)), 0..0);
     }
 
+    /// 大脑没了留下的话：几个请求一起来读这段会话，哪个都看得到补的那句，也只补一次
+    #[test]
+    fn everyone_sees_what_was_mended() {
+        let _one = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-mended-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &root) };
+        home::set_workspace(root.join("work"));
+        for round in 0..100_u64 {
+            let mut session = Session::new("/w");
+            session.history = vec![json!({ "role": "user", "content": "甲" })];
+            session.save().unwrap();
+            let left = json!({ "out": [], "next": [{ "role": "user", "content": "排着的" }] });
+            std::fs::write(ledger(&session.id), left.to_string()).unwrap();
+            let gate = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for late in 0..6 {
+                    let (gate, id) = (&gate, &session.id);
+                    scope.spawn(move || {
+                        gate.wait();
+                        std::thread::sleep(std::time::Duration::from_micros(late * (40 + round * 4)));
+                        assert_eq!(Session::load(id).unwrap().history.len(), 2);
+                    });
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 存档中间坏了一行、有坏字节：别的照读，工具调用和结果仍然对得上
     #[test]
     fn a_broken_line_does_not_lose_the_session() {
@@ -797,7 +828,7 @@ mod tests {
         let text = std::fs::read(file(&session.id)).unwrap();
         assert_eq!(String::from_utf8_lossy(&text).matches("没存成的").count(), 1);
         assert_eq!(Session::load(&session.id).unwrap().history.len(), 7);
-        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 列表只看元数据、搜索先筛再解析：和整段读出来的一样
@@ -831,7 +862,7 @@ mod tests {
         let listed = list();
         assert_eq!((listed.len(), listed[0].title.as_str(), listed[0].cwd.as_str(), listed[0].history.len()), (1, "改了名", "/w", 0));
         assert!(exists(&one.id) && remove(&one.id) && !exists(&one.id) && list().is_empty());
-        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

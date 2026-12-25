@@ -471,7 +471,7 @@ mod tests {
         assert_eq!([of("own/x.md"), of("linked"), of("linked/x.md"), of("twice/x.md")], [false, true, true, true]);
         assert!(guarded(&home.join("Documents/a")) && !guarded(&home.join(".claude/CLAUDE.md")));
         QUIET.set(false);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
