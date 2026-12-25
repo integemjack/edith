@@ -268,10 +268,11 @@ EDITH                                  能力
 | `files.list` | `{path}` | `{path, items: [{name, dir, size, modified}], more}`：大脑这台的一个目录里有什么（只这一层，藏着的也列），目录在前；`modified` 是什么时候改的（毫秒）；最多 2000 个，`more` 是没列的有几个 |
 | `space.list` | — | `{path, free?, items: [{id, bytes, spare}]}`：EDITH 的数据目录里各样东西占多少、能清掉多少。id：`talks`（对话和它们的改动记录）、`uploads`（传上来的图和附件）、`logs`、`trash`（删掉的技能、子智能体）、`powers`（本地能力、下载的工具）、`rest`；`free` 是那个盘还剩多少（Windows 不报） |
 | `space.clear` | `{id}` | `{freed}`：清掉没用的。只有 `uploads`（7 天前传的、对话和设置里都没提到的）、`logs`（7 天没再写的）、`trash`（全部）能清 |
-| `tools.switch` | `{name, on}` | 关掉 / 打开一个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |
+| `tools.switch` | `{name, on}` / `{names, on}` | 关掉 / 打开一个、几个工具（`config.json` 的 `disabledTools`，和 Friday 的 设置 › 工具 同一份），下一轮起生效。只给全权的连接（下面到 `memory.*` 都是） |
 | `mcp.add` | `{name?, what}` | `{names}`：加 MCP 服务，记进全局的 `mcp.json`。`what` 认三种：启动它的命令（前面可以带 `KEY=值`）、网址、粘贴的 JSON（整段 `mcpServers` 或其中一项）。没给名字就照包名、网址起。不在这里连 |
 | `mcp.edit` | `{old, name?, what}` | `{names}`：改一个，`what` 同上、只能写一个；整段换掉写着它的那层里的（项目的就改 `.mcp.json`），开关照旧。`name` 不一样是改名 |
 | `mcp.switch` / `mcp.remove` | `{name, on}` / `{name}` | 关掉 / 打开、删掉：改写着它的那层；项目的 `.mcp.json` 的开关记在本地那层 |
+| `mcp.trust` | `{name, on}` | 信任它（`autoApprove`）：它的工具不再一次次问。记在哪同开关，不用重连；`tools.list` 的 `mcp.trusts` 是有这个方法 |
 | `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因；要登录的报「要登录」 |
 | `mcp.login` | `{name, redirect}` | `{url}`：开始登录（OAuth 2.1 + PKCE）。界面在自己那台打开 `url`，在 `redirect`（只许 `http://127.0.0.1:端口/…`）上等浏览器跳回来 |
 | `mcp.login.finish` | `{state, code}` | `{names}`：拿跳回来的两样换令牌，回能用上的服务。令牌记在 `~/.edith/mcp-auth.json`，快到期、被拒时大脑自己续 |

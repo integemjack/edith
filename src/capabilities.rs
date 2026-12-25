@@ -905,10 +905,11 @@ impl Capability {
             | "models.service" | "models.switch" | "sessions.retry" | "modes.default" | "prompt.own" | "prompt.stops"
             | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search"
             | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch"
-            | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish" | "memory.list"
-            | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get" | "defs.save"
-            | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release"
-            | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays" | "sessions.adopt"
+            | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.trust" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
+            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
+            | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove"
+            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays"
+            | "sessions.adopt"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -938,8 +939,8 @@ impl Capability {
             "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
             "prompt.stops" => crate::desk::stops(params["key"].as_str(), params["on"] == true).map_err(invalid),
             "prompt.own" => crate::desk::own_prompt(params["text"].as_str()).map_err(invalid),
-            "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
-            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
+            "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.trust" | "mcp.remove" | "mcp.check" | "mcp.login"
+            | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" => {
                 crate::desk::settings(method, params).map_err(invalid)
             }
             "secrets.list" | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" => {
@@ -1609,10 +1610,8 @@ fn tools_listing() -> Value {
     tools.extend(specs(&permissions::Tools::All, "").iter().map(|spec| entry(spec, "capability".into())));
     for (server, listed) in crate::mcp::known() {
         for tool in listed {
-            let name = format!("{server}{}{}", crate::mcp::SEPARATOR, tool["name"].as_str().unwrap_or(""));
-            let read_only = tool["annotations"]["readOnlyHint"] == true;
-            tools
-                .push(json!({ "name": name, "description": tool["description"], "group": format!("mcp:{server}"), "readOnly": read_only }));
+            tools.push(json!({ "name": crate::mcp::full_name(&server, &tool), "description": tool["description"],
+                "group": format!("mcp:{server}"), "readOnly": crate::mcp::read_only(&tool) }));
         }
     }
     let skills: Vec<Value> = crate::skills::list()
@@ -1625,7 +1624,7 @@ fn tools_listing() -> Value {
         "disabled": crate::home::disabled_tools(),
         "skills": skills,
         "skillsDirectory": crate::tools::slash_path(&home::dir().join("skills")),
-        "mcp": { "edits": true, "servers": servers, "unknown": crate::mcp::unknown(), "global": crate::tools::slash_path(&home::dir().join("mcp.json")) },
+        "mcp": { "edits": true, "trusts": true, "servers": servers, "unknown": crate::mcp::unknown(), "global": crate::tools::slash_path(&home::dir().join("mcp.json")) },
     })
 }
 

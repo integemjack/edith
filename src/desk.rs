@@ -785,13 +785,13 @@ pub fn stops(key: Option<&str>, on: bool) -> Result<Value, String> {
     Ok(json!({ "items": items }))
 }
 
-/// 关掉 / 打开一个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
-pub fn switch_tool(name: &str, on: bool) -> Result<(), String> {
+/// 关掉 / 打开几个工具（config.json 的 disabledTools，和 Friday 的 设置 › 工具 同一份）
+pub fn switch_tools(names: &[&str], on: bool) -> Result<(), String> {
     configure(|config| {
         let mut off: Vec<Value> = config["disabledTools"].as_array().cloned().unwrap_or_default();
-        off.retain(|item| item != name);
+        off.retain(|item| !names.iter().any(|name| item == name));
         if !on {
-            off.push(json!(name));
+            off.extend(names.iter().map(|name| json!(name)));
         }
         config["disabledTools"] = json!(off);
         Ok(())
@@ -819,10 +819,14 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
     let book = crate::memory::book();
     let done = |_: ()| json!({});
     match method {
-        "tools.switch" => switch_tool(need("name")?, params["on"] == true).map(done),
+        "tools.switch" => {
+            let names: Vec<&str> = params["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            switch_tools(&if names.is_empty() { vec![need("name")?] } else { names }, params["on"] == true).map(done)
+        }
         "mcp.add" => crate::mcp::add(text("name"), need("what")?).map(|names| json!({ "names": names })),
         "mcp.edit" => crate::mcp::edit(need("old")?, text("name"), need("what")?).map(|name| json!({ "names": [name] })),
         "mcp.switch" => crate::mcp::switch(need("name")?, params["on"] == true).map(done),
+        "mcp.trust" => crate::mcp::trust(need("name")?, params["on"] == true).map(done),
         "mcp.remove" => crate::mcp::forget(need("name")?).map(done),
         "mcp.check" => crate::mcp::check(need("name")?).map(|tools| json!({ "tools": tools })),
         "mcp.login" => crate::mcp::sign_in(need("name")?, need("redirect")?).map(|url| json!({ "url": url })),

@@ -190,10 +190,14 @@ pub fn edit(old: &str, name: &str, what: &str) -> Result<String, String> {
         return Err(format!("已经有「{name}」了：换个名字，或者先删掉它"));
     }
     let object = config.as_object_mut().unwrap();
-    object.remove("disabled");
     object.remove("scope");
-    if let Some(off) = read_layer(layer).get(&key).and_then(|config| config.get("disabled")) {
-        object.insert("disabled".into(), off.clone());
+    // 开关照文件里原来的：给项目的服务点的「信任」记在本地那层，不跟着写进仓库
+    let kept: &[&str] = if layer == Layer::Project { &["disabled", TRUSTED] } else { &["disabled"] };
+    for &field in kept {
+        object.remove(field);
+        if let Some(value) = read_layer(layer).get(&key).and_then(|config| config.get(field)) {
+            object.insert(field.into(), value.clone());
+        }
     }
     let (url, over) = (address(old), read_layer(Layer::Local).get(&key).cloned());
     // 名字照旧就照文件里的写法
@@ -222,28 +226,39 @@ fn defined_in(name: &str) -> Option<(Layer, String)> {
     })
 }
 
-/// 关掉 / 打开：改写着它的那层；项目的那份提交进了仓库，不改它，记在本地那层
+/// 关掉 / 打开
 pub fn switch(name: &str, on: bool) -> Result<(), String> {
-    let (layer, key) = defined_in(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
-    let (layer, mut config) = match layer {
-        Layer::Project => (Layer::Local, json!({})),
-        layer => (layer, read_layer(layer)[&key].clone()),
-    };
-    // 项目的那份自己写着关掉时，打开也要写明
-    if on && layer != Layer::Local {
-        config.as_object_mut().unwrap().remove("disabled");
-    } else {
-        config["disabled"] = json!(!on);
-    }
-    write(layer, &key, Some(config))?;
-    // 本地那层另外记着开关：它盖着前面的，也改过来
-    if configs().get(name).is_some_and(|config| disabled(config) == on) {
-        let mut over = read_layer(Layer::Local).get(&key).cloned().unwrap_or_else(|| json!({}));
-        over["disabled"] = json!(!on);
-        write(Layer::Local, &key, Some(over))?;
-    }
+    set(name, "disabled", !on)?;
     if !on {
         detach(name);
+    }
+    Ok(())
+}
+
+/// 信任它：它的工具不再一次次问
+const TRUSTED: &str = "autoApprove";
+
+pub fn trust(name: &str, on: bool) -> Result<(), String> {
+    set(name, TRUSTED, on)
+}
+
+/// 改一个服务上的一项开关：改写着它的那层；项目的那份提交进了仓库，不改它，记在本地那层
+fn set(name: &str, field: &str, to: bool) -> Result<(), String> {
+    let (layer, key) = defined_in(name).ok_or(format!("没有 MCP 服务「{name}」"))?;
+    let now = |layer: Layer| read_layer(layer).get(&key).cloned().unwrap_or_else(|| json!({}));
+    let layer = if layer == Layer::Project { Layer::Local } else { layer };
+    let mut config = now(layer);
+    // 本地那层盖着前面的：不要的也要写明
+    if to || layer == Layer::Local {
+        config[field] = json!(to);
+    } else {
+        config.as_object_mut().unwrap().remove(field);
+    }
+    write(layer, &key, Some(config))?;
+    if configs().get(name).is_some_and(|config| (config[field] == true) != to) {
+        let mut over = now(Layer::Local);
+        over[field] = json!(to);
+        write(Layer::Local, &key, Some(over))?;
     }
     Ok(())
 }
@@ -393,13 +408,12 @@ fn cache_path() -> std::path::PathBuf {
     home::dir().join("mcp-cache.json")
 }
 
-/// 配置的哈希（只算起服务用的那些：configs() 加的 scope、disabled 不算）
+/// 配置的哈希（只算起服务用的那些：configs() 加的 scope、开关不算）
 fn config_hash(config: &Value) -> String {
     use sha2::Digest;
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
-        object.remove("scope");
-        object.remove("disabled");
+        ["scope", "disabled", TRUSTED].iter().for_each(|field| drop(object.remove(*field)));
     }
     sha2::Sha256::digest(config.to_string().as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
@@ -595,18 +609,22 @@ pub fn detach(name: &str) -> bool {
     removed.is_some()
 }
 
-fn read_only(tool: &Value) -> bool {
+pub fn read_only(tool: &Value) -> bool {
     tool.get("readOnlyHint").and_then(Value::as_bool) == Some(true)
 }
 
-/// MCP 服务带来的工具定义（OpenAI 格式；名字「<服务名>__<工具名>」，太长的截到 64 个字符；只给这一轮许可的）。
+/// 给模型的、设置里开关的都是这个名字：「<服务名>__<工具名>」，太长的截到 64 个字符
+pub fn full_name(server: &str, tool: &Value) -> String {
+    format!("{server}{SEPARATOR}{}", tool["name"].as_str().unwrap_or("")).chars().take(64).collect()
+}
+
+/// MCP 服务带来的工具定义（OpenAI 格式；只给这一轮许可的）。
 /// 没连的服务用缓存的清单（不为了列定义去起服务）
 pub fn specs(allowed: &Tools) -> Vec<Value> {
     let mut specs = Vec::new();
     for (server, tools) in known() {
         for tool in &tools {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-            let full: String = format!("{server}{SEPARATOR}{name}").chars().take(64).collect();
+            let full = full_name(&server, tool);
             if !allowed.allows(&full, read_only(tool)) {
                 continue;
             }
@@ -636,12 +654,12 @@ fn find(full_name: &str) -> Option<(String, Value)> {
     Some((server.to_string(), tool))
 }
 
-/// 这个工具名是 MCP 服务的工具
 /// 这个服务在设置里点了「自动批准」（配置里 autoApprove: true，Friday 的 设置 › 工具 › MCP 服务）：它的工具不再问
 pub fn auto_approved(full_name: &str) -> bool {
-    full_name.split_once(SEPARATOR).is_some_and(|(server, _)| configs().get(server).is_some_and(|config| config["autoApprove"] == true))
+    full_name.split_once(SEPARATOR).is_some_and(|(server, _)| configs().get(server).is_some_and(|config| config[TRUSTED] == true))
 }
 
+/// 这个工具名是 MCP 服务的工具
 pub fn is_tool(full_name: &str) -> bool {
     find(full_name).is_some()
 }
@@ -790,7 +808,7 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
     }
     let mut response = match sent {
         Ok(response) => response,
-        Err(error) => return finish(Some(&error.to_string()), false),
+        Err(error) => return finish(Some(&crate::http::cut_off(&error.to_string())), false),
     };
     let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
     let (content_type, session) = (header("content-type"), header("mcp-session-id"));
@@ -805,7 +823,7 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
         match reader.read(&mut buffer) {
             Ok(0) => return finish(None, false),
             Ok(count) => client.http_data(post, &buffer[..count]),
-            Err(error) => return finish(Some(&error.to_string()), false),
+            Err(error) => return finish(Some(&crate::http::cut_off(&error.to_string())), false),
         }
     }
 }
@@ -840,6 +858,18 @@ mod tests {
         assert_eq!(state(), Some(("项目".into(), false)));
         // 提交进仓库的那份没动
         assert_eq!(home::read_json(&project).unwrap()["mcpServers"]["p"], json!({ "command": "a" }));
+        // 信任也记在本地那层：和开关互不相干，改配置时不会带进仓库；不算配置变了
+        let hash = || config_hash(&configs()["p"]);
+        let before = hash();
+        trust("p", true).unwrap();
+        switch("p", false).unwrap();
+        assert!(auto_approved("p__x") && state().unwrap().1 && hash() == before);
+        edit("p", "", r#"{ "command": "b", "autoApprove": true }"#).unwrap();
+        assert_eq!(home::read_json(&project).unwrap()["mcpServers"]["p"], json!({ "command": "b" }));
+        trust("p", false).unwrap();
+        assert!(!auto_approved("p__x") && state().unwrap().1);
+        switch("p", true).unwrap();
+        edit("p", "", r#"{ "command": "a" }"#).unwrap();
         // 改项目里的那个：改它自己那份，记在本地的开关跟着改名
         switch("p", false).unwrap();
         assert_eq!(edit("p", "q", r#"{ "command": "b", "scope": "项目", "disabled": true }"#).unwrap(), "q");

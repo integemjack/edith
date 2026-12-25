@@ -1987,6 +1987,14 @@ fn tools_and_memories_are_managed_from_the_desktop() {
     );
     assert!(desk.ask("mcp.check", json!({ "name": "fake" })).unwrap()["tools"].as_u64().unwrap() > 0);
     assert!(desk.ask("mcp.check", json!({ "name": "two" })).is_err());
+    // 它的工具：标着只读的认得出来；信任了不用重连，还是知道有哪些
+    desk.ask("mcp.trust", json!({ "name": "fake", "on": true })).unwrap();
+    let all = desk.ask("tools.list", json!({})).unwrap();
+    let echo = all["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "fake__echo").unwrap();
+    assert_eq!((&echo["group"], &echo["readOnly"]), (&json!("mcp:fake"), &json!(true)));
+    assert_eq!((&all["mcp"]["servers"]["fake"]["autoApprove"], &all["mcp"]["trusts"]), (&json!(true), &json!(true)));
+    desk.ask("mcp.trust", json!({ "name": "fake", "on": false })).unwrap();
+    assert!(servers(&mut desk)["fake"]["autoApprove"].is_null());
     desk.ask("mcp.switch", json!({ "name": "fake", "on": false })).unwrap();
     assert_eq!(servers(&mut desk)["fake"]["disabled"], true);
     assert!(desk.ask("mcp.check", json!({ "name": "fake" })).is_err());
@@ -2022,7 +2030,9 @@ fn tools_and_memories_are_managed_from_the_desktop() {
     desk.ask("tools.switch", json!({ "name": "write_file", "on": false })).unwrap();
     desk.say(id, "只聊天");
     assert!(!given(&log));
-    desk.ask("tools.switch", json!({ "name": "write_file", "on": true })).unwrap();
+    desk.ask("tools.switch", json!({ "names": ["write_file", "edit_file"], "on": false })).unwrap();
+    assert_eq!(desk.ask("tools.list", json!({})).unwrap()["disabled"], json!(["write_file", "edit_file"]));
+    desk.ask("tools.switch", json!({ "names": ["write_file", "edit_file"], "on": true })).unwrap();
     assert_eq!(desk.ask("tools.list", json!({})).unwrap()["disabled"], json!([]));
 
     let kept = desk.ask("memory.add", json!({ "text": "提交不加署名" })).unwrap();

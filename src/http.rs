@@ -84,20 +84,24 @@ fn reason(status: u16, said: &str) -> &'static str {
     }
 }
 
-/// 连不上、断了：怎么回事 + 原话
+/// 连不上、断了：哪台、怎么回事 + 原话
 pub fn network(url: &str, error: &str) -> String {
+    let host = url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url);
+    format!("连不上 {host}：{}", cut_off(error))
+}
+
+pub fn cut_off(error: &str) -> String {
     let lower = error.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-    let host = url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url);
     let why = match () {
         _ if any(&["refused", "os error 10061"]) => "那边没在跑，或者端口不对",
         _ if any(&["host not found", "lookup", "resolve", "dns", "nodename", "name or service"]) => "找不到它，地址写错了，或者现在没有网",
         _ if any(&["timeout", "timed out"]) => "等太久没回应",
         _ if any(&["certificate", "tls", "ssl"]) => "加密连接没谈成，证书或代理有问题",
         _ if any(&["reset", "closed", "eof", "broken pipe", "disconnect"]) => "连上又断了",
-        _ => return format!("连不上 {host}：{error}"),
+        _ => return error.to_string(),
     };
-    format!("连不上 {host}：{why}（{error}）")
+    format!("{why}（{error}）")
 }
 
 /// 读的那边一样样交过来的
