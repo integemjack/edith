@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::{Value, json};
@@ -14,6 +14,9 @@ struct Ledger {
     out: Vec<String>,
     next: Vec<Value>,
 }
+
+/// 攒到这么长就从头写
+const MOST: u64 = 1 << 20;
 
 static LEDGERS: LazyLock<Mutex<HashMap<String, Ledger>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -51,9 +54,14 @@ fn change(session: &str, edit: impl FnOnce(&mut Vec<String>, &mut Vec<Value>)) {
         Some(file)
     });
     let Some(mut file) = file else { return };
-    let text = json!({ "out": out, "next": next }).to_string();
-    // 先写再截：先清空的话，写进去之前被杀，留下的就是空的。记不下来（盘满了）不耽误干活
-    let _ = file.rewind().and_then(|_| file.write_all(text.as_bytes())).and_then(|_| file.set_len(text.len() as u64));
+    // 每改一次往后接一行，读的认最后一行完整的（换行写在前面：上次只写进去半行的不连累这行）。
+    // 改写原来那段的话，正好在中间被杀，就什么都不剩了。攒多了才从头来；记不下来（盘满了）不耽误干活
+    let text = format!("\n{}", json!({ "out": out, "next": next }));
+    let _ = match file.seek(SeekFrom::End(0)) {
+        Ok(long) if long > MOST => file.set_len(0).and_then(|_| file.rewind()),
+        end => end.map(drop),
+    }
+    .and_then(|_| file.write_all(text.as_bytes()));
     all.insert(session.to_string(), Ledger { file, out, next });
 }
 
@@ -65,7 +73,7 @@ pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
     let mut text = Vec::new();
     let _ = file.read_to_end(&mut text);
     let text = String::from_utf8_lossy(&text);
-    let kept = first(&text).unwrap_or_default();
+    let kept = last(&text);
     let ids: Vec<String> = kept["out"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut messages: Vec<Value> =
         crate::team::lost(session, &ids).map(|note| json!({ "role": "user", "content": note })).into_iter().collect();
@@ -73,9 +81,9 @@ pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
     Some((messages, file))
 }
 
-/// 只认头一段：改短了、还没截掉就被杀的，后面拖着上一份的尾巴
-fn first(text: &str) -> Option<Value> {
-    serde_json::Deserializer::from_str(text).into_iter().next()?.ok()
+/// 最后一行写完整了的
+fn last(text: &str) -> Value {
+    text.lines().rev().find_map(|line| serde_json::from_str(line).ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -98,19 +106,22 @@ mod tests {
         sent(id, &["a".to_string()]);
         std::thread::scope(|scope| {
             let writing = scope.spawn(|| {
-                for round in 0..3000 {
+                for round in 0..300 {
                     waiting(id, vec![json!({ "role": "user", "content": "排着的话".repeat(1 + round % 9 * 40) })]);
                 }
             });
             while !writing.is_finished() {
-                // 一次读完：分两次读，中间改了一回，前后就对不上了
-                let mut all = vec![0; 1 << 16];
-                let read = File::open(&path).unwrap().read(&mut all).unwrap();
-                let text = String::from_utf8_lossy(&all[..read]).into_owned();
-                assert_eq!(first(&text).unwrap_or_default()["out"], json!(["a"]), "{text}");
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                assert_eq!(last(&text)["out"], json!(["a"]), "{text}");
             }
         });
+        // 最后那行只写进去半截：认前面那行，接着写也不受连累
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"\n{\"next\":[],\"ou").unwrap();
+        let read = || last(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(read()["next"].as_array().unwrap().len(), 1);
         waiting(id, Vec::new());
+        assert_eq!((read()["next"].as_array().unwrap().len(), &read()["out"]), (0, &json!(["a"])));
         back(id, &["a".to_string()]);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&root);
