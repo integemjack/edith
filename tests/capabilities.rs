@@ -2120,6 +2120,218 @@ fn other_tools_can_be_imported() {
     }
 }
 
+/// 从 Friday 搬：对话、模型、在线服务、记忆、MCP 服务、插件；搬完再搬没有新的，在 Friday 里接着聊的接得上
+#[test]
+fn friday_can_be_moved_in() {
+    let (work, home) = scratch("from-friday");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let friday = home.join("friday-data");
+    let put = |path: &str, text: &str| {
+        let path = friday.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/friday");
+    std::fs::create_dir_all(&friday).unwrap();
+    for name in ["memory.db", "memory.db-wal"] {
+        std::fs::copy(here.join(name), friday.join(name)).unwrap();
+    }
+    let url = format!("http://127.0.0.1:{}/v1", model.port);
+    put(
+        "engines.json",
+        &json!([
+            { "id": "E1", "title": "深度", "baseURL": url, "model": "d-pro", "apiKeySecret": "D_KEY", "supportsVision": false, "visionChecked": format!("{url}|d-pro") },
+            { "id": "E2", "title": "本机的", "baseURL": "http://127.0.0.1:9/v1", "model": "q", "apiKeySecret": "none" },
+            { "id": "E3", "title": "本地模型", "baseURL": "power://llm", "model": "x", "apiKeySecret": "none" },
+            { "id": "E4", "title": "关着的", "baseURL": "https://api.e.example/v1", "model": "e", "apiKeySecret": "D_KEY", "disabled": true },
+        ])
+        .to_string(),
+    );
+    put("settings.ini", "[General]\ndefaultEngineID=E1\n");
+    put("secrets.json", r#"{ "D_KEY": "k-d-1", "ARK_API_KEY": "k-ark-2", "DB_KEY": "k-db-3" }"#);
+    put(
+        "capabilities.json",
+        &json!({ "entries": [{ "id": "ark", "type": "volcengineArk", "title": "方舟", "enabled": true, "options": {} }] }).to_string(),
+    );
+    put(
+        "mcp.json",
+        r#"{ "mcpServers": { "docs": { "command": "npx", "args": ["docs"], "env": { "K": "${secret:DB_KEY}" } }, "它的": { "command": "x", "fridayPlugin": "p" } } }"#,
+    );
+    put("Plugins/plugins.json", r#"{ "plugins": [{ "name": "p", "version": "1", "enabled": true }] }"#);
+    put("Plugins/p/.claude-plugin/plugin.json", r#"{ "name": "p", "description": "试的插件" }"#);
+    put("Media/M1/图 一.png", "图");
+    put("Media/M2/画的.png", "画");
+    let block = |kind: &str, value: Value| json!({ "id": "B", "kind": { kind: { "_0": value } } });
+    let tool = |id: &str, name: &str, more: Value| {
+        let mut one = json!({ "id": id, "name": name, "arguments": "{\"path\":\"a.txt\"}", "status": "succeeded", "result": "好了" });
+        one.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        block("tool", one)
+    };
+    let one = |id: &str, role: &str, parent: Value, blocks: Value| {
+        let mut one = json!({ "id": id, "role": role, "blocks": blocks, "createdAt": "2026-10-01T02:00:00Z" });
+        if !parent.is_null() {
+            one["parentID"] = parent;
+        }
+        one
+    };
+    let mut answer = one(
+        "N2",
+        "assistant",
+        json!("N1"),
+        json!([
+            block("thinking", json!("先看看")),
+            block("text", json!("我来改")),
+            tool("T1", "edit_file", json!({ "linesAdded": 3, "linesRemoved": 1, "modelResult": "改好了，给模型看的" })),
+            tool("T2", "run_shell", json!({ "status": "denied", "result": "不许删" })),
+            tool(
+                "T3",
+                "generate_image",
+                json!({ "arguments": "", "media": [{ "kind": "image", "relativePath": "M2/画的.png", "fileName": "画的.png" }] })
+            ),
+            block("text", json!("都好了")),
+        ]),
+    );
+    answer["stats"] =
+        json!({ "tokensPerSecond": 50.0, "tokenCount": 100, "promptTokenCount": 2000, "firstTokenSeconds": 0.5, "engineName": "d-pro" });
+    let mut typed = one("N3", "user", json!("N2"), json!([block("text", json!("/看看 甲"))]));
+    typed["commandPrompt"] = json!("把甲看一遍");
+    let mut broken = one("N4", "assistant", json!("N3"), json!([]));
+    broken["error"] = json!("接口没回");
+    let elsewhere = one(
+        "N5",
+        "assistant",
+        json!("N4"),
+        json!([
+            block("text", json!("开头")),
+            tool("X1", "Bash", json!({ "external": true, "result": "ls 的结果" })),
+            block("text", json!("结尾"))
+        ]),
+    );
+    let image = json!({ "kind": "image", "relativePath": "M1/图 一.png", "fileName": "图 一.png" });
+    let outside = json!({ "kind": "file", "relativePath": "../secrets.json", "fileName": "x" });
+    let ids = [
+        "0B66E59B-3C70-44B7-84DA-6B3664E1ABF5",
+        "4E05F9E2-DD96-488F-BB95-F50FE960C854",
+        "6BF903CD-0660-449E-B2A9-2CAD04154DA2",
+        "7C1F5B0A-52D6-4F0B-9C8C-6A1A3B7C9D10",
+    ];
+    let mut talks = json!([
+        { "id": ids[0], "title": "改配置", "createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:15:00Z", "workingDirectory": work, "pinned": true,
+          "engineID": "E1", "permissionMode": "full", "thinking": "high", "selectedChildren": { "00000000-0000-0000-0000-000000000000": "N1" },
+          "nodes": [one("N1", "user", Value::Null, json!([block("media", image), block("media", outside), block("text", json!("改一下配置"))])),
+                    answer, typed, broken, elsewhere, one("N9", "user", Value::Null, json!([block("text", json!("另一支"))]))] },
+        // 以前的写法：一条接一条，日期是秒数，没选过目录，没起名
+        { "id": ids[1], "title": "新对话", "updatedAt": 800_000_000.0, "messages": [one("O1", "user", Value::Null, json!([block("text", json!("在家里问的"))]))] },
+        { "id": ids[3], "title": "目录没了的", "updatedAt": 700_000_000.0, "workingDirectory": "/早就/没了", "messages": [one("G1", "user", Value::Null, json!([block("text", json!("以前问的"))]))] },
+        { "id": ids[2], "title": "只有草稿", "updatedAt": "2026-10-03T00:00:00Z", "nodes": [], "draft": "没发" },
+    ]);
+    put("conversations.json", &talks.to_string());
+    let before: Vec<_> =
+        ["conversations.json", "secrets.json", "engines.json"].map(|name| std::fs::read(friday.join(name)).unwrap()).to_vec();
+
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env("FRIDAY_DATA_DIR", &friday).env("CLAUDE_CONFIG_DIR", home.join("none")).env("CODEX_HOME", home.join("none"));
+        command.env("HERMES_HOME", home.join("none")).env("HOME", &home).env("USERPROFILE", &home);
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL").env_remove("EDITH_API_KEY");
+    });
+    let list = |desk: &mut Desk| {
+        let all = desk.ask("import.list", json!({ "quiet": true })).unwrap()["items"].clone();
+        let all: Vec<Value> = all.as_array().unwrap().iter().filter(|item| item["from"] == "Friday").cloned().collect();
+        all
+    };
+    let found = list(&mut desk);
+    let of = |kind: &str| found.iter().filter(|item| item["kind"] == kind).map(|item| item["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!((of("session"), of("model")), (vec!["改配置", "新对话", "目录没了的"], vec!["深度", "本机的"]));
+    assert_eq!((of("service"), of("mcp"), of("plugin"), of("memory").len()), (vec!["方舟"], vec!["docs"], vec!["p"], 82));
+    assert_eq!(of("secret"), ["DB_KEY"]);
+    assert!(found.iter().any(|item| item["project"] == "/w/站点" && item["text"] == "端口用 8080"));
+    assert!(!json!(found).to_string().contains("k-") && found[0]["text"].as_str().unwrap().starts_with("2026-10-01 "), "{:?}", found[0]);
+
+    // 挑着搬：第 5 条记忆不要
+    let ids_of = |all: &[Value]| all.iter().filter(|item| item["text"] != "第 5 条").map(|item| item["id"].clone()).collect::<Vec<_>>();
+    let done = desk.ask("import.take", json!({ "ids": ids_of(&found) })).unwrap();
+    assert_eq!(done["failed"], json!([]));
+    for (kind, count) in
+        [("session", 3), ("model", 2), ("service", 1), ("mcp", 1), ("plugin", 1), ("memory", 81), ("secret", 1), ("key", 0)]
+    {
+        assert_eq!(done[kind], count, "{kind} {done}");
+    }
+    let left = list(&mut desk);
+    assert_eq!((left.len(), &left[0]["text"]), (1, &json!("第 5 条")));
+
+    // 模型和默认的
+    let models = desk.ask("models.list", json!({})).unwrap();
+    let first = models["models"].as_array().unwrap().iter().find(|one| one["title"] == "深度").unwrap().clone();
+    assert_eq!(models["default"], first["id"]);
+    let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+    assert!(config["engines"].as_array().unwrap().iter().any(|one| one["id"] == first["id"] && one["supportsVision"] == false));
+    // 对话
+    let id = ids[0].to_lowercase();
+    let whole = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    let history = whole["history"].as_array().unwrap();
+    let roles: Vec<&str> = history.iter().map(|one| one["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "tool", "assistant", "user", "assistant"], "{history:#?}");
+    let asked = history[0]["content"].as_str().unwrap();
+    let path = asked.strip_prefix("改一下配置\n\n（附件，在这台机器上：").and_then(|rest| rest.strip_suffix('）')).unwrap();
+    assert!(path.starts_with(home.join("uploads").to_str().unwrap()) && std::fs::read_to_string(path).unwrap() == "图", "{path}");
+    assert_eq!(
+        (&history[1]["reasoning_content"], &history[1]["content"], history[1]["tool_calls"].as_array().unwrap().len()),
+        (&json!("先看看"), &json!("我来改"), 3)
+    );
+    assert_eq!((&history[2]["content"], &history[3]["content"]), (&json!("改好了，给模型看的"), &json!("用户没批准。不许删")));
+    assert_eq!(history[1]["tool_calls"][2]["function"]["arguments"], "{}");
+    let drawn = history[5]["content"].as_str().unwrap();
+    assert!(drawn.starts_with("![画的.png](") && drawn.ends_with("都好了"), "{drawn}");
+    assert_eq!(
+        (&history[5]["x_edith_steps"][0]["lines"], &history[5]["x_edith_steps"][1]["ok"]),
+        (&json!({ "added": 3, "removed": 1 }), &json!(false))
+    );
+    assert_eq!(history[5]["x_edith_stats"]["turn"]["generateTime"], 2.0);
+    // 出了错、一个字没回的记在问的那句上；Claude Code 跑的只显示
+    assert_eq!((&history[6]["content"], &history[6]["x_edith_typed"]), (&json!("把甲看一遍"), &json!("/看看 甲")));
+    assert_eq!(history[6]["x_edith_steps"][0]["error"], "接口没回");
+    assert_eq!((&history[7]["content"], &history[7]["x_edith_tools"][0]["offset"]), (&json!("开头\n\n结尾"), &json!(2)));
+    // 在哪个目录、置顶、时间、用哪个模型都照旧；「都不问」不带
+    let all = desk.ask("sessions.list", json!({})).unwrap();
+    let mine =
+        all.as_array().unwrap_or_else(|| all["sessions"].as_array().unwrap()).iter().find(|one| one["id"] == id.as_str()).unwrap().clone();
+    assert_eq!((&mine["title"], mine["updated"].as_str().map(|at| &at[14..19])), (&json!("改配置"), Some("15:00")), "{mine}");
+    let prefs = desk.ask("sessions.prefs", json!({ "id": id })).unwrap();
+    assert_eq!((&prefs["engine"], &prefs["thinking"]), (&first["id"], &json!("high")), "{prefs}");
+    assert_ne!(prefs["mode"], "full");
+
+    // 在 Friday 里又聊了一句：接上；两边都聊过的不动
+    talks[0]["nodes"].as_array_mut().unwrap().insert(5, one("N6", "user", json!("N5"), json!([block("text", json!("再来"))])));
+    talks[0]["updatedAt"] = json!("2030-01-01T00:00:00Z");
+    put("conversations.json", &talks.to_string());
+    let again = list(&mut desk);
+    assert_eq!((again.len(), &again[0]["kind"]), (2, &json!("session")));
+    assert_eq!(desk.ask("import.take", json!({ "ids": [again[0]["id"]] })).unwrap()["session"], 1);
+    let whole = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    assert_eq!((whole["history"].as_array().unwrap().len(), &whole["history"][8]["content"]), (9, &json!("再来")));
+    talks[0]["nodes"][5]["blocks"] = json!([block("text", json!("说的不是这句"))]);
+    talks[0]["updatedAt"] = json!("2031-01-01T00:00:00Z");
+    put("conversations.json", &talks.to_string());
+    assert_eq!(list(&mut desk).len(), 1);
+    // Friday 的一个字没动
+    let after: Vec<_> = ["secrets.json", "engines.json"].map(|name| std::fs::read(friday.join(name)).unwrap()).to_vec();
+    assert_eq!(after, before[1..]);
+
+    // 接着聊得下去：历史、密钥都用上了
+    desk.say(&id, "只聊天");
+    let sent = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    assert!(sent.lines().last().unwrap().contains("再来"), "{sent}");
+    // 没选过目录的、目录早没了的在家目录
+    for (id, title, said) in [(ids[1], "在家里问的", "在家里问的"), (ids[3], "目录没了的", "以前问的")] {
+        let name = format!("{}.jsonl", id.to_lowercase());
+        let files = std::fs::read_dir(home.join("projects")).unwrap().flatten().map(|project| project.path().join("sessions").join(&name));
+        let text = std::fs::read_to_string(files.into_iter().find(|file| file.exists()).unwrap()).unwrap();
+        let meta: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(std::fs::canonicalize(meta["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(&home).unwrap());
+        assert!(text.contains(said) && text.contains(&format!(r#""title":"{title}""#)), "{text}");
+    }
+}
+
 #[test]
 fn a_running_sub_agent_can_be_told_more() {
     let (work, home) = scratch("tell");

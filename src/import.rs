@@ -3,6 +3,7 @@
 //!
 //! - Claude Code（`~/.claude`、`~/.claude.json`）、Xcode 里的那份（`ClaudeAgentConfig/`）：CLAUDE.md、自动记忆、MCP 服务、Xcode 那份的技能；
 //! - Codex（`CODEX_HOME`，没指时 `~/.codex`）、Xcode 里的那份（`codex/`）：AGENTS.md、`config.toml` 的 `mcp_servers`、技能；
+//! - Friday：不止这三类，对话、模型和密钥、在线服务也搬（friday.rs）；
 //! - Hermes（`HERMES_HOME`，没指时 `~/.hermes`）：`memories/`、技能（`config.yaml` 里的 MCP 服务没做）。
 //!
 //! 只列这里还没有的，同名的不盖。记忆里认出来的密钥不带值；MCP 服务的 env、请求头原样写进 mcp.json（只有自己能读），列的时候不给出来。
@@ -73,7 +74,7 @@ thread_local! {
 }
 
 /// 桌面、文稿、下载、iCloud 里的，或者链到那里的（Claude Code 的 memory 文件夹可以是个链接）：照链接写的认，不去碰它
-fn guarded(path: &Path) -> bool {
+pub fn guarded(path: &Path) -> bool {
     fn within(path: &Path, home: &Path, depth: usize) -> bool {
         if ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].iter().any(|dir| path.starts_with(home.join(dir))) {
             return true;
@@ -366,21 +367,26 @@ fn scan() -> Vec<Item> {
 /// quiet：自己找的那次（见 QUIET）
 pub fn list(quiet: bool) -> Value {
     QUIET.set(quiet);
-    let all = scan();
+    // Friday 的在前面：两处都有的算它的
+    let (mut items, all) = (crate::friday::list(quiet), scan());
     QUIET.set(false);
+    let had: HashSet<String> = items.iter().filter_map(|item| item["id"].as_str().map(str::to_string)).collect();
     let one = |item: &Item| {
         let project = if let What::Memory { project, .. } = &item.what { project.as_str() } else { "" };
         json!({ "id": item.id(), "from": item.from, "kind": item.kind(), "name": item.name, "text": item.text, "project": project,
             "file": item.path.display().to_string() })
     };
-    json!({ "items": all.iter().map(one).collect::<Vec<_>>() })
+    items.extend(all.iter().filter(|item| !had.contains(&item.id())).map(one));
+    json!({ "items": items })
 }
 
-/// 拷进来：`{ids}` → `{memory, mcp, skill（各几个）, failed: [没成的，为什么]}`
+/// 拷进来：`{ids}` → `{memory, mcp, skill（各几个；Friday 的还有 session、model、service、key、plugin 这些）, failed: [没成的，为什么]}`
 pub fn take(params: &Value) -> Result<Value, String> {
-    let wanted: HashSet<&str> = params["ids"].as_array().ok_or("要给 ids")?.iter().filter_map(Value::as_str).collect();
+    let wanted: HashSet<String> =
+        params["ids"].as_array().ok_or("要给 ids")?.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let mut out = crate::friday::take(&wanted);
     let (mut counts, mut failed, mut memories) = (HashMap::from([("memory", 0), ("mcp", 0), ("skill", 0)]), Vec::new(), Vec::new());
-    for item in scan().into_iter().filter(|item| wanted.contains(item.id().as_str())) {
+    for item in scan().into_iter().filter(|item| wanted.contains(&item.id())) {
         let kind = item.kind();
         let done = match item.what {
             What::Memory { kind, project } => {
@@ -402,7 +408,12 @@ pub fn take(params: &Value) -> Result<Value, String> {
             Err(error) => failed.push(format!("记忆：{error}")),
         }
     }
-    Ok(json!({ "memory": counts["memory"], "mcp": counts["mcp"], "skill": counts["skill"], "failed": failed }))
+    for (kind, count) in counts {
+        out[kind] = json!(out[kind].as_u64().unwrap_or(0) + count as u64);
+    }
+    failed.extend(out["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    out["failed"] = json!(failed);
+    Ok(out)
 }
 
 /// 先拷到旁边再换名，拷到一半不会被当成技能

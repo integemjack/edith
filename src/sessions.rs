@@ -219,6 +219,12 @@ impl Session {
         Some(session)
     }
 
+    /// 别的目录里的一段（搬东西用，friday.rs）：只读，不补没做完的
+    pub fn read(path: &Path) -> Option<Session> {
+        let id = path.file_stem()?.to_string_lossy().into_owned();
+        Some(Session::replay(&id, &String::from_utf8_lossy(&std::fs::read(path).ok()?), modified(path)))
+    }
+
     /// 没存成：在内存里留着
     pub fn keep(&mut self) {
         self.kept = true;
@@ -479,7 +485,7 @@ fn ends_with_newline(path: &Path) -> bool {
     handle.read_exact(&mut last).is_err() || last[0] == b'\n'
 }
 
-fn first_user_text(history: &[Value]) -> String {
+pub fn first_user_text(history: &[Value]) -> String {
     let text = history
         .iter()
         .find(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))

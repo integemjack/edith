@@ -396,7 +396,7 @@ fn settings_can_be_carried_over() {
     let done = json(&edith(&there, &["--unpack"], &bundle));
     assert_eq!(
         done,
-        serde_json::json!({ "model": 2, "service": 2, "key": 0, "memory": 1, "mcp": 1, "plugin": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
+        serde_json::json!({ "model": 2, "secret": 0, "service": 2, "key": 0, "memory": 1, "mcp": 1, "plugin": 1, "skill": 1, "command": 0, "agent": 0, "failed": [] })
     );
     let (config, secrets) = (read("config.json"), read("secrets.json"));
     assert_eq!((&config["defaultEngine"], &config["engines"][0]["apiKeySecret"]), (&serde_json::json!("E1"), &serde_json::json!("K_B")));

@@ -1,7 +1,7 @@
 //! 插件（edith-friday 装的：`~/.edith/friday/plugins/<名字>/`，登记在旁边的 plugins.json）：命令、技能直接从它的文件夹读，
 //! 名字前面带插件名（`ant:status`，同 Claude Code、Friday）；里面写的 ${CLAUDE_PLUGIN_ROOT} 换成它的文件夹。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -23,15 +23,19 @@ fn plain(name: &str) -> bool {
 }
 
 /// 登记着的，关了的也在里面
-pub fn registry() -> Vec<Value> {
-    let known = home::read_json(&root().join("plugins.json")).unwrap_or_default();
+pub fn registry(root: &Path) -> Vec<Value> {
+    let known = home::read_json(&root.join("plugins.json")).unwrap_or_default();
     known["plugins"].as_array().into_iter().flatten().filter(|plugin| plugin["name"].as_str().is_some_and(plain)).cloned().collect()
 }
 
 /// 装着、没关掉的
 pub fn enabled() -> Vec<Plugin> {
-    let on = registry().into_iter().filter(|plugin| plugin["enabled"] != Value::Bool(false));
-    let all = on.filter_map(|plugin| plugin["name"].as_str().map(|name| Plugin { name: name.to_string(), dir: root().join(name) }));
+    enabled_in(&root())
+}
+
+pub fn enabled_in(root: &Path) -> Vec<Plugin> {
+    let on = registry(root).into_iter().filter(|plugin| plugin["enabled"] != Value::Bool(false));
+    let all = on.filter_map(|plugin| plugin["name"].as_str().map(|name| Plugin { name: name.to_string(), dir: root.join(name) }));
     all.filter(|plugin| plugin.dir.is_dir()).collect()
 }
 
@@ -42,7 +46,7 @@ pub fn register(name: &str, about: &Value) -> Result<(), String> {
     if path.exists() && home::read_json(&path).is_none() {
         return Err(format!("{} 读不懂，没有改", path.display()));
     }
-    let mut all = registry();
+    let mut all = registry(&root());
     all.retain(|plugin| !plugin["name"].as_str().is_some_and(|other| other.eq_ignore_ascii_case(name)));
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     all.push(json!({ "name": name, "version": about["version"], "enabled": true, "source": about["source"], "installedAt": now,

@@ -21,7 +21,8 @@ exclude = ["core"]
 # 规则都在 friday.core（Friday 的 Swift / Qt 两端也用它）
 friday-core = { path = "core/crates/friday-core" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 regex = "1"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

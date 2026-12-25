@@ -125,6 +125,11 @@ pub fn post_sse(
     stop: impl Fn() -> bool,
     mut on_data: impl FnMut(&str) -> bool,
 ) -> Result<bool, Failure> {
+    // 头里只能是英文字母这些：发不出去的，重试也没用
+    if auth.iter().any(|(_, value)| !value.chars().all(|c| c == ' ' || c.is_ascii_graphic())) {
+        let body = "密钥里混进了中文、换行这些发不出去的字，多半是多粘了什么".to_string();
+        return Err(Failure::Status { status: 401, body, retry_after: None });
+    }
     let (give, take) = std::sync::mpsc::sync_channel::<Got>(64);
     let (url, body) = (url.to_string(), body.to_string());
     std::thread::spawn(move || {
@@ -208,6 +213,13 @@ fn read_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_key_that_cannot_be_sent() {
+        let auth = vec![("Authorization", "Bearer sk-好 1".to_string())];
+        let failed = post_sse("http://127.0.0.1:9", auth, &Value::Null, &mut Vec::new(), None, || false, |_| true).unwrap_err();
+        assert!(matches!(&failed, Failure::Status { status: 401, .. }) && failed.message().contains("混进了中文"), "{}", failed.message());
+    }
+
     #[test]
     fn errors_say_what_happened_first() {
         let status = |status, body: &str| Failure::Status { status, body: body.into(), retry_after: None }.message();

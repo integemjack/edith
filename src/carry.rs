@@ -54,7 +54,7 @@ pub fn command(arguments: &[String]) -> Option<Result<(), String>> {
 }
 
 /// ~ 展开、补成完整的；有的话按真的那个算（和大脑起来时认的一样）
-fn place(dir: &str) -> PathBuf {
+pub fn place(dir: &str) -> PathBuf {
     let path = match dir.strip_prefix("~/") {
         Some(rest) => home::user_home().join(rest),
         None if dir == "~" => home::user_home(),
@@ -489,7 +489,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 /// 那边来的和这里有的比：new（没有）、more（接着这里的）、same、less（这里更多）、apart（各聊各的）
-fn compare(theirs: &[Value], ours: Option<&[Value]>) -> &'static str {
+pub fn compare(theirs: &[Value], ours: Option<&[Value]>) -> &'static str {
     let Some(ours) = ours else { return "new" };
     let alike = theirs.iter().zip(ours).take_while(|(a, b)| same(a, b)).count();
     match (alike == theirs.len(), alike == ours.len()) {

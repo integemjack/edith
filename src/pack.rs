@@ -40,7 +40,7 @@ pub fn command(arguments: &[String]) -> Option<Result<(), String>> {
                 pack(list, wanted.as_ref())
             })
         }
-        "--unpack" => read_input().and_then(|bundle| if list { missing(&bundle) } else { unpack(&bundle) }),
+        "--unpack" => read_input().and_then(|bundle| if list { missing(&bundle) } else { unpack(&bundle, "sync") }),
         _ => return None,
     };
     Some(done.map(|value| println!("{value}")))
@@ -52,7 +52,7 @@ fn read_input() -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|_| "标准输入里没有收到东西（要接在 edith --pack 后面）".into())
 }
 
-fn hash(key: &str) -> String {
+pub fn hash(key: &str) -> String {
     sha2::Sha256::digest(key).iter().take(10).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -64,7 +64,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 fn key(item: &Value) -> String {
     let name = text(item, "name");
     match text(item, "kind") {
-        "memory" => memory_key(text(item, "text"), ""),
+        "memory" => memory_key(text(item, "text"), text(item, "project")),
         "model" => model_key(text(item, "url"), text(item, "model")),
         "service" => format!("service|{}|{}", text(item, "type"), text(item, "url").trim().trim_end_matches('/').to_lowercase()),
         "mcp" => format!("mcp|{}", crate::capabilities::clean_name(name).to_lowercase()),
@@ -96,13 +96,14 @@ fn services_path() -> PathBuf {
     home::dir().join("friday").join("capabilities.json")
 }
 
-fn services() -> Vec<Value> {
-    let file = friday_core::capability_store::load_config(&services_path());
+/// 记着的连接（Friday 的也是这个样子）
+pub fn services(path: &Path) -> Vec<Value> {
+    let file = friday_core::capability_store::load_config(path);
     file["entries"].as_array().cloned().unwrap_or_default()
 }
 
 /// 用的哪把密钥；不要密钥的回空的。不是在线服务的回 None
-fn service_secret(entry: &Value) -> Option<String> {
+pub fn service_secret(entry: &Value) -> Option<String> {
     let default = SERVICES.iter().find(|service| service.0 == text(entry, "type"))?.2;
     let name = Some(text(&entry["options"], "apiKeySecret").trim()).filter(|name| !name.is_empty()).unwrap_or(default);
     Some(if name.eq_ignore_ascii_case("none") { String::new() } else { name.to_uppercase().replace(['-', ' '], "_") })
@@ -128,7 +129,7 @@ fn adopt_service(item: &Value) -> Result<(), String> {
         entry["options"] = json!({});
     }
     entry["options"]["apiKeySecret"] = json!(if name.is_empty() { "none" } else { &name });
-    let mut all = services();
+    let mut all = services(&services_path());
     match all.iter_mut().find(|other| service_secret(other).is_some() && key(&service_item(other)) == key(item)) {
         Some(other) if other["options"].is_object() => other["options"]["apiKeySecret"] = entry["options"]["apiKeySecret"].clone(),
         _ => {
@@ -153,15 +154,30 @@ fn elsewhere(url: &str) -> bool {
     })
 }
 
-struct Packing<'a> {
+/// 打着的包。从这台的 Friday 搬也用它（friday.rs）：东西放得不一样，包是一样的
+pub struct Packing<'a> {
     list: bool,
     wanted: Option<&'a HashSet<String>>,
+    near: bool,
     items: Vec<Value>,
     seen: HashSet<String>,
     failed: Vec<String>,
 }
 
-impl Packing<'_> {
+impl<'a> Packing<'a> {
+    /// near：就在这台上用，开在本机的服务也要
+    pub fn new(list: bool, wanted: Option<&'a HashSet<String>>, near: bool) -> Packing<'a> {
+        Packing { list, wanted, near, items: Vec::new(), seen: HashSet::new(), failed: Vec::new() }
+    }
+
+    pub fn done(self) -> Value {
+        json!({ "items": self.items, "failed": self.failed })
+    }
+
+    fn reaches(&self, url: &str) -> bool {
+        elsewhere(url) || (self.near && url.starts_with("http"))
+    }
+
     /// 要的才去取 data
     fn add(&mut self, mut item: Value, data: impl FnOnce() -> Result<Value, String>) {
         let id = hash(&key(&item));
@@ -197,25 +213,30 @@ impl Packing<'_> {
             (engine.clone(), key, engine["id"] == default)
         });
         for (engine, key, default) in std::iter::once(top).chain(engines) {
-            let (url, model) = (text(&engine, "baseURL").to_string(), text(&engine, "model").to_string());
-            if model.is_empty() || !elsewhere(&url) {
-                continue;
-            }
-            let title = Some(text(&engine, "title")).filter(|title| !title.is_empty()).unwrap_or(&model);
-            let host = url.split('/').nth(2).unwrap_or("");
-            let mut item = json!({ "kind": "model", "name": title, "text": format!("{model} · {host}"), "url": url, "model": model, "locked": !key.is_empty() });
-            if !key.is_empty() {
-                item["mark"] = json!(mark(&item, &key));
-            }
-            self.add(item, || Ok(json!({ "engine": engine, "key": key, "default": default })));
+            self.model(engine, &key, default);
         }
     }
 
-    fn services(&mut self) {
-        for entry in services().iter().filter(|entry| entry["enabled"] != false) {
-            let (url, Some(secret)) = (text(&entry["options"], "baseURL"), service_secret(entry)) else { continue };
-            let key = home::secret(&secret).unwrap_or_default();
-            if (!url.is_empty() && !elsewhere(url)) || (key.is_empty() && !secret.is_empty()) {
+    pub fn model(&mut self, engine: Value, key: &str, default: bool) {
+        let (url, model) = (text(&engine, "baseURL").to_string(), text(&engine, "model").to_string());
+        if model.is_empty() || !self.reaches(&url) {
+            return;
+        }
+        let title = Some(text(&engine, "title")).filter(|title| !title.is_empty()).unwrap_or(&model);
+        let host = url.split('/').nth(2).unwrap_or("");
+        let mut item = json!({ "kind": "model", "name": title, "text": format!("{model} · {host}"), "url": url, "model": model, "locked": !key.is_empty() });
+        if !key.is_empty() {
+            item["mark"] = json!(mark(&item, key));
+        }
+        self.add(item, || Ok(json!({ "engine": engine, "key": key, "default": default })));
+    }
+
+    /// secret：按名字找密钥
+    pub fn services(&mut self, all: &[Value], secret: impl Fn(&str) -> Option<String>) {
+        for entry in all.iter().filter(|entry| entry["enabled"] != false) {
+            let (url, Some(name)) = (text(&entry["options"], "baseURL"), service_secret(entry)) else { continue };
+            let key = secret(&name).unwrap_or_default();
+            if (!url.is_empty() && !self.reaches(url)) || (key.is_empty() && !name.is_empty()) {
                 continue;
             }
             let about = SERVICES.iter().find(|service| service.0 == text(entry, "type")).map_or("", |service| service.1);
@@ -238,14 +259,23 @@ impl Packing<'_> {
     fn memories(&mut self) {
         for item in memory::book().load() {
             if text(&item, "state") == "active" && text(&item, "project").is_empty() {
-                let one = json!({ "kind": "memory", "name": "", "text": item["text"] });
-                self.add(one, || Ok(json!({ "kind": item["kind"], "pinned": item["pinned"] == true })));
+                self.memory(&item);
             }
         }
     }
 
-    fn servers(&mut self) {
-        let config = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
+    pub fn memory(&mut self, item: &Value) {
+        let one = json!({ "kind": "memory", "name": "", "text": item["text"], "project": item["project"] });
+        self.add(one, || Ok(json!({ "kind": item["kind"], "pinned": item["pinned"] == true })));
+    }
+
+    /// 单独的一个密钥：MCP 服务、脚本、对话里按名字用的
+    pub fn secret(&mut self, name: &str, value: &str) {
+        self.add(json!({ "kind": "secret", "name": name, "text": "" }), || Ok(json!(value)));
+    }
+
+    /// 记着的（mcpServers 那一层）
+    pub fn servers(&mut self, config: &Value) {
         // 插件带的跟着插件走：里面写的是它在这台上的文件夹
         let own = config["mcpServers"].as_object().into_iter().flatten().filter(|(_, server)| server["fridayPlugin"].is_null());
         for (name, server) in own {
@@ -260,9 +290,9 @@ impl Packing<'_> {
     }
 
     /// 关着的不带。装着的 node_modules 是它要用的，一起带
-    fn plugins(&mut self) {
-        let known = plugins::registry();
-        for plugin in plugins::enabled() {
+    pub fn plugins(&mut self, root: &Path) {
+        let known = plugins::registry(root);
+        for plugin in plugins::enabled_in(root) {
             let about = known.iter().find(|one| one["name"] == plugin.name.as_str()).cloned().unwrap_or_default();
             self.add(json!({ "kind": "plugin", "name": plugin.name, "text": plugin.about() }), || {
                 Ok(json!({ "about": about, "files": folder(&plugin.dir, "")? }))
@@ -270,8 +300,8 @@ impl Packing<'_> {
         }
     }
 
-    fn skills(&mut self) {
-        for (root, source) in skills::roots() {
+    pub fn skills(&mut self, roots: Vec<(PathBuf, &'static str)>) {
+        for (root, source) in roots {
             if source == "项目" {
                 continue;
             }
@@ -285,7 +315,7 @@ impl Packing<'_> {
     }
 
     /// 命令、子智能体：一个 .md 一个
-    fn defs(&mut self, kind: &str, roots: Vec<(PathBuf, &'static str)>) {
+    pub fn defs(&mut self, kind: &str, roots: Vec<(PathBuf, &'static str)>) {
         for (root, source) in roots {
             if ["项目", "project"].contains(&source) {
                 continue;
@@ -340,16 +370,16 @@ fn read_folder(dir: &Path, prefix: &str, depth: usize, without: &str, left: &mut
 }
 
 fn pack(list: bool, wanted: Option<&HashSet<String>>) -> Value {
-    let mut packing = Packing { list, wanted, items: Vec::new(), seen: HashSet::new(), failed: Vec::new() };
+    let mut packing = Packing::new(list, wanted, false);
     packing.models();
-    packing.services();
+    packing.services(&services(&services_path()), home::secret);
     packing.memories();
-    packing.servers();
-    packing.plugins();
-    packing.skills();
+    packing.servers(&home::read_json(&home::dir().join("mcp.json")).unwrap_or_default());
+    packing.plugins(&plugins::root());
+    packing.skills(skills::roots());
     packing.defs("command", crate::commands::roots());
     packing.defs("agent", subagents::roots());
-    json!({ "items": packing.items, "failed": packing.failed })
+    packing.done()
 }
 
 // MARK: 放好
@@ -361,8 +391,10 @@ fn have() -> HashSet<String> {
         memory::book().load().iter().map(|item| memory_key(text(item, "text"), text(item, "project"))).collect();
     let known = home::read_json(&home::dir().join("mcp.json")).unwrap_or_default();
     have.extend(known["mcpServers"].as_object().into_iter().flatten().map(|(name, _)| key(&json!({ "kind": "mcp", "name": name }))));
+    let secrets = home::read_json(&home::secrets_path()).unwrap_or_default();
+    have.extend(secrets.as_object().into_iter().flatten().map(|(name, _)| format!("secret|{}", name.to_lowercase())));
     // 关着的也算有
-    have.extend(plugins::registry().iter().map(|plugin| format!("plugin|{}", text(plugin, "name").to_lowercase())));
+    have.extend(plugins::registry(&plugins::root()).iter().map(|plugin| format!("plugin|{}", text(plugin, "name").to_lowercase())));
     for (root, source) in skills::roots() {
         if source != "项目" {
             let folders = crate::import::children(&root).into_iter().filter(|folder| folder.join("SKILL.md").is_file());
@@ -394,7 +426,7 @@ fn here(item: &Value) -> Here {
         let same = |entry: &&Value| key(&service_item(entry)) == key(item);
         let secret =
             |entry: &Value| service_secret(entry).map(|name| (text(entry, "id").to_string(), home::secret(&name).unwrap_or_default()));
-        return compare(item, services().iter().filter(same).filter_map(secret).collect());
+        return compare(item, services(&services_path()).iter().filter(same).filter_map(secret).collect());
     }
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
     let same = |engine: &&Value| model_key(text(engine, "baseURL"), text(engine, "model")) == key(item);
@@ -422,7 +454,7 @@ fn compare(item: &Value, all: Vec<(String, String)>) -> Here {
 }
 
 /// 包里有、这台没有的；密钥不一样的另算一类 `key`
-fn items(bundle: &Value) -> Result<Vec<Value>, String> {
+pub fn items(bundle: &Value) -> Result<Vec<Value>, String> {
     let all = bundle["items"].as_array().ok_or("这不是 edith --pack 打的包")?;
     let have = have();
     let pick = |item: &Value| {
@@ -489,10 +521,11 @@ fn put(item: &Value) -> Result<(), String> {
         "model" => desk::adopt_model(data),
         "service" => adopt_service(item),
         "key" if item["type"].is_string() => {
-            let entry = services().into_iter().find(|entry| entry["id"] == item["here"]).ok_or("这个服务已经不在了")?;
+            let entry = services(&services_path()).into_iter().find(|entry| entry["id"] == item["here"]).ok_or("这个服务已经不在了")?;
             desk::store_secret(&service_secret(&entry).unwrap_or_default(), text(data, "key"))
         }
         "key" => desk::change_key(text(item, "here"), text(data, "key")),
+        "secret" => desk::store_secret(name, data.as_str().ok_or("包里没有它的内容")?),
         "mcp" => mcp::save(name, data.clone(), Layer::Global),
         "skill" => put_folder(&home::dir().join("skills"), name, data),
         "plugin" if name.starts_with('.') || name.contains('/') => Err("名字不对".into()),
@@ -509,9 +542,9 @@ fn put(item: &Value) -> Result<(), String> {
 }
 
 /// 放进来：各几个，没成的为什么
-fn unpack(bundle: &Value) -> Result<Value, String> {
+pub fn unpack(bundle: &Value, source: &str) -> Result<Value, String> {
     let mut counts =
-        HashMap::from(["model", "service", "key", "memory", "mcp", "plugin", "skill", "command", "agent"].map(|kind| (kind, 0)));
+        HashMap::from(["model", "service", "key", "secret", "memory", "mcp", "plugin", "skill", "command", "agent"].map(|kind| (kind, 0)));
     let mut failed: Vec<String> = bundle["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let mut memories = Vec::new();
     // 换密钥要点了名：整包带过来的不动这台的
@@ -519,7 +552,8 @@ fn unpack(bundle: &Value) -> Result<Value, String> {
     for item in items.iter().filter(|item| item["kind"] != "key" || item["picked"] == true) {
         if item["kind"] == "memory" {
             let kind = text(&item["data"], "kind");
-            memories.push((text(item, "text").to_string(), kind, String::new(), "sync".to_string(), item["data"]["pinned"] == true));
+            let project = text(item, "project").to_string();
+            memories.push((text(item, "text").to_string(), kind, project, source.to_string(), item["data"]["pinned"] == true));
             continue;
         }
         match put(item) {
