@@ -172,7 +172,7 @@ EDITH                                  能力
 | `urgency` | 否 | 急缓（[§4.3](#43-急缓urgency)），默认 `queue` |
 | `session` | 否 | 交给哪个会话：会话 id（写开头几位也行，要唯一）、`"focus"`（默认）、`"new"`（在焦点会话的工作目录新开一个；没有焦点——`run --idle` 起的——在大脑的工作目录） |
 | `mode` | 否 | 这一轮的权限模式（同 Friday）：`auto` 删除类、改系统的才问；`plan` 先给计划、照 EDITH 的规则问；`full` 都不问。读敏感的文件、访问本机 / 内网什么模式都问。不写照 EDITH 的规则（[§6.5](#65-approve请求)） |
-| `thinking` | 否 | 思考档位：`off` / `low` / `medium` / `high` / `ultra`（按 high 发）；不写照 `config.json` |
+| `thinking` | 否 | 思考档位：`off` / `low` / `medium` / `high` / `xhigh` / `max`（后两样只有 Claude 自己的接口分得出，别的按 high 发；`ultra` 也按 high）；不写照 `config.json` |
 | `engine` | 否 | 用哪个模型：`config.json` 的 `engines` 里的 id（[EDITH.md](EDITH.md#模型)）；不写用会话上选过的，没选过用默认的（`kind` 是 `user`、没给 `toolRounds` 时这段会话就定在它上面） |
 | `team` | 否 | 工作方式：`workflow`（工作流；Friday 的 `ultra` 也认）或 `default`（原来的，需要时派子智能体）；不写照 `edith --workflow`，没有就是原来的（[EDITH.md](EDITH.md#子智能体与工作流)） |
 | `toolRounds` | 否 | 这一轮主智能体最多连着调几轮工具（1–10，别的值不认）：到了就不带工具再请求一次、交付已有的结果（同 Friday 助手设置「每次最多调用工具几轮」，edith-friday 的助手会话用）；派的子智能体不受它管。不写照 EDITH 自己的上限 |

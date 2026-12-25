@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use common::{edith, fake, fake_model, python, scratch, text};
+use common::{command, edith, fake, fake_model, python, scratch, text};
 use serde_json::{Value, json};
 
 #[test]
@@ -43,6 +43,40 @@ fn switches_to_responses_when_the_model_asks() {
     assert!(at("reasoning") < at("function_call") && at("function_call") < at("function_call_output"));
     assert_eq!(input[at("reasoning")]["encrypted_content"], "密文");
     assert_eq!(input[at("function_call")]["call_id"], "call_r");
+}
+
+/// Claude 自己的接口：地址里带 /anthropic 的就走；不认的可选项去掉再发，思考连签名原样带回去
+#[test]
+fn speaks_to_claude_its_own_way() {
+    let (work, home) = scratch("claude");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let output = command(&home, model.port, &work, &["-v", "Claude 测试：写个文件"])
+        .env("EDITH_BASE_URL", format!("http://127.0.0.1:{}/anthropic", model.port))
+        .env("EDITH_MODEL", "claude-opus-5-6")
+        .env("EDITH_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert!(output.status.success() && text(&output).contains("做完了：走的 Messages"), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(work.join("claude.txt")).unwrap(), "你好 Claude\n");
+    let lines = |path: &Path| -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let heads = lines(&home.join("requests.jsonl.heads"));
+    assert!(heads[0]["x-api-key"] == "test-key" && heads[0]["anthropic-version"].is_string());
+    assert!(
+        heads[0]["anthropic-beta"].as_str().unwrap().contains("fallback")
+            && !heads[1]["anthropic-beta"].as_str().unwrap().contains("fallback")
+    );
+    let requests: Vec<Value> = lines(&log).into_iter().filter(|request| request["max_tokens"].is_number()).collect();
+    assert_eq!(requests.len(), 3);
+    let last = &requests[2];
+    assert!(
+        last["system"][0]["cache_control"].is_object() && last.get("temperature").is_none() && last["tools"][0]["input_schema"].is_object()
+    );
+    let turns = last["messages"].as_array().unwrap();
+    assert_eq!(turns[1]["content"][0], json!({ "type": "thinking", "thinking": "先想一想", "signature": "签名" }));
+    assert_eq!((&turns[1]["content"][1]["id"], &turns[2]["content"][0]["tool_use_id"]), (&json!("toolu_1"), &json!("toolu_1")));
 }
 
 #[test]

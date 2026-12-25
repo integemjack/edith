@@ -10,6 +10,7 @@ use friday_core::engine_loop::{self, Loop, Settings};
 use friday_core::gate::Outcome as Went;
 use friday_core::prompts::{self, Platform};
 use friday_core::quota::{self, Limit};
+use friday_core::wire::Wire;
 use friday_core::{chat_request, tool_aliases};
 use serde_json::{Map, Value, json};
 
@@ -131,7 +132,7 @@ pub fn set_default_workflow(on: bool) {
 }
 
 /// 认得的思考档位
-pub const THINKING: [&str; 5] = ["off", "low", "medium", "high", "ultra"];
+pub const THINKING: [&str; 7] = ["off", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 impl Prefs {
     pub fn from_params(params: &Value) -> Prefs {
@@ -617,15 +618,14 @@ fn refuse_images(brain: &mut Loop, model: &Model) {
     brain.drop_images(None);
 }
 
-/// 请求体里真发出去的图各多大（inline_images 读成了 base64 的；chat 的 image_url、Responses 的 input_image）
+/// 请求体（还没换成别的接口的写法）里真发出去的图各多大（inline_images 读成了 base64 的）
 fn image_sizes(body: &Value) -> Vec<u64> {
-    ["messages", "input"]
-        .iter()
-        .flat_map(|key| body[*key].as_array().into_iter().flatten())
+    let messages = body["messages"].as_array().into_iter().flatten();
+    messages
         .filter_map(|message| message["content"].as_array())
         .flatten()
-        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
-        .map(|part| part["image_url"]["url"].as_str().or(part["image_url"].as_str()).map_or(0, |url| url.len() as u64))
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().map_or(0, |url| url.len() as u64))
         .collect()
 }
 
@@ -796,13 +796,11 @@ fn request(
         Err(message) => return Request::Failed(message),
     };
     let engine_id = model.engine_id();
-    // OpenAI 专有的接口：模型的报错点名要它才换（chat_request::refused 记下，见下面）
-    let responses = chat_request::uses_responses(&engine_id);
-    let url = format!("{base}/{}", if responses { "responses" } else { "chat/completions" });
+    // 用哪种接口：看地址；OpenAI 专有的那种，模型的报错点名要它才换（refused 记下，见下面）
+    let wire = Wire::of(&base, &engine_id);
     let mut body = inline_images(brain.body(include_tools, None, false), sees(model), crate::pictures::Room::of(&engine_id));
-    if responses {
-        body = friday_core::responses::body(body, &engine_id);
-    }
+    let images = image_sizes(&body);
+    body = wire.body(body, &engine_id, context.prefs.thinking.as_deref() != Some("off"));
     if let Some(body) = body.as_object_mut() {
         body.extend(extra);
     }
@@ -816,7 +814,7 @@ fn request(
     // 停下了：调用方会看到
     let Some(lane) = crate::gate::enter(model, context, cancel, on) else { return Request::Retry };
     let started = now_ms();
-    let outcome = http::post_sse(&url, &api_key, &body, &mut headers, None, stop, |data| {
+    let outcome = http::post_sse(&wire.url(&base), wire.headers(&base, &api_key, &body), &body, &mut headers, None, stop, |data| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -847,7 +845,7 @@ fn request(
             stream_error = Some(error);
             return false;
         }
-        // Responses 接口没有 [DONE]，结束事件就是
+        // Responses、Messages 接口没有 [DONE]，结束事件就是
         finished = feed.done;
         !feed.looped && !feed.done
     });
@@ -918,13 +916,7 @@ fn request(
                 let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
                 note_usage(model, context, recovered);
             }
-            Request::Done {
-                pass: engine_loop::pass_from(object),
-                started,
-                finished: now_ms(),
-                first,
-                images: !image_sizes(&body).is_empty(),
-            }
+            Request::Done { pass: engine_loop::pass_from(object), started, finished: now_ms(), first, images: !images.is_empty() }
         }
         Err(Failure::Network(message)) if first.is_none() => retry(message, chat_request::retry_delay(attempt, None), on),
         Err(failure @ Failure::Network(_)) => Request::Failed(failure.message()),
@@ -935,7 +927,7 @@ fn request(
             }
             // 改了什么记在引擎上，重发时请求体、地址按记下的拼
             if attempt < MAX_ATTEMPTS
-                && let Some(fixed) = chat_request::refused(status_code, &reply, &body, &engine_id)
+                && let Some(fixed) = wire.refused(status_code, &reply, &body, &engine_id)
             {
                 if fixed["vision"] == json!(false) {
                     refuse_images(brain, model);
@@ -952,7 +944,6 @@ fn request(
                 return Request::Retry;
             }
             if attempt < MAX_ATTEMPTS {
-                let images = image_sizes(&body);
                 let size = if images.is_empty() { 0 } else { body.to_string().len() as u64 };
                 if let Some(note) = crate::pictures::refused(&engine_id, status, &reply, &images, size) {
                     on(Event::Notice(note));
@@ -1087,7 +1078,9 @@ fn tune(settings: &mut Settings, model: &Model, context: &Context) {
         settings.enable_thinking = level != "off";
         settings.reasoning_effort = match level {
             "low" | "medium" | "high" => Some(level.to_string()),
-            "ultra" => Some("high".into()),
+            // 更高的两档只有 Claude 自己的接口认
+            "xhigh" | "max" if friday_core::claude::speaks(&model.base_url) => Some(level.to_string()),
+            "xhigh" | "max" | "ultra" => Some("high".into()),
             _ => None,
         };
     }

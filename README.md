@@ -31,6 +31,7 @@ edith run                             # 一直开着，只听能力的
 
 模型：`~/.edith/config.json` 写 `{"baseURL": "https://…/v1", "apiKey": "…", "model": "…"}`，或设环境变量
 `EDITH_BASE_URL` / `EDITH_API_KEY` / `EDITH_MODEL`（任何 OpenAI 兼容的接口，本机的 llama-server、Ollama 也行）。
+Claude 用它自己的 Messages 接口：`baseURL` 写 `https://api.anthropic.com/v1`；别家照它做的（地址里带 `/anthropic` 的）也一样认。
 
 ## 目录
 

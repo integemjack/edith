@@ -70,7 +70,9 @@ fn reason(status: u16, said: &str) -> &'static str {
     let said = said.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|word| said.contains(word));
     let unknown = (any(&["model"]) && any(&["not exist", "not found", "unknown", "invalid model", "not a valid", "no such"]))
-        || (any(&["模型"]) && any(&["不存在", "未找到", "找不到"]));
+        || (any(&["模型"]) && any(&["不存在", "未找到", "找不到"]))
+        // Claude 的 404 只回一个名字
+        || said.starts_with("model: ");
     match status {
         400 | 403 | 404 | 422 if unknown => "没有这个模型：名字写错了，或者这个密钥用不了它",
         401 => "密钥不对或失效了，换一个再试",
@@ -112,11 +114,11 @@ enum Got {
 }
 
 /// POST 一个 JSON、按 SSE 读回来：每个 `data:` 负载交给 on_data（返回 false 就不读了）；读到 [DONE] 返回 Ok(true)，流自己结束 Ok(false)
-/// headers：收到的响应头（名字小写；成功、出错都填，记限流余量、算额度几时恢复用）。
+/// auth：认证的头（wire::Wire::headers）；headers：收到的响应头（名字小写；成功、出错都填，记限流余量、算额度几时恢复用）。
 /// stop：不要了（用户点了停止），当流自己结束——服务一个字都没回的时候也马上停，不干等它回话；连接留给读的那个线程，来了下一块就断开
 pub fn post_sse(
     url: &str,
-    api_key: &str,
+    auth: Vec<(&'static str, String)>,
     body: &Value,
     headers: &mut Vec<(String, String)>,
     timeout: Option<Duration>,
@@ -124,9 +126,9 @@ pub fn post_sse(
     mut on_data: impl FnMut(&str) -> bool,
 ) -> Result<bool, Failure> {
     let (give, take) = std::sync::mpsc::sync_channel::<Got>(64);
-    let (url, api_key, body) = (url.to_string(), api_key.to_string(), body.to_string());
+    let (url, body) = (url.to_string(), body.to_string());
     std::thread::spawn(move || {
-        let end = read_sse(&url, &api_key, body, timeout, &give);
+        let end = read_sse(&url, auth, body, timeout, &give);
         let _ = give.send(Got::End(end));
     });
     loop {
@@ -145,13 +147,19 @@ pub fn post_sse(
     }
 }
 
-fn read_sse(url: &str, api_key: &str, body: String, timeout: Option<Duration>, give: &SyncSender<Got>) -> Result<bool, Failure> {
+fn read_sse(
+    url: &str,
+    auth: Vec<(&'static str, String)>,
+    body: String,
+    timeout: Option<Duration>,
+    give: &SyncSender<Got>,
+) -> Result<bool, Failure> {
     let mut request = agent().post(url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
     if timeout.is_some() {
         request = request.config().timeout_global(timeout).build();
     }
-    if !api_key.is_empty() && api_key != "none" {
-        request = request.header("Authorization", format!("Bearer {api_key}"));
+    for (name, value) in auth {
+        request = request.header(name, value);
     }
     let mut response = request.send(body).map_err(|error| Failure::Network(network(url, &error.to_string())))?;
     let status = response.status().as_u16();
@@ -208,13 +216,14 @@ mod tests {
         // 同样是 404：模型没有、地址不对说得不一样；网页只取标题
         assert!(status(404, r#"{"error":{"message":"The model `x` does not exist"}}"#).starts_with("没有这个模型"));
         assert!(status(400, r#"{"error":{"code":"1211","message":"模型不存在，请检查模型代码。"}}"#).starts_with("没有这个模型"));
+        assert!(status(404, r#"{"error":{"type":"not_found_error","message":"model: claude-x"}}"#).starts_with("没有这个模型"));
         let page = status(404, "<html>\r\n<head><title>404 Not Found</title></head><body>…</body></html>");
         assert!(page.starts_with("接口地址不对") && page.ends_with("（HTTP 404：404 Not Found）"), "{page}");
         assert_eq!(status(500, ""), "服务那边出错了，过一会儿再试（HTTP 500）");
         assert!(status(400, r#"{"detail":"bad  input"}"#).ends_with("（HTTP 400：bad input）"));
         // 真的连一下没人听的端口、没有的名字
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), "", &Value::Null, &mut Vec::new(), None, || false, |_| true)
+        let gone = post_sse(&format!("http://127.0.0.1:{port}/v1"), Vec::new(), &Value::Null, &mut Vec::new(), None, || false, |_| true)
             .unwrap_err()
             .message();
         assert!(gone.contains("那边没在跑"), "{gone}");
@@ -227,7 +236,7 @@ mod tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", server.local_addr().unwrap());
         let begun = std::time::Instant::now();
-        let done = post_sse(&url, "", &Value::Null, &mut Vec::new(), None, || begun.elapsed().as_millis() > 300, |_| true);
+        let done = post_sse(&url, Vec::new(), &Value::Null, &mut Vec::new(), None, || begun.elapsed().as_millis() > 300, |_| true);
         assert!(!done.unwrap() && begun.elapsed().as_secs() < 3);
     }
 
@@ -252,7 +261,7 @@ mod tests {
             let mut got = Vec::new();
             let done = post_sse(
                 &format!("http://127.0.0.1:{port}/v1"),
-                "",
+                Vec::new(),
                 &Value::Null,
                 &mut Vec::new(),
                 None,

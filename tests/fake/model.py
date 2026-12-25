@@ -97,6 +97,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(body, ensure_ascii=False) + "\n")
+        if self.path.endswith("/anthropic/v1/messages"):
+            return self.claude_api(body)
         if self.path.endswith("/responses"):
             return self.responses_api(body)
         messages = body["messages"]
@@ -349,6 +351,40 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
 
+
+    def claude_api(self, body):
+        """Claude 的 Messages 接口：头一次说不认 fallbacks，再来就先想一想、写文件（思考带签名），有工具结果了就交付"""
+        with open(LOG + ".heads", "a") as heads:
+            heads.write(json.dumps({name.lower(): value for name, value in self.headers.items()}) + "\n")
+        if "fallbacks" in body:
+            said = "Unexpected value(s) `server-side-fallback-2026-07-01` for the `anthropic-beta` header."
+            payload = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": said}}).encode()
+            self.send_response(400); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+            return
+        blocks = [block for message in body["messages"] for block in message["content"]]
+        if any(block["type"] == "tool_result" for block in blocks):
+            steps, reason = [({"type": "text", "text": ""}, [{"type": "text_delta", "text": "做完了：走的 Messages"}])], "end_turn"
+        else:
+            args = json.dumps({"path": "claude.txt", "content": "你好 Claude\n"}, ensure_ascii=False)
+            steps, reason = [
+                ({"type": "thinking", "thinking": "", "signature": ""},
+                 [{"type": "thinking_delta", "thinking": "先想一想"}, {"type": "signature_delta", "signature": "签名"}]),
+                ({"type": "tool_use", "id": "toolu_1", "name": "write_file", "input": {}},
+                 [{"type": "input_json_delta", "partial_json": args[:10]}, {"type": "input_json_delta", "partial_json": args[10:]}]),
+            ], "tool_use"
+        events = [{"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 1000}}}]
+        for index, (block, deltas) in enumerate(steps):
+            events.append({"type": "content_block_start", "index": index, "content_block": block})
+            events += [{"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas]
+            events.append({"type": "content_block_stop", "index": index})
+        events += [{"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 30}}, {"type": "message_stop"}]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in events:
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
+            self.wfile.flush()
 
     def responses_api(self, body):
         """Responses 接口：先调一次写文件（带思考和加密思考），有工具结果了就交付；用量在结束事件里，没有 [DONE]"""

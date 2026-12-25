@@ -7,6 +7,7 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use friday_core::wire::Wire;
 use friday_core::{model_news, model_traits};
 use serde_json::{Map, Value, json};
 
@@ -61,6 +62,9 @@ pub fn models(details: bool) -> Value {
                 Some(efforts) => {
                     let efforts: Vec<String> = efforts.iter().filter_map(Value::as_str).map(str::to_string).collect();
                     friday_core::engines::effort_thinking_levels(&efforts)
+                }
+                None if friday_core::claude::speaks(&engine.base_url) && engine.thinking.as_deref().is_none_or(|how| how == "effort") => {
+                    friday_core::claude::levels(&engine.model)
                 }
                 None => {
                     let inferred = friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking);
@@ -177,9 +181,9 @@ fn turned_off(config: &Value) -> Vec<Value> {
     .collect()
 }
 
-/// 接口地址：去掉两头的空白、末尾的 / 和多贴的 /chat/completions
+/// 接口地址：去掉两头的空白、末尾的 / 和多贴的 /chat/completions、/messages
 fn endpoint(text: &str) -> Result<String, String> {
-    let url = text.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches('/');
+    let url = text.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/messages").trim_end_matches('/');
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     if rest.is_none_or(|rest| rest.is_empty() || rest.contains(char::is_whitespace)) {
         return Err("接口地址要以 http:// 或 https:// 开头，如 https://api.deepseek.com/v1".into());
@@ -885,10 +889,11 @@ pub fn offered_models(params: &Value) -> Result<Vec<String>, String> {
 
 /// GET /models 回的那一串
 pub fn list_models(url: &str, key: &str) -> Result<Vec<Value>, String> {
+    let wire = Wire::of(url, "");
     let mut request =
-        crate::http::agent().get(format!("{url}/models")).config().timeout_global(Some(std::time::Duration::from_secs(20))).build();
-    if !key.is_empty() && key != "none" {
-        request = request.header("Authorization", format!("Bearer {key}"));
+        crate::http::agent().get(wire.models_url(url)).config().timeout_global(Some(std::time::Duration::from_secs(20))).build();
+    for (name, value) in wire.headers(url, key, &Value::Null) {
+        request = request.header(name, value);
     }
     let mut response = request.call().map_err(|error| crate::http::network(url, &error.to_string()))?;
     let status = response.status().as_u16();

@@ -11,10 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use friday_core::chat_request;
 use friday_core::chat_stream::{Parser, StreamError};
 use friday_core::engine_loop::{self, Loop, Settings};
 use friday_core::quota::{self, Limit};
-use friday_core::{chat_request, responses};
+use friday_core::wire::Wire;
 use serde_json::{Value, json};
 
 use crate::home::{self, Model};
@@ -208,18 +209,14 @@ fn ask(model: &Model, prompt: &str, image: Option<&str>) -> Result<String, Asked
         if left.is_zero() {
             break;
         }
-        let use_responses = chat_request::uses_responses(&engine_id);
-        let mut body = brain.body(false, None, false);
-        if use_responses {
-            body = responses::body(body, &engine_id);
-        }
-        let url = format!("{}/{}", model.base_url.trim_end_matches('/'), if use_responses { "responses" } else { "chat/completions" });
+        let wire = Wire::of(&model.base_url, &engine_id);
+        let body = wire.body(brain.body(false, None, false), &engine_id, false);
         let mut parser = Parser::for_engine(false, true, &engine_id);
         let mut failed: Option<String> = None;
         let mut headers = Vec::new();
         let outcome = http::post_sse(
-            &url,
-            &model.api_key,
+            &wire.url(&model.base_url),
+            wire.headers(&model.base_url, &model.api_key, &body),
             &body,
             &mut headers,
             Some(left),
@@ -249,7 +246,7 @@ fn ask(model: &Model, prompt: &str, image: Option<&str>) -> Result<String, Asked
             }
             Err(Failure::Network(message)) => return Err(Asked::Other(message)),
             Err(Failure::Status { status, body: reply, retry_after }) => {
-                if let Some(fixed) = chat_request::refused(i64::from(status), &reply, &body, &engine_id) {
+                if let Some(fixed) = wire.refused(i64::from(status), &reply, &body, &engine_id) {
                     if fixed["vision"] == json!(false) {
                         return Err(Asked::Refused(format!(
                             "接口不收图片（HTTP {status}：{}）",
