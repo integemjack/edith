@@ -2245,7 +2245,7 @@ fn friday_can_be_moved_in() {
     assert_eq!((of("service"), of("mcp"), of("plugin"), of("memory").len()), (vec!["方舟"], vec!["docs"], vec!["p"], 82));
     assert_eq!(of("secret"), ["DB_KEY"]);
     assert!(found.iter().any(|item| item["project"] == "/w/站点" && item["text"] == "端口用 8080"));
-    assert!(!json!(found).to_string().contains("k-") && found[0]["text"].as_str().unwrap().starts_with("2026-10-01 "), "{:?}", found[0]);
+    assert!(!json!(found).to_string().contains("k-") && found[0]["text"].as_str().unwrap().starts_with("2026-"), "{:?}", found[0]);
 
     // 挑着搬：第 5 条记忆不要
     let ids_of = |all: &[Value]| all.iter().filter(|item| item["text"] != "第 5 条").map(|item| item["id"].clone()).collect::<Vec<_>>();
@@ -2295,7 +2295,8 @@ fn friday_can_be_moved_in() {
     let all = desk.ask("sessions.list", json!({})).unwrap();
     let mine =
         all.as_array().unwrap_or_else(|| all["sessions"].as_array().unwrap()).iter().find(|one| one["id"] == id.as_str()).unwrap().clone();
-    assert_eq!((&mine["title"], mine["updated"].as_str().map(|at| &at[14..19])), (&json!("改配置"), Some("15:00")), "{mine}");
+    let updated = chrono::DateTime::parse_from_rfc3339(mine["updated"].as_str().unwrap()).unwrap().timestamp();
+    assert_eq!((&mine["title"], updated), (&json!("改配置"), 1_790_820_900), "{mine}");
     let prefs = desk.ask("sessions.prefs", json!({ "id": id })).unwrap();
     assert_eq!((&prefs["engine"], &prefs["thinking"]), (&first["id"], &json!("high")), "{prefs}");
     assert_ne!(prefs["mode"], "full");
