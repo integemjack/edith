@@ -96,14 +96,26 @@ fn store(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 工具的参数里写的 `${secret:名字}` 换成值；库里没有的原样留着
+/// 只给查花费、查套餐用的（组织的管理员密钥、控制台的登录）：智能体写它的名字也换不出来
+pub fn apart(name: &str) -> bool {
+    name.contains("_ADMIN_KEY") || name.contains("CONSOLE_TOKEN")
+}
+
+/// 工具的参数里写的 `${secret:名字}` 换成值；库里没有的、只给查花费用的原样留着
 pub fn fill(arguments: &Map<String, Value>) -> Map<String, Value> {
-    let given = Value::Object(arguments.clone());
-    if !given.to_string().contains("${secret:") {
-        return arguments.clone();
-    }
-    match vault().substitute_json(given) {
-        Value::Object(filled) => filled,
+    let given = Value::Object(arguments.clone()).to_string();
+    if given.contains("${secret:") { fill_from(&vault(), arguments, given) } else { arguments.clone() }
+}
+
+fn fill_from(vault: &Vault, arguments: &Map<String, Value>, mut given: String) -> Map<String, Value> {
+    // 换之前先写成别的样子，换完再写回来
+    let apart: Vec<_> =
+        vault.names().into_iter().filter(|name| apart(name)).map(|name| (reference(&name), format!("${{apart:{name}}}"))).collect();
+    apart.iter().for_each(|(real, aside)| given = given.replace(real, aside));
+    let filled = serde_json::from_str(&given).map(|given| vault.substitute_json(given).to_string());
+    let back = filled.map(|filled| apart.iter().fold(filled, |text, (real, aside)| text.replace(aside, real)));
+    match back.and_then(|text| serde_json::from_str(&text)) {
+        Ok(Value::Object(filled)) => filled,
         _ => arguments.clone(),
     }
 }
@@ -120,6 +132,9 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     let name = text("name").to_uppercase();
     if !is_valid_name(&name) {
         return done(false, "name 要是大写字母、数字、下划线，如 DASHSCOPE_API_KEY。".into());
+    }
+    if apart(&name) {
+        return done(false, format!("{name} 只给设置里查花费、查套餐用，智能体用不了。换不需要它的做法。"));
     }
     let how = usage(&name);
     let had = || done(true, format!("密钥 {name} 已经有了，不用再要。{how}"));
@@ -261,6 +276,24 @@ mod tests {
         let providers =
             json!({ "entries": [{ "title": "百炼", "options": { "apiKeySecret": "K" } }, { "title": "豆包", "options": { "key": "K" } }] });
         assert_eq!(users("K", &config, &servers, &providers), ["百炼", "豆包", "gh", "old"]);
+    }
+
+    /// 普通的换成值，管理员密钥、控制台的登录原样留着
+    #[test]
+    fn the_admin_key_is_not_for_agents() {
+        let dir = std::env::temp_dir().join(format!("edith-secrets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::load(&dir);
+        for (name, value) in
+            [("ANTHROPIC_ADMIN_KEY", "admin-value"), ("DASHSCOPE_CONSOLE_TOKEN", "console-value"), ("K", "plain \"value\"")]
+        {
+            vault.set(name, value);
+        }
+        let given = json!({ "command": "echo ${secret:ANTHROPIC_ADMIN_KEY} ${secret:DASHSCOPE_CONSOLE_TOKEN} ${secret:K}", "deep": [{ "x": "${secret:K}" }] });
+        let filled = Value::Object(fill_from(&vault, given.as_object().unwrap(), given.to_string()));
+        let wanted = "echo ${secret:ANTHROPIC_ADMIN_KEY} ${secret:DASHSCOPE_CONSOLE_TOKEN} plain \"value\"";
+        assert_eq!(filled, json!({ "command": wanted, "deep": [{ "x": "plain \"value\"" }] }));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

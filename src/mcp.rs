@@ -385,7 +385,7 @@ fn expand(text: &str) -> String {
         .replace_all(text, |captures: &regex::Captures| {
             let name = &captures[2];
             let found = if captures.get(1).is_some() {
-                crate::home::secret(name).or_else(|| crate::secrets::value(name))
+                crate::home::secret(name).or_else(|| crate::secrets::value(name)).filter(|_| !crate::secrets::apart(name))
             } else {
                 std::env::var(name).ok()
             };
