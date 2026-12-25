@@ -2723,8 +2723,11 @@ fn workflow_steps_not_started_yet_can_be_stopped() {
         if !desk.events.iter().any(is_it) {
             desk.until("说第二步停了", is_it);
         }
-        assert!(since.elapsed() < Duration::from_millis(1500), "停得太慢：{:?}", since.elapsed());
-        if !whole {
+        if whole {
+            // 在跑的那步是停掉的，不是等它自己跑完
+            assert!(desk.events.iter().any(|event| event.to_string().contains("用户停下了")), "{:#?}", desk.events);
+        } else {
+            assert!(since.elapsed() < Duration::from_millis(1500), "停得太慢：{:?}", since.elapsed());
             // 第一步照做，做完照样交回验收
             let last = desk.until("验收完", |message| message["params"]["type"] == "done" && message["params"]["session"] == id);
             assert!(last["params"]["data"]["answer"].as_str().unwrap().contains("验收通过"), "{last}");
