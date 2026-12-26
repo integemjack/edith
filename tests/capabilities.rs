@@ -2242,7 +2242,7 @@ fn friday_can_be_moved_in() {
     // 归 edith-friday 搬的（定时任务、助手……）在哪：助手的在旁边单独一处，没有就在数据目录里
     let mut places = || desk.ask("import.list", json!({ "quiet": true })).unwrap()["friday"].clone();
     assert_eq!(places(), json!({ "data": friday, "assistant": friday.join("Assistant") }));
-    let beside = home.join("Friday-Assistant/Assistant");
+    let beside = home.join("Friday-Assistant").join("Assistant");
     std::fs::create_dir_all(&beside).unwrap();
     assert_eq!(places()["assistant"], json!(beside));
     let found = list(&mut desk);
