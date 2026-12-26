@@ -69,6 +69,8 @@ fn installs_checks_and_resolves_tools() {
     let program = home.join("tools").join("fake-tool").join(if cfg!(windows) { "fake-tool.exe" } else { "fake-tool" });
     let version = Command::new(&program).arg("--version").output().unwrap();
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("edith "), "装上的程序跑不起来");
+    // 目录里正好有个同名的，也还是命令
+    std::fs::create_dir_all(work.join("tools")).unwrap();
     let listed = with_index(&home, model.port, &work, &index, &["tools"]);
     assert!(String::from_utf8_lossy(&listed.stdout).contains("fake-tool  装了 v9.9.9"), "{}", text(&listed));
     // 更新：没新的、没装过的什么也不做；有新的才下

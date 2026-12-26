@@ -280,10 +280,26 @@ fn main() {
         Err(message) => return exit_on(Err(message)),
     };
     let command = options.words.first().cloned().unwrap_or_default();
-    // edith run <目录>、edith attach <目录> […]、edith <目录>：明说的工作目录
+    let starts_brain = !matches!(
+        command.as_str(),
+        "sessions"
+            | "instances"
+            | "capabilities"
+            | "caps"
+            | "attach"
+            | "tools"
+            | "friday"
+            | "mcp"
+            | "trust"
+            | "worktree"
+            | "worktrees"
+            | "skills"
+    );
+    // edith run <目录>、edith attach <目录> […]、edith <目录>：明说的工作目录（和命令同名的写成 ./friday）
     let directory_argument = match command.as_str() {
         "run" | "attach" => options.words.get(1).filter(|word| std::path::Path::new(word).is_dir()).cloned(),
-        _ if options.words.len() == 1 && std::path::Path::new(&command).is_dir() => Some(command.clone()),
+        "agents" => None,
+        _ if starts_brain && options.words.len() == 1 && std::path::Path::new(&command).is_dir() => Some(command.clone()),
         _ => None,
     };
     if let Some(directory) = directory_argument {
@@ -303,21 +319,6 @@ fn main() {
     // attach --stdio 明说了目录也往上找（同 edith-friday）：给的是子目录时接的还是 Friday 用的那个大脑，不另起一个
     let mut workspace = if options.explicit && !options.stdio { options.cwd.clone() } else { home::find_workspace(&options.cwd) };
     // --worktree：开一个 git worktree 去那里干（干活、聊天、run 才开）
-    let starts_brain = !matches!(
-        command.as_str(),
-        "sessions"
-            | "instances"
-            | "capabilities"
-            | "caps"
-            | "attach"
-            | "tools"
-            | "friday"
-            | "mcp"
-            | "trust"
-            | "worktree"
-            | "worktrees"
-            | "skills"
-    );
     if starts_brain && options.worktree {
         match worktree::create(&workspace) {
             Ok(tree) => {
