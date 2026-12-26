@@ -830,31 +830,20 @@ fn sessions_fork_truncate_and_copy() {
     assert!(edith(&home, model.port, &work, &["-c", "第二句"]).status.success());
     let session = common::read_sessions(&home, &work)[0]["id"].as_str().unwrap().to_string();
     let branch = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e6f";
-    configure_cap(
-        &home,
-        json!([
-            // 前两条另存一份；整段藏起来存一份（分出去的另一支）
-            { "delay": 0.3, "send": request(1, "sessions.fork", json!({ "id": session, "keep": 2 })) },
-            { "delay": 0.1, "send": request(2, "sessions.fork", json!({ "id": session, "newID": branch, "hidden": true })) },
-            // 截到前两条，再换回整段
-            { "delay": 0.1, "send": request(3, "sessions.truncate", json!({ "id": session, "keep": 2 })) },
-            { "delay": 0.1, "send": request(4, "sessions.list", json!({})) },
-            { "delay": 0.1, "send": request(5, "sessions.copy", json!({ "id": session, "from": branch })) },
-            // 用过的 id 不能再用
-            { "delay": 0.1, "send": request(6, "sessions.fork", json!({ "id": session, "newID": branch })) },
-        ]),
-        "done",
-    );
-    let _edith = run(&home, model.port, &work);
-    assert!(wait_until(30, || response(&received(&home), 6).is_some()), "{:?}", received(&home));
-    let messages = received(&home);
-    let fork = response(&messages, 1).unwrap()["result"]["id"].as_str().unwrap().to_string();
-    assert_eq!(response(&messages, 2).unwrap()["result"]["owner"], "#branch");
-    // 藏起来的那份不在列表里
-    let listed: Vec<&str> =
-        response(&messages, 4).unwrap()["result"].as_array().unwrap().iter().filter_map(|item| item["id"].as_str()).collect();
+    // 一样样来，等它回了再说下一样
+    let mut desk = Desk::attach(&home, model.port, &work);
+    // 前两条另存一份；整段藏起来存一份（分出去的另一支）
+    let fork = desk.ask("sessions.fork", json!({ "id": session, "keep": 2 })).unwrap()["id"].as_str().unwrap().to_string();
+    let hidden = desk.ask("sessions.fork", json!({ "id": session, "newID": branch, "hidden": true })).unwrap();
+    assert_eq!(hidden["owner"], "#branch");
+    // 截到前两条，再换回整段；藏起来的那份不在列表里
+    desk.ask("sessions.truncate", json!({ "id": session, "keep": 2 })).unwrap();
+    let listed = desk.ask("sessions.list", json!({})).unwrap();
+    let listed: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|item| item["id"].as_str()).collect();
     assert!(listed.contains(&fork.as_str()) && !listed.contains(&branch), "{listed:?}");
-    assert!(response(&messages, 6).unwrap().get("error").is_some());
+    desk.ask("sessions.copy", json!({ "id": session, "from": branch })).unwrap();
+    // 用过的 id 不能再用
+    desk.ask("sessions.fork", json!({ "id": session, "newID": branch })).unwrap_err();
     let sessions = common::read_sessions(&home, &work);
     let history = |id: &str| sessions.iter().find(|item| item["id"] == id).unwrap()["history"].as_array().unwrap().len();
     // 两轮的全部（截短后又换回来了）
