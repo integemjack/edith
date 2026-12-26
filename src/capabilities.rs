@@ -596,9 +596,11 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         listed: Mutex::new(HashMap::new()),
     });
     let current: Arc<Mutex<Weak<Capability>>> = Arc::new(Mutex::new(Arc::downgrade(&shell)));
+    // 回了话紧跟着就来的请求等登记完再办（initialize 里的 early）；没登记成，这头跟着没了，那边也不再等
+    let (registered, met) = mpsc::channel::<()>();
     {
         let current = current.clone();
-        std::thread::spawn(move || read_loop(reader, current));
+        std::thread::spawn(move || read_loop(reader, current, met));
     }
     let model = crate::home::Model::load().map(|model| model.model).unwrap_or_default();
     let params = json!({
@@ -613,6 +615,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         "name": authority.name.clone().unwrap_or_default(),
         "focus": mind::focus(),
         "grant": authority.grant.to_json(),
+        "early": true,
     });
     let reply = match shell.request("initialize", params, HANDSHAKE_TIMEOUT, None) {
         Ok(reply) => reply,
@@ -678,6 +681,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
     CAPABILITIES.write().unwrap().insert(name.to_string(), capability.clone());
     drop(naming);
     capability.notify("initialized", json!({}));
+    drop(registered);
     crate::instance::refresh();
     log_line(
         name,
@@ -696,7 +700,7 @@ fn error_text(error: &Value) -> String {
 }
 
 /// 读它的标准输出：一行一条
-fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>) {
+fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>, met: mpsc::Receiver<()>) {
     for line in BufReader::new(reader).lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -716,6 +720,10 @@ fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>
                 let sender = id.as_u64().and_then(|id| capability.pending.lock().unwrap().remove(&id));
                 if let Some(sender) = sender {
                     let _ = sender.send(outcome.cloned().map_err(Clone::clone));
+                    if !capability.ready {
+                        drop(capability);
+                        let _ = met.recv();
+                    }
                 }
             }
             Message::Request { id, method, params } => {

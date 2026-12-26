@@ -929,8 +929,14 @@ impl Desk {
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
         let mut answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
         answer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        desk.write(json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer }));
+        // 不等 initialized，紧跟着就问（early）
+        assert_eq!(hello["params"]["early"], true);
+        let answer = json!({ "jsonrpc": "2.0", "id": hello["id"], "result": answer });
+        write!(desk.writer, "{answer}\n{}\n", request(1, "modes.default", json!({}))).unwrap();
+        desk.writer.flush().unwrap();
         desk.until("握完手", |message| message["method"] == "initialized");
+        let early = desk.until("回紧跟着问的", |message| message["id"] == 1 && message.get("method").is_none());
+        assert!(early["result"]["mode"].is_string(), "{early}");
         desk
     }
 
