@@ -2725,7 +2725,7 @@ fn workflow_steps_not_started_yet_can_be_stopped() {
         }
         if whole {
             // 在跑的那步是停掉的，不是等它自己跑完
-            assert!(desk.events.iter().any(|event| event.to_string().contains("用户停下了")), "{:#?}", desk.events);
+            assert!(desk.events.iter().any(|event| event.to_string().contains("被停掉了")), "{:#?}", desk.events);
         } else {
             assert!(since.elapsed() < Duration::from_millis(1500), "停得太慢：{:?}", since.elapsed());
             // 第一步照做，做完照样交回验收
