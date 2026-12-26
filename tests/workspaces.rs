@@ -212,7 +212,7 @@ impl Bridge {
         let output = child.stdout.take().unwrap();
         let (sender, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for line in std::io::BufReader::new(output).lines().map_while(Result::ok) {
+            for line in std::io::BufReader::new(output).lines().map_while(Result::ok).filter(|line| !line.is_empty()) {
                 let _ = sender.send(serde_json::from_str(&line).expect("不是 JSON 的一行"));
             }
         });
@@ -325,6 +325,42 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
     third.shake();
     assert_eq!(registry(&home)[0]["pid"], pid);
     third.close();
+}
+
+/// 界面说要看另一个目录：同一条连接换接那里的大脑，前面说的先送到，原来那个不受影响
+#[test]
+fn stdio_moves_to_another_directory() {
+    let (work, home) = scratch("stdio-moves");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let _brains = Brains(home.clone());
+    let there = work.join("那 边");
+    for dir in [&work, &there] {
+        std::fs::create_dir_all(dir.join(".edith")).unwrap();
+    }
+    let mut desk = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    assert_eq!(desk.until(|_| true)["params"]["moves"], true, "先说能换目录");
+    let first = desk.shake();
+    desk.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": "只聊天", "kind": "user", "session": "new" } }));
+    let go = |to: &Path| json!({ "jsonrpc": "2.0", "method": "attach", "params": { "dir": to.to_str().unwrap() } });
+    desk.send(go(&there));
+    desk.until(|message| message["method"] == "here");
+    let second = desk.shake();
+    assert!(second != first && second.ends_with("那 边"), "{first} {second}");
+    desk.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "sessions.list", "params": {} }));
+    let got = desk.until(|message| message["id"] == 2);
+    assert_eq!(got["result"].as_array().map(Vec::len), Some(0), "{got}");
+    // 走之前刚说的那句没丢；回去还是原来那个大脑
+    desk.send(go(&work));
+    desk.until(|message| message["method"] == "here");
+    assert_eq!(desk.shake(), first);
+    assert_eq!(registry(&home).len(), 2);
+    assert!(wait_until(20, || session_files(&home, &work) == 1), "走之前刚说的那句丢了");
+    // 去不了的说清楚
+    desk.send(go(&work.join("没有")));
+    let mut said = String::new();
+    use std::io::Read;
+    desk.child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    assert!(said.contains("目录不存在") && !desk.child.wait().unwrap().success(), "{said}");
 }
 
 /// 大脑干到一半被杀：用户说的、写到一半的回答都还在，再说一句接得上

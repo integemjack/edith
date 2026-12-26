@@ -2,41 +2,115 @@
 //! 本机起一个子进程、远程 `ssh 主机 edith attach --stdio 目录`，说的话一样：令牌在这里报，不出这台机器。
 //! 大脑没在跑就起一个（同 edith-friday 网关起的：run --idle --linger，脱离这个进程），所以界面关了、SSH 断了照常干活，
 //! Friday 和别的界面连的也是同一个。
+//! 界面要看另一个目录时说一句 attach，这头换接那里的大脑，不用断开重来：一次 SSH 登录要来回十来趟，有的服务器还限制登录得多快。
 
-use std::io::{Read, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::{home, instance};
+use crate::{carry, home, instance};
 
 /// 没人连着、没在干活这么久，起的大脑就自己退（同网关的默认）
 const LINGER_SECONDS: u64 = 1800;
 
+/// 接上大脑之前先说的一句：能换目录；换的时候再说一次，后面的就是新那个大脑说的了
+const HERE: &str = r#"{"jsonrpc":"2.0","method":"here","params":{"moves":true}}"#;
+
 pub fn run(linger: Option<u64>) -> Result<(), String> {
     let linger = linger.unwrap_or(LINGER_SECONDS);
+    let (brains, reached) = channel::<TcpStream>();
+    let (asks, asked) = channel::<String>();
+    std::thread::spawn(move || {
+        let mut from = BufReader::with_capacity(64 * 1024, std::io::stdin().lock());
+        // 上一个留到接上下一个：马上关掉的话，刚送过去、它还没读的会丢
+        let mut last = None;
+        for brain in reached {
+            let to = forward(&mut from, &brain).ok().flatten();
+            let goes_on = to.is_some_and(|dir| asks.send(dir).is_ok());
+            // 换目录，或者界面那头关了：断开大脑，下面的读随之结束
+            let _ = brain.shutdown(Shutdown::Both);
+            last = Some(brain);
+            if !goes_on {
+                break;
+            }
+        }
+        drop(last);
+    });
+    let say = |line: &str| writeln!(std::io::stdout(), "{line}").and_then(|_| std::io::stdout().flush());
+    let mut moved = false;
+    loop {
+        let stream = reach(linger)?;
+        if !moved {
+            let _ = say(HERE);
+        }
+        let _ = brains.send(stream.try_clone().map_err(|error| error.to_string())?);
+        let _ = pump(stream, std::io::stdout().lock());
+        // 不是要换目录断的：界面关了，或者大脑走了
+        let Ok(dir) = asked.try_recv() else { return Ok(()) };
+        moved = true;
+        // 上一个可能正说到一半
+        let _ = say("").and_then(|_| say(HERE));
+        let real = carry::place(&dir);
+        if !real.is_dir() {
+            return Err(format!("目录不存在：{dir}"));
+        }
+        home::change_workspace(home::workspace_of(&real));
+    }
+}
+
+/// 接上这个目录的大脑，没在跑就起一个
+fn reach(linger: u64) -> Result<TcpStream, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     // 大脑一接上就先开口。还没开口就断的是正在退出：等它走了再找一个（这头还什么都没送过去）
-    let stream = loop {
+    loop {
         let stream = instance::connect(&find_or_start(linger)?);
         match stream {
-            Ok(stream) if matches!(stream.peek(&mut [0]), Ok(1..)) => break stream,
+            Ok(stream) if matches!(stream.peek(&mut [0]), Ok(1..)) => return Ok(stream),
             _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
             Ok(_) => return Err("这个目录的大脑正在退出，过一会儿再来".into()),
             Err(error) => return Err(error),
         }
-    };
-    let reading = stream.try_clone().map_err(|error| error.to_string())?;
-    std::thread::spawn(move || {
-        let _ = pump(std::io::stdin().lock(), &stream);
-        // 界面那头关了：断开大脑，下面的读随之结束
-        let _ = stream.shutdown(Shutdown::Both);
-    });
-    let _ = pump(reading, std::io::stdout().lock());
-    Ok(())
+    }
+}
+
+/// 要换目录的那一行：{"jsonrpc":"2.0","method":"attach","params":{"dir":"…"}}
+fn asks_to_move(line: &[u8]) -> Option<String> {
+    let message = line.windows(8).any(|word| word == b"\"attach\"").then(|| serde_json::from_slice::<Value>(line).ok())??;
+    (message["method"] == "attach" && message.get("id").is_none()).then(|| message["params"]["dir"].as_str().map(str::to_string))?
+}
+
+/// 一行行转给大脑；要换目录的那行不转，停下来回是哪个目录。界面关了回 None
+fn forward(from: &mut impl BufRead, mut to: impl Write) -> std::io::Result<Option<String>> {
+    // 要换目录的那行不长：只看这么多，长的（附件）读到多少转多少
+    const SHORT: u64 = 8 * 1024;
+    loop {
+        let mut line = Vec::new();
+        from.by_ref().take(SHORT).read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Ok(None);
+        }
+        if let Some(dir) = asks_to_move(&line) {
+            return Ok(Some(dir));
+        }
+        to.write_all(&line)?;
+        let mut whole = line.ends_with(b"\n");
+        while !whole {
+            let some = from.fill_buf()?;
+            let end = some.iter().position(|byte| *byte == b'\n');
+            let size = end.map_or(some.len(), |at| at + 1);
+            if size == 0 {
+                return Ok(None);
+            }
+            to.write_all(&some[..size])?;
+            from.consume(size);
+            whole = end.is_some();
+        }
+    }
 }
 
 /// 读到多少转多少，马上送出去
@@ -147,4 +221,28 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     command.spawn().map_err(|error| format!("起不了大脑：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_only_at_the_line_that_asks_to_move() {
+        let long = format!(r#"{{"id":2,"method":"files.put","params":{{"data":"{}"}}}}"#, "长".repeat(20_000));
+        let talks = format!(
+            "{}\n{long}\n{}\n",
+            r#"{"id":1,"method":"sense","params":{"text":"\"attach\" 是什么"}}"#, r#"{"id":3,"method":"attach","params":{"dir":"/x"}}"#
+        );
+        let all = format!("{talks}{}\n后面的", r#"{"jsonrpc":"2.0","method":"attach","params":{"dir":"~/书 房"}}"#);
+        // 一次只给几个字节的也一样
+        for size in [7, 64 * 1024] {
+            let (mut from, mut to) = (BufReader::with_capacity(size, all.as_bytes()), Vec::new());
+            assert_eq!(forward(&mut from, &mut to).unwrap().as_deref(), Some("~/书 房"));
+            assert_eq!(String::from_utf8(to).unwrap(), talks);
+            let mut rest = Vec::new();
+            assert_eq!(forward(&mut from, &mut rest).unwrap(), None);
+            assert_eq!(rest, "后面的".as_bytes());
+        }
+    }
 }

@@ -5,7 +5,7 @@
 //! - 项目目录 `<工作目录>/.edith` 只放**配置**：`*.json` 提交进仓库大家共用，`*.local.json` 只给自己（不提交）。
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 
@@ -86,7 +86,7 @@ fn running(pid: i64) -> bool {
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
 }
 
-static WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
+static WORKSPACE: RwLock<Option<PathBuf>> = RwLock::new(None);
 static STDIN_TERMINAL: OnceLock<bool> = OnceLock::new();
 
 /// 标准输入是不是终端（起来时看一次就记住）：Windows 上同一个句柄的同步读写排队，有线程在读标准输入时
@@ -96,14 +96,20 @@ pub fn stdin_is_terminal() -> bool {
     *STDIN_TERMINAL.get_or_init(|| std::io::stdin().is_terminal())
 }
 
-/// 定下这次的工作目录（启动时一次）
+/// 定下这次的工作目录（启动时一次，后来的不算）
 pub fn set_workspace(dir: PathBuf) {
-    let _ = WORKSPACE.set(dir);
+    WORKSPACE.write().unwrap_or_else(PoisonError::into_inner).get_or_insert(dir);
+}
+
+/// 换到另一个工作目录（只有 attach --stdio 会：它自己不干活，bridge.rs）
+pub fn change_workspace(dir: PathBuf) {
+    *WORKSPACE.write().unwrap_or_else(PoisonError::into_inner) = Some(dir);
 }
 
 /// 工作目录：这个大脑管的那个目录（没定过是当前目录）
 pub fn workspace() -> PathBuf {
-    WORKSPACE.get().cloned().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    let known = WORKSPACE.read().unwrap_or_else(PoisonError::into_inner).clone();
+    known.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 /// 项目这一层的配置：`<工作目录>/.edith`
@@ -121,9 +127,15 @@ pub fn project_dir() -> PathBuf {
 }
 
 /// 这个目录自己名下有没有会话
-pub fn has_sessions(workspace: &Path) -> bool {
+fn has_sessions(workspace: &Path) -> bool {
     let place = dir().join("projects").join(project_key(workspace)).join("sessions");
     std::fs::read_dir(place).is_ok_and(|mut all| all.next().is_some())
+}
+
+/// 界面点名的这个目录归哪个大脑：往上找（同 edith-friday），给的是子目录时接的还是 Friday 用的那个，不另起一个。
+/// 子目录自己名下有会话（在终端里写明了它聊的、后来外面才建了仓库）的就接它自己的，不然桌面上列着、点了却没有
+pub fn workspace_of(dir: &Path) -> PathBuf {
+    if has_sessions(dir) { dir.to_path_buf() } else { find_workspace(dir) }
 }
 
 /// 数据算在哪个目录名下：edith 开的 worktree 算它的仓库，别的就是工作目录

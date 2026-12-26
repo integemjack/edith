@@ -316,10 +316,11 @@ fn main() {
             options.words.clear();
         }
     }
-    // attach --stdio 明说了目录也往上找（同 edith-friday）：给的是子目录时接的还是 Friday 用的那个大脑，不另起一个。
-    // 子目录自己名下有会话（在终端里写明了它聊的、后来外面才建了仓库）的就接它自己的，不然桌面上列着、点了却没有
-    let exact = options.explicit && (!options.stdio || home::has_sessions(&options.cwd));
-    let mut workspace = if exact { options.cwd.clone() } else { home::find_workspace(&options.cwd) };
+    let mut workspace = match options.explicit {
+        true if options.stdio => home::workspace_of(&options.cwd),
+        true => options.cwd.clone(),
+        false => home::find_workspace(&options.cwd),
+    };
     // --worktree：开一个 git worktree 去那里干（干活、聊天、run 才开）
     if starts_brain && options.worktree {
         match worktree::create(&workspace) {
