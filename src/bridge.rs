@@ -210,15 +210,16 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     {
         use std::os::windows::process::CommandExt;
         keep_own_pipes();
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        // 自己有一个不露面的控制台，它跑 git 这些时接着用。DETACHED_PROCESS 是一个都没有：每跑一次就冒一个黑窗口
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         // 作业不许脱离（有的 SSH 服务这样）：退回不脱离
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         if let Ok(child) = command.spawn() {
             return Ok(child);
         }
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     command.spawn().map_err(|error| format!("起不了大脑：{error}"))
 }
