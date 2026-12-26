@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,15 @@ pub fn run(linger: Option<u64>) -> Result<(), String> {
         for brain in reached {
             let to = forward(&mut from, &brain).ok().flatten();
             let goes_on = to.is_some_and(|dir| asks.send(dir).is_ok());
-            // 换目录，或者界面那头关了：断开大脑，下面的读随之结束
-            let _ = brain.shutdown(Shutdown::Both);
+            // 换目录，或者界面那头关了：说一声没有了，大脑读完关掉，下面的读随之结束。Windows 上两头一起关，
+            // 它还在往这边说的话整条连接就作废，刚送过去、它没来得及读的也丢；两秒还没关的（卡住了）才两头都关
+            let _ = brain.shutdown(Shutdown::Write);
+            if let Ok(brain) = brain.try_clone() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let _ = brain.shutdown(Shutdown::Both);
+                });
+            }
             last = Some(brain);
             if !goes_on {
                 break;
@@ -145,11 +153,15 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
     let workspace = home::workspace();
     let logs = home::dir().join("logs");
     let _ = std::fs::create_dir_all(&logs);
-    let log = logs.join(format!("brain-{}.log", std::process::id()));
+    // 换过目录的，一个桥起过几个大脑：各写各的
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    let log = logs.join(format!("brain-{}-{}.log", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
     let mut child = spawn(&workspace, linger, &log)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Some(entry) = running() {
+            // 桥一直开着：它退了要有人收，不然留一个僵尸进程
+            std::thread::spawn(move || child.wait());
             return Ok(entry);
         }
         if let Ok(Some(status)) = child.try_wait() {
