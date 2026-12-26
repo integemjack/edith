@@ -558,7 +558,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
             "version": home::VERSION,
             "model": model,
             "id": crate::instance::brain_id(),
-            "workspace": home::workspace().to_string_lossy(),
+            "workspace": home::workspace_name(&home::workspace()),
         },
         "name": authority.name.clone().unwrap_or_default(),
         "focus": mind::focus(),

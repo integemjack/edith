@@ -104,7 +104,10 @@ pub fn list(workspace: &Path) -> Result<(PathBuf, Vec<Status>), String> {
     let _ = git(&top, &["worktree", "prune"]);
     let ours = plain(&top.join(".edith").join("worktrees"));
     let ours = std::fs::canonicalize(&ours).unwrap_or(ours);
-    let running: Vec<PathBuf> = crate::instance::list().iter().filter_map(|entry| entry["workspace"].as_str().map(PathBuf::from)).collect();
+    let running: Vec<PathBuf> = crate::instance::list()
+        .iter()
+        .filter_map(|entry| entry["workspace"].as_str().map(|dir| std::fs::canonicalize(dir).unwrap_or(dir.into())))
+        .collect();
     let mut found = Vec::new();
     let porcelain = git(&top, &["worktree", "list", "--porcelain"])?;
     for block in porcelain.split("\n\n") {

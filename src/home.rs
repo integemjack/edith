@@ -168,10 +168,16 @@ pub fn find_workspace(start: &Path) -> PathBuf {
     start.to_path_buf()
 }
 
-/// 一个工作目录的键（登记、套接字的文件名用）：完整路径的 SHA-256 前 16 位
+/// 工作目录写给别人看的样子（登记、握手）：Windows 上不带 \\?\。edith-friday 找大脑、起大脑时拿的锁都照这个写法，
+/// 两边写的不一样就找不到，会在同一个目录再起一个
+pub fn workspace_name(workspace: &Path) -> String {
+    crate::tools::strip_verbatim(workspace).to_string_lossy().into_owned()
+}
+
+/// 一个工作目录的键（登记、锁的文件名用）：完整路径的 SHA-256 前 16 位
 pub fn workspace_key(workspace: &Path) -> String {
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(workspace.to_string_lossy().as_bytes());
+    let digest = sha2::Sha256::digest(workspace_name(workspace).as_bytes());
     digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -584,6 +590,16 @@ pub fn own_home() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    /// Windows 上一个目录有带、不带 \\?\ 两种写法：登记和锁按一种算，不然 edith-friday 找不到这个大脑，在同一个目录再起一个
+    #[test]
+    fn one_directory_is_one_brain() {
+        let key = |path: &str| super::workspace_key(Path::new(path));
+        assert_eq!(super::workspace_name(Path::new(r"\\?\D:\小店")), r"D:\小店");
+        assert_eq!(key(r"\\?\D:\小店"), key(r"D:\小店"));
+        assert_ne!(key(r"D:\小店"), key(r"D:\店"));
+        assert_eq!(super::workspace_name(Path::new(r"\\?\UNC\主机\共享")), r"\\?\UNC\主机\共享");
+    }
 
     /// 2026-11-26 没定的在线模型先当能看，接口拒收、核对出看不了后记成看不了（engines 里对得上的、顶层那个），之后读进来就是看不了
     #[test]

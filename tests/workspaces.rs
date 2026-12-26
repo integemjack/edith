@@ -286,7 +286,10 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
     let inner_argument = inner.to_string_lossy().into_owned();
     let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     let mut second = Bridge::open(&home, model.port, &home, &["attach", "--stdio", &inner_argument]);
-    assert_eq!(first.shake(), second.shake());
+    let name = first.shake();
+    assert_eq!(name, second.shake());
+    // 登记的写法和握手说的一样，Windows 上不带 \\?\：edith-friday 照这个找
+    assert!(!name.starts_with(r"\\?") && registry(&home)[0]["workspace"] == name.as_str(), "{name}");
     let entries = registry(&home);
     assert_eq!(entries.len(), 1, "{entries:?}");
     let pid = entries[0]["pid"].clone();

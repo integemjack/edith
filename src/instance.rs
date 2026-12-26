@@ -144,7 +144,7 @@ pub fn refresh() {
     let Some((address, token)) = SERVING.lock().unwrap().clone() else { return };
     let entry = json!({
         "id": brain_id(),
-        "workspace": home::workspace().to_string_lossy(),
+        "workspace": home::workspace_name(&home::workspace()),
         "pid": std::process::id(),
         "version": home::VERSION,
         "address": address,
@@ -218,13 +218,13 @@ fn gone(entry: &Value) -> bool {
 
 /// 在 workspace 这个目录跑着的大脑（新起的在前）
 pub fn running_in(workspace: &std::path::Path) -> Vec<Value> {
-    let wanted = workspace.to_string_lossy();
-    let mut found: Vec<Value> = list().into_iter().filter(|entry| entry["workspace"].as_str() == Some(wanted.as_ref())).collect();
+    let wanted = home::workspace_name(workspace);
+    let mut found: Vec<Value> = list().into_iter().filter(|entry| entry["workspace"].as_str() == Some(wanted.as_str())).collect();
     found.sort_by(|a, b| b["started"].as_str().cmp(&a["started"].as_str()));
     found
 }
 
-/// 这台机器上在跑的大脑（顺便清掉进程已经没了的登记）
+/// 这台机器上在跑的大脑（顺便清掉进程已经没了的登记）。旧版在 Windows 上登记的目录带 \\?\，这里一律去掉
 pub fn list() -> Vec<Value> {
     let mut running = Vec::new();
     for entry in std::fs::read_dir(registry_dir()).into_iter().flatten().flatten() {
@@ -234,7 +234,10 @@ pub fn list() -> Vec<Value> {
         }
         // 一时读不到、忙得没连上的不删：删了活着的，补回来之前别人会在同一个目录再起一个大脑
         match home::read_json(&path) {
-            Some(value) if alive(&value) => running.push(value),
+            Some(mut value) if alive(&value) => {
+                value["workspace"] = json!(home::workspace_name(value["workspace"].as_str().unwrap_or("").as_ref()));
+                running.push(value);
+            }
             Some(value) if gone(&value) => {
                 let _ = std::fs::remove_file(&path);
             }
