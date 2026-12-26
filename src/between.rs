@@ -89,7 +89,7 @@ pub fn untagged(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn name(id: &str) -> String {
-    let title = sessions::head_of(id).map(|session| session.title).filter(|title| !title.is_empty());
+    let title = sessions::head_of(id).map(|session| session.title.clone()).filter(|title| !title.is_empty());
     let title = title.unwrap_or_else(|| "没标题".into()).replace('\n', " ");
     if title.chars().count() > 24 { format!("{}…", title.chars().take(24).collect::<String>().trim_end()) } else { title }
 }
@@ -326,7 +326,9 @@ fn field<'a>(arguments: &'a Map<String, Value>, key: &str) -> &'a str {
 /// 从它往上到最外面几层
 fn depth(id: &str) -> usize {
     let mut seen = vec![id.to_string()];
-    while let Some(parent) = sessions::head_of(&seen[seen.len() - 1]).map(|session| session.parent).filter(|parent| !parent.is_empty()) {
+    while let Some(parent) =
+        sessions::head_of(&seen[seen.len() - 1]).map(|session| session.parent.clone()).filter(|parent| !parent.is_empty())
+    {
         if seen.contains(&parent) || !sessions::exists(&parent) {
             break;
         }

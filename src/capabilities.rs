@@ -104,7 +104,57 @@ pub struct Capability {
     acting: Mutex<HashMap<String, (String, String)>>,
     listener: Mutex<Option<u64>>,
     /// 上次给它的会话列表（会话 → 那一行）：`sessions.list` 带 `delta` 的只回变了的
-    listed: Mutex<HashMap<String, Value>>,
+    listed: Mutex<HashMap<String, Listed>>,
+}
+
+/// 会话列表里的一行
+struct Listed {
+    session: Arc<Session>,
+    pinned: bool,
+    /// 存档里没有的（live）
+    live: Map<String, Value>,
+}
+
+impl Listed {
+    /// 和上次给它的一样：几千段里绝大多数没变过，不用拼出来就知道
+    fn same(&self, other: &Listed) -> bool {
+        self.pinned == other.pinned
+            && self.live == other.live
+            && (Arc::ptr_eq(&self.session, &other.session) || self.session.summary() == other.session.summary())
+    }
+
+    fn row(&self) -> Value {
+        let mut row = self.session.summary();
+        if let Some(row) = row.as_object_mut() {
+            row.insert("working".into(), json!(self.live.contains_key("turn")));
+            row.extend(self.live.clone());
+            if self.pinned {
+                row.insert("pinned".into(), json!(true));
+            }
+        }
+        row
+    }
+}
+
+/// 一段会话这会儿在干什么（闲着的是空的）
+fn live(id: &str) -> Map<String, Value> {
+    let mut live = Map::new();
+    // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
+    if let Some((turn, text)) = mind::current(id) {
+        live.insert("turn".into(), json!({ "id": turn, "text": text }));
+        live.insert("waiting".into(), json!(mind::waiting(id)));
+    }
+    // 派出去、还没交回的有几件：它自己停下了也写着
+    let out = crate::team::out(id);
+    if out > 0 {
+        live.insert("team".into(), json!(out));
+    }
+    for (key, words) in ["adding", "queue"].into_iter().zip(mind::waiting_words(id)) {
+        if !words.is_empty() {
+            live.insert(key.into(), json!(words));
+        }
+    }
+    live
 }
 
 static CAPABILITIES: LazyLock<RwLock<BTreeMap<String, Arc<Capability>>>> = LazyLock::new(|| RwLock::new(BTreeMap::new()));
@@ -1046,46 +1096,25 @@ impl Capability {
                 Ok(json!({ "resolved": crate::question::answer(params) }))
             }
             "sessions.list" => {
-                let pinned = crate::desk::pinned();
+                let pinned: HashSet<String> = crate::desk::pinned().into_iter().collect();
                 // 锁到回话为止：两条同时来也不会对着旧的比
                 let mut listed = self.listed.lock().unwrap();
-                let all: Vec<Value> = sessions::list()
-                    .iter()
+                let all = sessions::rows()
+                    .into_iter()
                     .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
-                    .map(|session| {
-                        let mut summary = session.summary();
-                        let current = mind::current(&session.id);
-                        summary["working"] = json!(current.is_some());
-                        // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
-                        if let Some((turn, text)) = current {
-                            summary["turn"] = json!({ "id": turn, "text": text });
-                            summary["waiting"] = json!(mind::waiting(&session.id));
-                        }
-                        // 派出去、还没交回的有几件：它自己停下了也写着
-                        let out = crate::team::out(&session.id);
-                        if out > 0 {
-                            summary["team"] = json!(out);
-                        }
-                        for (key, words) in ["adding", "queue"].into_iter().zip(mind::waiting_words(&session.id)) {
-                            if !words.is_empty() {
-                                summary[key] = json!(words);
-                            }
-                        }
-                        if pinned.contains(&session.id.to_lowercase()) {
-                            summary["pinned"] = json!(true);
-                        }
-                        summary
-                    })
-                    .collect();
+                    .map(|session| Listed { live: live(&session.id), pinned: pinned.contains(&session.id.to_lowercase()), session });
                 if params["delta"] != true {
-                    return Ok(Value::Array(all));
+                    return Ok(all.map(|one| one.row()).collect());
                 }
-                let now: HashMap<String, Value> =
-                    all.iter().map(|row| (row["id"].as_str().unwrap_or("").to_string(), row.clone())).collect();
-                let had = std::mem::replace(&mut *listed, now);
-                let gone: Vec<&String> = had.keys().filter(|id| !listed.contains_key(*id)).collect();
-                let changed: Vec<&Value> = all.iter().filter(|row| row["id"].as_str().and_then(|id| had.get(id)) != Some(row)).collect();
-                Ok(json!({ "sessions": changed, "gone": gone }))
+                let mut had = std::mem::take(&mut *listed);
+                let mut changed: Vec<Value> = Vec::new();
+                for one in all {
+                    if had.remove(&one.session.id).is_none_or(|before| !before.same(&one)) {
+                        changed.push(one.row());
+                    }
+                    listed.insert(one.session.id.clone(), one);
+                }
+                Ok(json!({ "sessions": changed, "gone": had.into_keys().collect::<Vec<_>>() }))
             }
             "sessions.create" => {
                 let cwd = match params.get("cwd").and_then(Value::as_str) {
@@ -1377,7 +1406,7 @@ impl Capability {
             }
             Some(id) => Session::find(id).map(|session| session.id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?,
         };
-        if let Some(cwd) = sessions::head_of(&session).map(|session| session.cwd) {
+        if let Some(cwd) = sessions::head_of(&session).map(|session| session.cwd.clone()) {
             mind::place(&cwd).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
         }
         let (text, kept) = crate::secrets::take(text, crate::secrets::SAID);

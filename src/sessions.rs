@@ -7,10 +7,10 @@
 //! 之前的作废，后面跟着新的全部）。两个大脑用 -c 接着同一个会话也不会互相盖掉，写到一半断电只丢最后半行。
 //! 老的 `<id>.json`（整个文件重写的那种）读到时换成 `.jsonl`。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value, json};
 
@@ -133,7 +133,7 @@ pub fn exists(id: &str) -> bool {
 }
 
 /// 标题、目录、在谁下面（不解析对话）
-pub fn head_of(id: &str) -> Option<Session> {
+pub fn head_of(id: &str) -> Option<Arc<Session>> {
     valid(id).then(|| head(&file(id))).flatten()
 }
 
@@ -589,45 +589,78 @@ pub fn part(history: &[Value], from: Option<usize>, before: Option<usize>, limit
     opens(true).or_else(|| opens(false)).unwrap_or(0)..end
 }
 
-fn ids() -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".jsonl").or_else(|| name.strip_suffix(".json")).map(str::to_string)
-        })
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
+/// 目录里的一段会话
+struct Found {
+    id: String,
+    /// 元数据（没有历史）；只有老格式的、读不了的没有
+    head: Option<Arc<Session>>,
+    /// 有要接进来的（中途没了的一轮、没轮到的话）、老格式的：要照读的规矩读一遍
+    odd: bool,
 }
 
-/// 所有会话（新的在前），只有元数据、没有历史（要存、要看内容的用 load 再读）
-pub fn list() -> Vec<Session> {
-    let mut sessions: Vec<Session> = ids()
-        .iter()
-        .filter_map(|id| {
-            // 有要接进来的（中途没了的一轮、没轮到的话）、没存成的、老格式的：照读的规矩读一遍
-            let plain = file(id).exists() && !going(id).exists() && !ledger(id).exists() && !KEPT.lock().unwrap().contains_key(id);
-            if let Some(session) = plain.then(|| head(&file(id))).flatten() {
-                return Some(session);
+/// 一趟看完一个目录里的会话：名字、时间、大小跟着目录一起读来，几千段也不用一个个去问（Windows 上问一次文件要几十微秒）
+fn scan(dir: &Path) -> Vec<Found> {
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    let mut beside: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((id, kind)) = name.rsplit_once('.') else { continue };
+        match kind {
+            "jsonl" => {
+                let path = entry.path();
+                // 链接过来的要看它指着的那个
+                let meta = if entry.file_type().is_ok_and(|kind| kind.is_symlink()) { std::fs::metadata(&path) } else { entry.metadata() };
+                let head = meta.ok().and_then(|meta| known(&path, &meta));
+                found.insert(id.to_string(), Found { id: id.to_string(), odd: head.is_none(), head });
             }
-            Session::load(id).map(|session| Session { history: Vec::new(), saved: Saved::default(), ..session })
+            "json" | "going" | "ledger" => beside.push(name),
+            _ => {}
+        }
+    }
+    for (id, kind) in beside.iter().filter_map(|name| name.rsplit_once('.')) {
+        match found.get_mut(id) {
+            Some(one) => one.odd |= kind != "json",
+            None if kind == "json" => {
+                found.insert(id.to_string(), Found { id: id.to_string(), head: None, odd: true });
+            }
+            None => {}
+        }
+    }
+    found.into_values().collect()
+}
+
+/// 所有会话（新的在前），只有元数据、没有历史（要存、要看内容的用 load 再读）。没变过的一直是同一份（Arc::ptr_eq）
+pub fn rows() -> Vec<Arc<Session>> {
+    let mut sessions: Vec<Arc<Session>> = scan(&dir())
+        .into_iter()
+        .filter_map(|one| {
+            // 没存成、在内存里留着的也照读的规矩
+            if !one.odd && !KEPT.lock().unwrap().contains_key(&one.id) {
+                return one.head;
+            }
+            Session::load(&one.id).map(|session| Arc::new(Session { history: Vec::new(), saved: Saved::default(), ..session }))
         })
         .collect();
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
     sessions
 }
 
+/// 同 rows，各抄一份
+pub fn list() -> Vec<Session> {
+    rows().iter().map(|session| Session::clone(session)).collect()
+}
+
 /// 读过的存档：文件没变（时间、大小一样）就不再读
-type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, Session)>;
+type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, Arc<Session>)>;
 static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 /// 一段会话的标题、目录：只看元数据那几行，不解析对话
-fn head(path: &Path) -> Option<Session> {
-    let meta = std::fs::metadata(path).ok()?;
+fn head(path: &Path) -> Option<Arc<Session>> {
+    known(path, &std::fs::metadata(path).ok()?)
+}
+
+/// 同 head，文件的时间、大小已经问来了
+fn known(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<Session>> {
     let (time, size) = (meta.modified().ok()?, meta.len());
     if let Some((_, _, had)) = SEEN.lock().unwrap().get(path).filter(|seen| (seen.0, seen.1) == (time, size)) {
         return Some(had.clone());
@@ -641,7 +674,7 @@ fn head(path: &Path) -> Option<Session> {
         }
         line.clear();
     }
-    let session = Session::replay(path.file_stem()?.to_str()?, &text, modified(path));
+    let session = Arc::new(Session::replay(path.file_stem()?.to_str()?, &text, modified(path)));
     SEEN.lock().unwrap().insert(path.to_path_buf(), (time, size, session.clone()));
     Some(session)
 }
@@ -658,30 +691,25 @@ pub fn elsewhere() -> Vec<Value> {
         if project == own {
             continue;
         }
-        let files = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
-        let mut sessions: Vec<Value> = files
-            .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
-            .filter_map(|path| head(&path))
-            .filter(|session| session.owner.is_empty() && !session.cwd.is_empty())
-            .map(|session| session.summary())
+        let mut sessions = heads(&project);
+        sessions.retain(|session| session.owner.is_empty() && !session.cwd.is_empty());
+        sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+        let Some((updated, dir)) = sessions.first().map(|newest| (newest.updated.clone(), newest.cwd.clone())) else { continue };
+        let sessions: Vec<Value> = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(at, session)| {
+                let pinned = pinned.contains(&session.id.to_lowercase());
+                (at < 100 || pinned).then(|| {
+                    let mut summary = session.summary();
+                    if pinned {
+                        summary["pinned"] = json!(true);
+                    }
+                    summary
+                })
+            })
             .collect();
-        sessions.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
-        for session in &mut sessions {
-            if session["id"].as_str().is_some_and(|id| pinned.contains(&id.to_lowercase())) {
-                session["pinned"] = json!(true);
-            }
-        }
-        let mut listed = 0;
-        sessions.retain(|session| {
-            listed += 1;
-            listed <= 100 || session["pinned"] == true
-        });
-        let Some((updated, dir)) =
-            sessions.first().and_then(|newest| Some((newest["updated"].as_str()?.to_string(), newest["cwd"].clone())))
-        else {
-            continue;
-        };
-        let at = Path::new(dir.as_str().unwrap_or(""));
+        let at = Path::new(&dir);
         if std::fs::canonicalize(at).is_ok_and(|real| real.is_dir() && !real.starts_with(&inside)) {
             all.push((updated, json!({ "dir": crate::tools::strip_verbatim(at).to_string_lossy(), "sessions": sessions })));
         }
@@ -696,14 +724,20 @@ fn files(project: &Path) -> Vec<PathBuf> {
     all.filter(|path| path.extension().is_some_and(|kind| kind == "jsonl")).collect()
 }
 
+/// 一份项目数据里的会话（存了的，只有元数据）
+fn heads(project: &Path) -> Vec<Arc<Session>> {
+    scan(&project.join("sessions")).into_iter().filter_map(|one| one.head).collect()
+}
+
 /// 里面的会话记着哪些目录
 pub fn cwds(project: &Path) -> Vec<String> {
-    files(project).iter().filter_map(|path| Some(head(path)?.cwd)).filter(|cwd| !cwd.is_empty()).collect()
+    heads(project).iter().map(|session| session.cwd.clone()).filter(|cwd| !cwd.is_empty()).collect()
 }
 
 /// 主人的会话有几段、最近什么时候用过
 pub fn count(project: &Path) -> (usize, String) {
-    let own: Vec<Session> = files(project).iter().filter_map(|path| head(path)).filter(|session| session.owner.is_empty()).collect();
+    let mut own = heads(project);
+    own.retain(|session| session.owner.is_empty());
     (own.len(), own.iter().map(|session| session.updated.clone()).max().unwrap_or_default())
 }
 
@@ -867,6 +901,19 @@ mod tests {
         one.save().unwrap();
         let listed = list();
         assert_eq!((listed.len(), listed[0].title.as_str(), listed[0].cwd.as_str(), listed[0].history.len()), (1, "改了名", "/w", 0));
+        // 没变过的一直是同一份；旁边有没接完的一轮，照读的规矩读一遍；老格式的也在，不相干的文件不算
+        assert!(Arc::ptr_eq(&rows()[0], &rows()[0]));
+        let old = uuid::Uuid::new_v4().to_string();
+        std::fs::write(going(&one.id), "").unwrap();
+        std::fs::write(dir().join(format!("{old}.json")), json!({ "id": old, "title": "老的", "cwd": "/w", "history": [] }).to_string())
+            .unwrap();
+        std::fs::write(dir().join("别的.txt"), "x").unwrap();
+        let mut titles: Vec<String> = rows().iter().map(|session| session.title.clone()).collect();
+        titles.sort();
+        assert_eq!(titles, ["改了名", "老的"]);
+        assert!(!going(&one.id).exists() && file(&old).exists(), "接完了、换成新格式了");
+        assert_eq!(count(&home::project_dir()).0, 2);
+        remove(&old);
         assert!(exists(&one.id) && remove(&one.id) && !exists(&one.id) && list().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
