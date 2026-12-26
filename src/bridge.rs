@@ -113,8 +113,12 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let output = std::fs::File::create(log).map_err(|error| format!("写不了 {}：{error}", log.display()))?;
     let mut command = Command::new(program);
+    // 它自己找会找到外面的仓库去的（main.rs：子目录自己名下有会话）：明说就是这个目录
+    let exact = home::find_workspace(workspace) != workspace;
     command
-        .args(["run", "--idle", "--linger", &linger.to_string()])
+        .arg("run")
+        .args(exact.then_some("."))
+        .args(["--idle", "--linger", &linger.to_string()])
         .current_dir(workspace)
         .env(NO_HOARD, "0")
         .stdin(Stdio::null())

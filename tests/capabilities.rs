@@ -1412,6 +1412,27 @@ fn questions_are_answered_on_the_desktop() {
     assert_eq!(desk.ask("sessions.search", json!({ "query": "发出时间" })).unwrap(), json!([]));
 }
 
+/// 仓库里的子目录：平时接的是整个仓库的；它自己名下有会话的接它自己的
+#[test]
+fn a_directory_with_its_own_sessions_is_attached_as_it_is() {
+    let (work, home) = scratch("ownsessions");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let (own, plain) = (work.join("own"), work.join("plain"));
+    for dir in [&own, &plain] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // 聊过以后外面才建了仓库
+    assert!(edith(&home, model.port, &own, &["只聊天：子目录的"]).status.success());
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    assert!(edith(&home, model.port, &work, &["只聊天：仓库的"]).status.success());
+    for (dir, title) in [(&own, "只聊天：子目录的"), (&plain, "只聊天：仓库的")] {
+        let mut desk = Desk::attach(&home, model.port, dir);
+        let list = desk.ask("sessions.list", json!({})).unwrap();
+        assert_eq!((list.as_array().unwrap().len(), &list[0]["title"]), (1, &json!(title)), "{list}");
+        assert!(desk.ask("sessions.get", json!({ "id": list[0]["id"] })).is_ok());
+    }
+}
+
 #[test]
 fn sessions_in_other_directories_are_listed() {
     let (work, home) = scratch("elsewhere");

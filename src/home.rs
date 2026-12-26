@@ -120,6 +120,12 @@ pub fn project_dir() -> PathBuf {
     dir().join("projects").join(project_key(&data_workspace()))
 }
 
+/// 这个目录自己名下有没有会话
+pub fn has_sessions(workspace: &Path) -> bool {
+    let place = dir().join("projects").join(project_key(workspace)).join("sessions");
+    std::fs::read_dir(place).is_ok_and(|mut all| all.next().is_some())
+}
+
 /// 数据算在哪个目录名下：edith 开的 worktree 算它的仓库，别的就是工作目录
 pub fn data_workspace() -> PathBuf {
     let workspace = workspace();
