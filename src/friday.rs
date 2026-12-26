@@ -32,6 +32,15 @@ fn data() -> Option<PathBuf> {
     Some(moved.unwrap_or(usual)).filter(|dir| !guarded(dir) && dir.is_dir())
 }
 
+/// 归 edith-friday 管的那几样（定时任务、助手、聊天工具……）由它去搬（edith.tools 的 `bring.*`）：告诉它数据在哪。
+/// 助手的在哪：Mac 版放在数据目录旁边单独一处；数据搬过地方的、Qt 版放在数据目录里
+pub fn places() -> Value {
+    let Some(data) = data() else { return Value::Null };
+    let beside = data.with_file_name("Friday-Assistant").join("Assistant");
+    let assistant = if beside.is_dir() { beside } else { data.join("Assistant") };
+    json!({ "data": data, "assistant": assistant })
+}
+
 // MARK: 对话以外的
 
 /// 新对话默认用哪个：Qt 版在 settings.ini，Mac 版在系统的偏好设置里

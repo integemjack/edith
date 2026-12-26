@@ -377,7 +377,7 @@ pub fn list(quiet: bool) -> Value {
             "file": item.path.display().to_string() })
     };
     items.extend(all.iter().filter(|item| !had.contains(&item.id())).map(one));
-    json!({ "items": items })
+    json!({ "items": items, "friday": crate::friday::places() })
 }
 
 /// 拷进来：`{ids}` → `{memory, mcp, skill（各几个；Friday 的还有 session、model、service、key、plugin 这些）, failed: [没成的，为什么]}`

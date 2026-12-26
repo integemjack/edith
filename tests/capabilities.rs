@@ -2239,6 +2239,12 @@ fn friday_can_be_moved_in() {
         let all: Vec<Value> = all.as_array().unwrap().iter().filter(|item| item["from"] == "Friday").cloned().collect();
         all
     };
+    // 归 edith-friday 搬的（定时任务、助手……）在哪：助手的在旁边单独一处，没有就在数据目录里
+    let mut places = || desk.ask("import.list", json!({ "quiet": true })).unwrap()["friday"].clone();
+    assert_eq!(places(), json!({ "data": friday, "assistant": friday.join("Assistant") }));
+    let beside = home.join("Friday-Assistant/Assistant");
+    std::fs::create_dir_all(&beside).unwrap();
+    assert_eq!(places()["assistant"], json!(beside));
     let found = list(&mut desk);
     let of = |kind: &str| found.iter().filter(|item| item["kind"] == kind).map(|item| item["name"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!((of("session"), of("model")), (vec!["改配置", "新对话", "目录没了的"], vec!["深度", "本机的"]));
