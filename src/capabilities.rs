@@ -712,7 +712,8 @@ impl Capability {
     fn send(&self, message: &Value) -> bool {
         let mut writer = self.writer.lock().unwrap();
         let Some(pipe) = writer.as_mut() else { return false };
-        let ok = writeln!(pipe, "{message}").and_then(|_| pipe.flush()).is_ok();
+        // 一次写完：writeln 直接写是一小截一小截的，套接字上后面的要等对方回执（Linux 上每条晚 40 毫秒）
+        let ok = pipe.write_all(format!("{message}\n").as_bytes()).and_then(|_| pipe.flush()).is_ok();
         if !ok {
             *writer = None;
         }

@@ -29,7 +29,7 @@ struct Link {
 impl Link {
     fn send(&self, message: &Value) {
         let mut stream = self.stream.lock().unwrap();
-        let _ = writeln!(stream, "{message}");
+        let _ = stream.write_all(format!("{message}\n").as_bytes());
         let _ = stream.flush();
     }
 

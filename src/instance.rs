@@ -80,6 +80,7 @@ pub fn serve() -> Result<(), String> {
 
 /// 连进来的一条：第一行要是 auth（令牌认得出），之后交给 capabilities::accept 握手
 fn accept(stream: TcpStream, token: &str) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok(reading) = stream.try_clone() else { return };
     let mut reader = BufReader::new(reading);
@@ -252,8 +253,9 @@ pub fn list() -> Vec<Value> {
 pub fn connect(entry: &Value) -> Result<TcpStream, String> {
     let address = entry["address"].as_str().ok_or("登记里没有接入地址")?;
     let mut stream = TcpStream::connect(address).map_err(|error| format!("连不上 {address}：{error}"))?;
+    let _ = stream.set_nodelay(true);
     let auth = json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } });
-    writeln!(stream, "{auth}").map_err(|error| error.to_string())?;
+    stream.write_all(format!("{auth}\n").as_bytes()).map_err(|error| error.to_string())?;
     Ok(stream)
 }
 
