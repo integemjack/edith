@@ -29,23 +29,9 @@ pub fn find(current: &Model) -> Option<Model> {
             && !broken(&engine.id)
             && !brain::AGENT_POWERS.contains(&engine.base_url.as_str())
             && usage::resting(&engine.base_url, engine.api_key_secret.trim(), now).is_none()
-            && (engine.id == desk::TOP || keyed(engine.api_key_secret.trim()))
+            && ready(engine)
     };
-    let pool: Vec<chooser::Candidate> = list
-        .iter()
-        .map(|engine| chooser::Candidate {
-            id: engine.id.clone(),
-            tier: tier(engine),
-            billing: engine
-                .billing
-                .clone()
-                .unwrap_or_else(|| model_traits::infer_billing(&engine.base_url, &engine.title, &engine.model).to_string()),
-            is_chat: model_traits::is_chat_model(&engine.model),
-            vision: engine.supports_vision,
-            usable: usable(engine),
-            ..Default::default()
-        })
-        .collect();
+    let pool: Vec<chooser::Candidate> = list.iter().map(|engine| crate::staff::candidate(engine, usable(engine))).collect();
     let wanted = list.iter().find(|engine| engine.id == current.id).map_or_else(|| model_traits::infer_tier(&current.model).into(), tier);
     let found = chooser::pick(&pool, &wanted, None, vision::sees(current))?;
     let first = current.stands_for.clone().unwrap_or_else(|| current.id.clone());
@@ -55,7 +41,7 @@ pub fn find(current: &Model) -> Option<Model> {
 /// 顶上去又用不了的（连不上、密钥不对）：十分钟里不再换到它
 static BROKEN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
-fn broken(id: &str) -> bool {
+pub fn broken(id: &str) -> bool {
     BROKEN.lock().unwrap().iter().any(|(other, at)| other == id && at.elapsed().as_secs() < 600)
 }
 
@@ -72,6 +58,11 @@ pub fn give_up(model: &Model) -> Option<Model> {
     all.retain(|(id, _)| *id != model.id);
     all.push((model.id.clone(), Instant::now()));
     Some(first)
+}
+
+/// 密钥齐不齐（顶层那个的密钥写在一起，不在密钥库里）
+pub fn ready(engine: &EngineConfig) -> bool {
+    engine.id == desk::TOP || keyed(engine.api_key_secret.trim())
 }
 
 /// 不要密钥的，或者密钥在这台

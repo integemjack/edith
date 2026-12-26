@@ -1855,6 +1855,77 @@ fn waiting_words_follow_the_choice_and_come_back() {
     assert_eq!(desk.ask("sessions.stop", json!({ "id": id })).unwrap(), json!({ "stopping": true }));
 }
 
+/// 子智能体用哪个模型：和对话一样、固定某个、按活挑；想多深按派活时说的定。收它们结果的那一轮还是对话自己选的
+#[test]
+fn helpers_get_the_model_that_fits_the_work() {
+    let (work, home) = scratch("staff");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let engine = |id: &str, host: &str, tier: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", model.port), "model": format!("{id}-1"), "apiKeySecret": "none", "tier": tier, "thinking": "effort" });
+    let engines = [engine("big", "127.0.0.1", "strong"), engine("small", "localhost", "fast")];
+    std::fs::write(home.join("config.json"), json!({ "defaultEngine": "big", "engines": engines }).to_string()).unwrap();
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL");
+    });
+    let sent = || -> Vec<Value> {
+        let all = std::fs::read_to_string(&log).unwrap_or_default();
+        all.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    };
+    // 派几样活，等结果都收回来；回：每样活用的哪个、想多深，再加主智能体用过的
+    let run = |desk: &mut Desk, tasks: Value| -> (Vec<String>, Vec<String>, Vec<Value>) {
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        let from = sent().len();
+        let words = format!("按活派活 {tasks}");
+        let ask = json!({ "text": words, "kind": "user", "session": id, "engine": "big", "thinking": "high" });
+        desk.ask("sense", ask).unwrap();
+        let answer = |message: &Value, text: &str| {
+            message["params"]["session"] == id.as_str()
+                && message["params"]["type"] == "done"
+                && message["params"]["data"]["answer"].as_str().is_some_and(|answer| answer.contains(text))
+        };
+        if !desk.events.iter().any(|message| answer(message, "验收通过")) {
+            desk.until("收回来验收", |message| answer(message, "验收通过"));
+        }
+        desk.events.clear();
+        let how =
+            |request: &Value| format!("{} {}", request["model"].as_str().unwrap(), request["reasoning_effort"].as_str().unwrap_or("-"));
+        let all: Vec<Value> = sent().split_off(from);
+        let is_child = |request: &&Value| request["messages"][0]["content"].as_str().is_some_and(|text| text.contains("临时子 Agent「"));
+        let children = tasks.as_array().unwrap().iter().map(|task| {
+            let task = task["task"].as_str().unwrap();
+            how(all
+                .iter()
+                .filter(is_child)
+                .find(|request| request["messages"][1]["content"].as_str().is_some_and(|text| text.trim_start().starts_with(task)))
+                .unwrap_or_else(|| panic!("没派：{task}")))
+        });
+        let mine: Vec<String> = all.iter().filter(|request| !is_child(request)).map(how).collect();
+        (children.collect(), mine, all)
+    };
+    let three = json!([{ "task": "子任务一", "work": "look" }, { "task": "子任务二", "work": "hard" }, { "task": "子任务三" }]);
+    let (children, mine, _) = run(&mut desk, three.clone());
+    assert_eq!(children, ["big-1 low", "big-1 high", "big-1 medium"]);
+    assert!(mine.len() >= 2 && mine.iter().all(|how| how == "big-1 high"), "{mine:?}");
+    let listed = desk.ask("models.list", json!({ "details": true })).unwrap();
+    assert_eq!(listed["agents"], "", "{listed}");
+    // 固定一个：主智能体收结果时不跟着换
+    desk.ask("models.agents", json!({ "id": "small" })).unwrap();
+    let (children, mine, all) = run(&mut desk, three.clone());
+    assert_eq!(children, ["small-1 low", "small-1 high", "small-1 medium"]);
+    assert!(mine.iter().all(|how| how == "big-1 high"), "{mine:?}");
+    assert!(!all[0]["tools"].to_string().contains("可用的大脑"));
+    // 按活挑：没说的跟对话，也能点名
+    desk.ask("models.agents", json!({ "id": "auto" })).unwrap();
+    let named = json!([{ "task": "子任务一", "work": "look" }, { "task": "子任务二", "work": "hard" }, { "task": "子任务三" }, { "task": "子任务四", "work": "hard", "engine": "small" }]);
+    let (children, mine, all) = run(&mut desk, named);
+    assert_eq!(children, ["small-1 low", "big-1 high", "big-1 medium", "small-1 high"]);
+    assert!(mine.iter().all(|how| how == "big-1 high"), "{mine:?}");
+    let tools = all[0]["tools"].to_string();
+    assert!(["可用的大脑", "small（", "engine?, "].iter().all(|part| tools.contains(part)), "{tools}");
+    assert_eq!(desk.ask("models.list", json!({ "details": true })).unwrap()["agents"], "auto");
+    assert!(desk.ask("models.agents", json!({ "id": "没有的" })).is_err());
+}
+
 /// 额度用完：换一个能用的接着做，做过的不重做；设成等的就等，充了值、叫现在再试、改选了模型都不用等到点
 #[test]
 fn a_used_up_model_steps_aside() {

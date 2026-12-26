@@ -58,21 +58,7 @@ pub fn models(details: bool) -> Value {
     let models: Vec<Value> = listed(&config)
         .into_iter()
         .map(|engine| {
-            let levels = match engine.extra.get("effortLevels").and_then(Value::as_array) {
-                Some(efforts) => {
-                    let efforts: Vec<String> = efforts.iter().filter_map(Value::as_str).map(str::to_string).collect();
-                    friday_core::engines::effort_thinking_levels(&efforts)
-                }
-                None if friday_core::claude::speaks(&engine.base_url) && engine.thinking.as_deref().is_none_or(|how| how == "effort") => {
-                    friday_core::claude::levels(&engine.model)
-                }
-                None => {
-                    let inferred = friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking);
-                    friday_core::engines::thinking_levels(engine.thinking.as_deref().unwrap_or(inferred)).to_vec()
-                }
-            };
-            // 大脑认得的档位才列（brain::Prefs）
-            let levels: Vec<&str> = levels.into_iter().filter(|level| crate::brain::THINKING.contains(level)).collect();
+            let levels = levels(&engine);
             let title = if engine.title.is_empty() { &engine.model } else { &engine.title };
             let mut entry =
                 json!({ "id": engine.id, "title": title, "model": engine.model, "vision": engine.supports_vision, "levels": levels });
@@ -85,6 +71,8 @@ pub fn models(details: bool) -> Value {
                     "known": settled,
                     "thinking": engine.thinking.as_deref().unwrap_or("auto"),
                     "usual": friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking),
+                    "tier": engine.tier.as_deref().unwrap_or("auto"),
+                    "usualTier": model_traits::infer_tier(&engine.model),
                     "extraBody": engine.extra_body,
                     "contextTokens": engine.extra.get("contextTokens").and_then(Value::as_i64).unwrap_or(0),
                     "context": crate::limits::known(&engine.base_url, &engine.model),
@@ -123,9 +111,28 @@ pub fn models(details: bool) -> Value {
     let mut all = json!({ "default": default, "models": models });
     if details {
         all["fallback"] = json!(if switches(&config) { "switch" } else { "wait" });
+        all["agents"] = json!(crate::staff::mode(&config));
         all["off"] = json!(turned_off(&config));
     }
     all
+}
+
+/// 这个模型能调哪几档思考（大脑认得的才列，见 brain::Prefs）
+pub fn levels(engine: &friday_core::engines::EngineConfig) -> Vec<&'static str> {
+    let levels = match engine.extra.get("effortLevels").and_then(Value::as_array) {
+        Some(efforts) => {
+            let efforts: Vec<String> = efforts.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            friday_core::engines::effort_thinking_levels(&efforts)
+        }
+        None if friday_core::claude::speaks(&engine.base_url) && engine.thinking.as_deref().is_none_or(|how| how == "effort") => {
+            friday_core::claude::levels(&engine.model)
+        }
+        None => {
+            let inferred = friday_core::engines::inferred_thinking(&engine.base_url, engine.sends_enable_thinking);
+            friday_core::engines::thinking_levels(engine.thinking.as_deref().unwrap_or(inferred)).to_vec()
+        }
+    };
+    levels.into_iter().filter(|level| crate::brain::THINKING.contains(level)).collect()
 }
 
 fn variable(key: &str) -> Option<String> {
@@ -142,8 +149,10 @@ pub fn listed(config: &Value) -> Vec<friday_core::engines::EngineConfig> {
         let secret = secret_name(&base, config["apiKeySecret"].as_str().unwrap_or(""));
         let mut entry = json!({ "id": TOP, "title": model, "model": model, "baseURL": base.trim_end_matches('/'), "apiKeySecret": secret,
             "supportsVision": config["supportsVision"].as_bool().unwrap_or(false), "visionChecked": config["visionChecked"].as_str().unwrap_or("") });
-        if let Some(thinking) = config["thinking"].as_str() {
-            entry["thinking"] = json!(thinking);
+        for key in ["thinking", "tier"] {
+            if let Some(value) = config[key].as_str() {
+                entry[key] = json!(value);
+            }
         }
         entry["extraBody"] = json!(extra_text(&config["extraBody"]));
         entry["contextTokens"] = json!(config["contextTokens"].as_i64().unwrap_or(0));
@@ -232,7 +241,7 @@ pub fn free_name(name: String, key: &str) -> String {
 }
 
 /// 改 config.json：读不懂的不动（同 friday.json）
-fn configure(change: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+pub fn configure(change: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
     let (_hold, _one) = (home::hold(), WRITING.lock().unwrap());
     let path = home::dir().join("config.json");
     if path.exists() && home::read_json(&path).is_none_or(|value| !value.is_object()) {
@@ -252,7 +261,7 @@ fn extra_text(value: &Value) -> String {
     if value.is_null() { String::new() } else { value.as_str().map_or_else(|| value.to_string(), str::to_string) }
 }
 
-/// 模型的细项，没给的不动：`vision`（auto 自己认 / yes / no）、`thinking`（auto 照接口地址猜 / none / toggle / effort / thinkingType）、
+/// 模型的细项，没给的不动：`tier`（auto 照名字猜 / fast / balanced / strong）、`vision`（auto 自己认 / yes / no）、`thinking`（auto 照接口地址猜 / none / toggle / effort / thinkingType）、
 /// `extraBody`（JSON 对象，每次请求都带上）、`contextTokens`（最多装多长，「256K」这样写也行，空着是不填）。写法和 Friday 一样，两边改的互相认
 fn tune(entry: &mut Map<String, Value>, params: &Value, url: &str, model: &str) -> Result<(), String> {
     if let Some(vision) = params["vision"].as_str() {
@@ -281,6 +290,18 @@ fn tune(entry: &mut Map<String, Value>, params: &Value, url: &str, model: &str) 
                 entry.insert("sendsEnableThinking".into(), json!(thinking == "toggle"));
             }
             _ => return Err("thinking 要是 auto、none、toggle、effort 或 thinkingType".into()),
+        }
+    }
+    // 算快的、均衡的还是强的：按活挑模型、额度用完换同一档的都看它
+    if let Some(tier) = params["tier"].as_str() {
+        match tier {
+            "auto" => {
+                entry.remove("tier");
+            }
+            "fast" | "balanced" | "strong" => {
+                entry.insert("tier".into(), json!(tier));
+            }
+            _ => return Err("tier 要是 auto、fast、balanced 或 strong".into()),
         }
     }
     if !params["extraBody"].is_null() {
@@ -365,7 +386,7 @@ pub fn save_model(params: &Value) -> Result<String, String> {
 
 /// 换了模型、换了地址：以前确认过的能不能看图、思考怎么开都不算数，重新认
 fn forget(entry: &mut Value) {
-    for key in ["visionChecked", "supportsVision", "thinking", "effortLevels", "sendsEnableThinking", "contextTokens"] {
+    for key in ["visionChecked", "supportsVision", "thinking", "effortLevels", "sendsEnableThinking", "contextTokens", "tier"] {
         entry.as_object_mut().unwrap().remove(key);
     }
 }
@@ -578,9 +599,18 @@ pub fn adopt_model(data: &Value) -> Result<(), String> {
 pub fn remove_model(id: &str) -> Result<(), String> {
     configure(|config| {
         if id == TOP {
-            for key in
-                ["baseURL", "model", "apiKey", "apiKeySecret", "supportsVision", "visionChecked", "thinking", "extraBody", "contextTokens"]
-            {
+            for key in [
+                "baseURL",
+                "model",
+                "apiKey",
+                "apiKeySecret",
+                "supportsVision",
+                "visionChecked",
+                "thinking",
+                "extraBody",
+                "contextTokens",
+                "tier",
+            ] {
                 config.as_object_mut().unwrap().remove(key);
             }
         } else if let Some(all) = config["engines"].as_array_mut() {
@@ -703,7 +733,7 @@ pub fn switches(config: &Value) -> bool {
     config["quotaFallback"] != "wait"
 }
 
-/// 自动挑模型时不用的那几个（config.json 的 disallowedSubAgentEngines，和 Friday 设置里的「子智能体可以用的服务」是同一份）
+/// 自动换上、按活挑给子智能体时不用的那几个（config.json 的 disallowedSubAgentEngines，和 Friday 设置里的「子智能体可以用的服务」是同一份）
 pub fn kept_out(config: &Value) -> Vec<String> {
     config["disallowedSubAgentEngines"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
 }
@@ -1396,7 +1426,7 @@ mod tests {
             params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             save_model(&params)
         };
-        let usual = json!({ "vision": "auto", "known": false, "thinking": "auto", "usual": "effort", "extraBody": "", "contextTokens": 0, "context": null });
+        let usual = json!({ "vision": "auto", "known": false, "thinking": "auto", "usual": "effort", "extraBody": "", "contextTokens": 0, "context": null, "tier": "auto", "usualTier": "balanced" });
         assert_eq!((detail(&id)["tune"].clone(), detail(&id)["vision"].clone()), (usual.clone(), json!(true)));
         change(&id, json!({ "vision": "no", "thinking": "toggle", "extraBody": r#"{"top_p": 0.9}"# })).unwrap();
         change(&id, json!({})).unwrap();
@@ -1406,6 +1436,11 @@ mod tests {
             (json!(false), json!(["off", "medium"]), json!("no"))
         );
         assert_eq!((now["tune"]["thinking"].as_str(), now["tune"]["extraBody"].as_str()), (Some("toggle"), Some(r#"{"top_p": 0.9}"#)));
+        change(&id, json!({ "tier": "strong" })).unwrap();
+        change(&id, json!({})).unwrap();
+        assert_eq!((detail(&id)["tune"]["tier"].clone(), config()["engines"][0]["tier"].clone()), (json!("strong"), json!("strong")));
+        change(&id, json!({ "tier": "auto" })).unwrap();
+        assert!(change(&id, json!({ "tier": "最强" })).is_err() && config()["engines"][0].get("tier").is_none());
         let before = config();
         assert!(change(&id, json!({ "extraBody": "[1]" })).unwrap_err().contains("JSON") && change(&id, json!({ "vision": "?" })).is_err());
         assert_eq!(config(), before, "写错了什么都不改");

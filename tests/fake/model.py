@@ -216,6 +216,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 kind = "nobody" if "叫不存在的" in first_user else "reviewer"
                 events.append(call("delegate_task", {"task": "子任务：审一下改动", "subagent_type": kind}))
+        elif "按活派活" in last_user or "按活派活" in first_user and ("交回" in last_user or tools_since):
+            # 「按活派活 [{…}]」：照后面的 JSON 派
+            if tools_since:
+                events.append(say(tools_since[-1]["content"].splitlines()[0]))
+            elif "交回" in last_user:
+                events.append(say("验收通过"))
+            else:
+                events.append(call("delegate_task", {"tasks": json.loads(last_user[last_user.index("["):last_user.rindex("]") + 1])}))
         elif "派活测试" in first_user or "打回测试" in first_user:
             ids = re.findall(r"运行记录 id：(\w+)", last_user)
             if "交回结果" in last_user and "打回测试" in first_user and "已打回" not in everything:

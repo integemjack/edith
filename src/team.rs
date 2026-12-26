@@ -56,6 +56,8 @@ pub struct Me {
     pub depth: usize,
     /// 现成的子智能体限定了能用的工具（None = 和主智能体一样）
     pub tools: Option<Vec<String>>,
+    /// 这段对话选着的模型、思考档：它再往下派时照这个挑，不照它自己的
+    pub chat: brain::Prefs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,8 +107,10 @@ struct Agent {
     /// 派它的那一轮的权限、来源（审批问谁看它）
     tools: Tools,
     origin: String,
-    /// 派它的那一轮按什么来（权限模式、思考档位、模型）
-    prefs: crate::brain::Prefs,
+    /// 派它的那一轮按什么来（权限模式；模型、思考档位照 staff::assign 定的）
+    prefs: brain::Prefs,
+    /// 这段对话选着的（它再往下派时照这个挑）
+    chat: brain::Prefs,
     /// 通知记在哪一轮（打回时换成打回它的那一轮）
     turn: Mutex<String>,
     deadline: Option<u64>,
@@ -212,7 +216,7 @@ pub fn out(session: &str) -> usize {
     PENDING.lock().unwrap().get(session).copied().unwrap_or(0)
 }
 
-fn text(key: &str, pairs: &[(&str, String)]) -> String {
+pub fn text(key: &str, pairs: &[(&str, String)]) -> String {
     let args: Args = pairs.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
     prompts::text(key, &args, None)
 }
@@ -252,9 +256,19 @@ pub fn available(context: &Context) -> Vec<&'static str> {
     }
 }
 
+/// 说明里几处看「子智能体用哪个模型」怎么设的：按活挑时列出有哪些模型、有 engine 这一项
 fn describe(tool: &str, param: &str) -> String {
     let key = if param.is_empty() { format!("tool.{tool}") } else { format!("tool.{tool}.{param}") };
-    text(&key, &[("engineHint", String::new()), ("workTail", String::new()), ("engineField", String::new())])
+    let chooses = crate::staff::chooses();
+    let hint = if param.is_empty() { crate::staff::pool() } else { String::new() };
+    let tail = match param.contains('.') {
+        true => "tool-part.item-work",
+        false => "tool-part.work",
+    };
+    let tail =
+        if param.ends_with("work") { text(&format!("{tail}.{}", if chooses { "choose" } else { "fixed" }), &[]) } else { String::new() };
+    let field = if chooses { "engine?, " } else { "" };
+    text(&key, &[("engineHint", hint), ("workTail", tail), ("engineField", field.to_string())])
 }
 
 fn string(tool: &str, param: &str) -> Value {
@@ -279,15 +293,23 @@ fn function(name: &str, properties: Value, required: &[&str]) -> Value {
 
 /// 派发工具的定义（说明来自 prompts-tools.md）
 pub fn specs(context: &Context) -> Vec<Value> {
+    let (chooses, ready) = (crate::staff::chooses(), !crate::subagents::all().is_empty());
     let item = |tool: &str, prefix: &str| {
         let key = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
-        json!({
+        let mut item = json!({
             "task": string(tool, &key("task")),
             "name": string(tool, &key("name")),
             "role": string(tool, &key("role")),
             "work": work_enum(tool, &key("work")),
             "thinking": thinking_enum(tool, &key("thinking")),
-        })
+        });
+        if chooses {
+            item["engine"] = string(tool, &key("engine"));
+        }
+        if ready {
+            item["subagent_type"] = string(tool, &key("subagent_type"));
+        }
+        item
     };
     let mut delegate = item("delegate_task", "");
     delegate["deadline_seconds"] = json!({ "type": "integer", "description": describe("delegate_task", "deadline_seconds") });
@@ -341,12 +363,18 @@ fn known_tool(context: &Context, name: &str) -> bool {
         || crate::deferred::available(context).iter().any(|spec| spec["function"]["name"] == name)
 }
 
-/// 点名的现成子智能体都有（没有的回给模型，列出有的）
+/// 点名的现成子智能体、模型都有（没有的回给模型，列出有的）
 fn check_types(specs: &[&Value], context: &Context) -> Result<(), String> {
     for spec in specs {
         crate::subagents::resolve(spec.get("agentType").and_then(Value::as_str), &|tool| known_tool(context, tool))?;
+        crate::staff::assign(chat(context), spec, "")?;
     }
     Ok(())
+}
+
+/// 这段对话选着的模型、思考档（子智能体往下派时不照它自己的）
+fn chat(context: &Context) -> &brain::Prefs {
+    context.me.as_ref().map_or(&context.prefs, |me| &me.chat)
 }
 
 /// 照派发的参数建一个子智能体（还没开始跑）
@@ -359,6 +387,8 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
     // 点名了现成的子智能体：角色、能用的工具照它的文件（派之前 check_types 查过名字）
     let definition = crate::subagents::resolve(field("agentType"), &|tool| known_tool(context, tool)).ok().flatten();
     let short = definition.as_ref().map(|definition| definition.agent.short_name.clone());
+    let header = definition.as_ref().map_or("", |definition| definition.agent.model.as_str());
+    let prefs = crate::staff::assign(chat(context), spec, header).unwrap_or_else(|_| chat(context).clone());
     let name = agents::agent_name(field("name"), short.as_deref(), field("role"), &task, &used);
     let agent = Arc::new(Agent {
         id: uuid::Uuid::new_v4().simple().to_string(),
@@ -372,7 +402,8 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
         cwd: cwd.to_path_buf(),
         tools: context.tools.clone(),
         origin: context.origin.clone(),
-        prefs: context.prefs.clone(),
+        prefs,
+        chat: chat(context).clone(),
         turn: Mutex::new(context.turn.clone()),
         deadline: spec.get("deadline_seconds").and_then(Value::as_u64).filter(|seconds| *seconds > 0),
         state: Mutex::new(State::Waiting),
@@ -680,6 +711,7 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
                 task: agent.task.clone(),
                 depth: agent.depth,
                 tools: agent.allowed.clone(),
+                chat: agent.chat.clone(),
             }),
             instructions: String::new(),
             ..Default::default()
@@ -765,7 +797,7 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
 
 /// 交回主智能体的会话：正在干活就补充进这一轮，闲着就开始新的一轮
 /// quiet：用户点了停的，记进历史就行，不然它又自己接着干起来（同 Friday 的 stopWithAgents）
-fn deliver(session: &str, report: &str, tools: &Tools, prefs: &crate::brain::Prefs, quiet: bool) {
+fn deliver(session: &str, report: &str, tools: &Tools, prefs: &brain::Prefs, quiet: bool) {
     let urgency = match mind::working(session).is_some() {
         _ if quiet => Urgency::Note,
         true => Urgency::Interject,
@@ -775,7 +807,7 @@ fn deliver(session: &str, report: &str, tools: &Tools, prefs: &crate::brain::Pre
 }
 
 fn hand_in(agent: &Agent, report: &str) {
-    deliver(&agent.session, report, &agent.tools, &agent.prefs, agent.quiet.load(Ordering::Relaxed));
+    deliver(&agent.session, report, &agent.tools, &agent.chat, agent.quiet.load(Ordering::Relaxed));
     crate::ledger::back(&agent.session, std::slice::from_ref(&agent.id));
 }
 

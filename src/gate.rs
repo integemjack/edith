@@ -116,7 +116,15 @@ mod tests {
         };
         let (here, cancel) = (model("http://gate.example/v1"), AtomicBool::new(false));
         let sub = Context {
-            me: Some(Me { id: String::new(), name: String::new(), role: String::new(), task: String::new(), depth: 1, tools: None }),
+            me: Some(Me {
+                id: String::new(),
+                name: String::new(),
+                role: String::new(),
+                task: String::new(),
+                depth: 1,
+                tools: None,
+                chat: Default::default(),
+            }),
             ..Default::default()
         };
         let first = enter(&here, &sub, &cancel, &mut |_| {}).unwrap();

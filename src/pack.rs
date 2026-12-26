@@ -201,7 +201,7 @@ impl<'a> Packing<'a> {
         let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
         let default = text(&config, "defaultEngine");
         let mut top = json!({ "baseURL": config["baseURL"], "model": config["model"], "supportsTools": true });
-        for part in ["supportsVision", "visionChecked", "thinking", "extraBody", "contextTokens"] {
+        for part in ["supportsVision", "visionChecked", "thinking", "extraBody", "contextTokens", "tier"] {
             if !config[part].is_null() {
                 top[part] = config[part].clone();
             }

@@ -813,8 +813,10 @@ impl Capability {
     /// 做成了的这件事让哪段会话变了、变了什么：告诉别的连接（自己改的自己知道）
     fn tell(&self, method: &str, params: &Value, reply: &Value) {
         // 模型表不属于哪段会话：会话是空的
-        if matches!(method, "models.save" | "models.remove" | "models.default" | "models.fallback" | "models.service" | "models.switch")
-            || method == "sessions.touch" && params["what"] == "models"
+        if matches!(
+            method,
+            "models.save" | "models.remove" | "models.default" | "models.fallback" | "models.agents" | "models.service" | "models.switch"
+        ) || method == "sessions.touch" && params["what"] == "models"
             || method == "models.list" && params["look"] == true && any_new(reply)
         {
             return mind::emit("", "", CHANGED, json!({ "what": "models", "by": self.name }));
@@ -960,7 +962,7 @@ impl Capability {
             "sense" => self.sense(params),
             "ask" => self.ask(params),
             // 桌面客户端要的（desk.rs）：都只给全权的连接
-            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "models.fallback"
+            "models.list" | "models.save" | "models.remove" | "models.default" | "models.offered" | "models.fallback" | "models.agents"
             | "models.service" | "models.switch" | "sessions.retry" | "modes.default" | "prompt.own" | "prompt.stops"
             | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search"
             | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch"
@@ -994,6 +996,8 @@ impl Capability {
             "models.service" => crate::desk::save_service(params).map(|_| json!({})).map_err(invalid),
             "models.switch" => crate::desk::switch_service(params).map(|_| json!({})).map_err(invalid),
             "models.fallback" => crate::desk::set_fallback(params).map(|_| json!({})).map_err(invalid),
+            // 子智能体用哪个模型：id 空的是和对话一样、auto 按活挑
+            "models.agents" => crate::staff::set(params["id"].as_str().unwrap_or("")).map(|_| json!({})).map_err(invalid),
             "sessions.retry" => Ok(json!({ "retrying": crate::standin::nudge(params["id"].as_str().unwrap_or("")) })),
             "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
             "prompt.stops" => crate::desk::stops(params["key"].as_str(), params["on"] == true).map_err(invalid),

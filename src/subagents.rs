@@ -1,6 +1,6 @@
 //! 现成的子智能体（同 Claude Code 的 subagents，Friday 的 Subagents）：一个 Markdown 文件一个，YAML 头 name（没有用文件名）、
 //! description（什么时候派它）、tools（逗号分开或 YAML 列表，Claude Code 的叫法 Read、Grep、Bash… 换成 EDITH 的；没写 = 和主智能体一样）、
-//! model（haiku / sonnet / opus 或 look / change / hard；EDITH 的子智能体都用这一轮的模型，只记下），正文是角色说明。
+//! model（haiku / sonnet / opus 或 look / change / hard；当成说了是什么活，见 staff.rs），正文是角色说明。
 //! 派活时 subagent_type 点名：角色、能用的工具照文件来；general-purpose 这类通用的名字、一个现成的都没有时当没写。
 //! 从这些地方找（同名的先找到的算）：项目的 `.edith/agents/`、`.claude/agents/`、`.friday/agents/`（要这个目录的配置被信任），
 //! `~/.edith/agents/`（Friday 插件带的在它下面的 `<插件>/` 里，名字「插件:名字」）、Claude Code 的 `~/.claude/agents/`、Friday 的 Agents 目录。

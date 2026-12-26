@@ -77,6 +77,7 @@ mod sessions;
 mod skills;
 mod space;
 mod sqlite;
+mod staff;
 mod standin;
 mod subagents;
 mod sweep;
