@@ -1223,10 +1223,17 @@ fn a_change_in_one_client_reaches_the_other() {
     told(&mut two, "prefs");
     let row = |desk: &mut Desk| desk.ask("sessions.list", json!({})).unwrap()[0].clone();
     let idle = |desk: &mut Desk| assert!(wait_until(10, || row(desk)["working"] != true), "一直在干活");
-    // 上一轮说完了还要收尾：这时发的会先排一下，多说一次变了
     idle(&mut one);
     // 干活时：排一句、拿掉、改名（做完还是新名字）
-    one.ask("sense", json!({ "text": "慢很久", "kind": "user", "session": id })).unwrap();
+    let long = one.ask("sense", json!({ "text": "慢很久", "kind": "user", "session": id })).unwrap();
+    // 上一轮说完了还要收尾：这时发的会先排一下，多说一次变了
+    if long["disposition"] != "started" {
+        told(&mut two, "list");
+    }
+    let begun = |message: &Value| message["params"]["type"] == "turn.started" && message["params"]["data"]["text"] == "慢很久";
+    if !two.events.iter().any(begun) {
+        two.until("开始慢的那句", begun);
+    }
     let queued = one.ask("sense", json!({ "text": "排着的", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
     assert_eq!(queued["disposition"], "queued", "{queued}");
     told(&mut two, "list");

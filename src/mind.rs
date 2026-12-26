@@ -371,6 +371,18 @@ pub fn working(session: &str) -> Option<String> {
     SESSIONS.lock().unwrap().get(session).filter(|state| state.working).map(|state| state.turn.clone())
 }
 
+/// 真的在干活吗：刚说了做完、还在收尾的等它收完（界面一收到做完就来换分支、重发，不能回它「先停下」）
+pub fn busy(session: &str) -> bool {
+    for _ in 0..200 {
+        let (working, over) = SESSIONS.lock().unwrap().get(session).map_or((false, false), |state| (state.working, state.over));
+        if !(working && over) {
+            return working;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
 /// 收下了还没轮到的（子智能体交回的不算）：等着塞进这一轮的、排在后面的，各是 [{turn, text}]
 pub fn waiting_words(session: &str) -> [Vec<Value>; 2] {
     let all = SESSIONS.lock().unwrap();

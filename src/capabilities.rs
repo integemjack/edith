@@ -1007,7 +1007,7 @@ impl Capability {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
                 let mut session = Session::find(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 if method != "sessions.branches" {
-                    if mind::working(&session.id).is_some() {
+                    if mind::busy(&session.id) {
                         return Err((protocol::INVALID_REQUEST, "这段会话在干活：先停下".into()));
                     }
                     if method == "sessions.branch" {
@@ -1204,7 +1204,7 @@ impl Capability {
                 let mut session =
                     Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
                 let keep = params.get("keep").and_then(Value::as_u64).map(|keep| keep as usize);
-                if method != "sessions.fork" && mind::working(&session.id).is_some() {
+                if method != "sessions.fork" && mind::busy(&session.id) {
                     return Err((protocol::INVALID_REQUEST, "这段会话在干活：先停下".into()));
                 }
                 match method {
