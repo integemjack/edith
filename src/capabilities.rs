@@ -62,6 +62,9 @@ pub const EVENT_TYPES: &[&str] = &[
     "usage",
 ];
 
+/// 派出去的都了结了、不会再有一轮（见 mind::rested）：同 `changed`，要单独写明
+pub const REST: &str = "rest";
+
 /// 会话本身变了（改名、删掉、换分支、排着的话……）：不算在 `*` 里，要单独写明——老的界面不认识，会以为那段会话在干活
 pub const CHANGED: &str = "changed";
 
@@ -148,6 +151,9 @@ fn live(id: &str) -> Map<String, Value> {
     let out = crate::team::out(id);
     if out > 0 {
         live.insert("team".into(), json!(out));
+    }
+    if mind::awaits(id) {
+        live.insert("more".into(), json!(true));
     }
     for (key, words) in ["adding", "queue"].into_iter().zip(mind::waiting_words(id)) {
         if !words.is_empty() {

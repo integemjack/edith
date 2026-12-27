@@ -822,6 +822,7 @@ fn background(agent: Arc<Agent>, prompt: String, batch: Option<String>) {
             None => hand_in(&agent, &report),
         }
         pending(&agent.session, -1);
+        mind::rested(&agent.session);
     });
 }
 
@@ -1163,6 +1164,7 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
         deliver(&session, &report, &tools, &prefs, quiet);
         crate::ledger::back(&session, &ids);
         pending(&session, -1);
+        mind::rested(&session);
     });
     Outcome { ok: true, text: started_text }
 }

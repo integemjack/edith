@@ -48,6 +48,21 @@ fn delivery_check_pushes_plans_to_results() {
     assert!(requests(&home).contains("交付检查"));
 }
 
+/// 命令行里一句话派给另开的一段会话：等它回话、收了尾再退出
+#[test]
+fn the_command_line_waits_for_the_sessions_it_opened() {
+    let (work, home) = scratch("waits");
+    let model = fake_model(&home.join("requests.jsonl"));
+    // 标题只取前 40 字：里面带着「调用工具」的话，另开的那段收到时假模型会当成对它说的
+    let words = format!("{}调用工具 create_session 参数 {}", "，".repeat(40), json!({ "message": "原样回答：七个", "title": "小的" }));
+    let output = edith(&home, model.port, &work, &[&words]);
+    let told =
+        |message: &Value| message["content"].as_str().is_some_and(|text| text.starts_with("[会话「小的」（") && text.contains("七个"));
+    let kept = common::read_sessions(&home, &work);
+    let history = kept.iter().filter_map(|session| session["history"].as_array()).find(|history| history.iter().any(told));
+    assert!(history.is_some_and(|history| history.last().unwrap()["role"] == "assistant"), "{}\n{kept:?}", text(&output));
+}
+
 #[test]
 fn unverified_writes_get_checked() {
     let (work, home) = scratch("verify");

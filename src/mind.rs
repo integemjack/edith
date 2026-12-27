@@ -371,6 +371,25 @@ pub fn working(session: &str) -> Option<String> {
     SESSIONS.lock().unwrap().get(session).filter(|state| state.working).map(|state| state.turn.clone())
 }
 
+/// 交回来了、还没看的（子智能体的结果、别的会话的回话）
+fn returned(session: &str) -> bool {
+    let sessions = SESSIONS.lock().unwrap();
+    sessions.get(session).is_some_and(|state| state.interjections.iter().chain(&state.queue).any(|input| input.origin.kind == "agent"))
+}
+
+/// 自己停下来了，事还没完：派出去的（子智能体、工作流、别的会话）还没都回来，回来了接着还有一轮。
+/// 先看派出去的再看交回的：交回时是先放好再划掉
+pub fn awaits(session: &str) -> bool {
+    crate::team::busy(session) || crate::between::asking(session) || returned(session)
+}
+
+/// 派出去的有一件了结了：都了结了、也没有再开一轮（用户把它们停了），说一声这件事到此为止
+pub fn rested(session: &str) {
+    if !awaits(session) && working(session).is_none() {
+        emit(session, "", crate::capabilities::REST, json!({}));
+    }
+}
+
 /// 真的在干活吗：刚说了做完、还在收尾的等它收完（界面一收到做完就来换分支、重发，不能回它「先停下」）
 pub fn busy(session: &str) -> bool {
     for _ in 0..200 {
@@ -554,19 +573,18 @@ fn work(session_id: String, first: Input) {
         };
         let turn = input.turn.clone();
         emit(&session_id, &turn, "turn.started", json!({ "text": input.text, "origin": input.origin.to_json() }));
-        let done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
+        let mut done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
             .unwrap_or_else(|message| json!({ "answer": "", "stopped": false, "error": message }));
         forget(&session_id);
         if let Some(state) = SESSIONS.lock().unwrap().get_mut(&session_id) {
             state.over = true;
         }
+        // 派出去的还没回来、回来了还没看：接着还有一轮。用户停下的不算：派出去的也跟着停了
+        let more = crate::team::busy(&session_id) || returned(&session_id);
+        if done["stopped"] != true && (more || crate::between::asking(&session_id)) {
+            done["more"] = json!(true);
+        }
         emit(&session_id, &turn, "done", done.clone());
-        // 交回来的、来不及塞进这一轮的：接着就是下一轮
-        let more = SESSIONS
-            .lock()
-            .unwrap()
-            .get(&session_id)
-            .is_some_and(|state| state.interjections.iter().chain(&state.queue).any(|input| input.origin.kind == "agent"));
         crate::between::finished(&session_id, input.origin.between.ask, &done, more);
         // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的
         let mut sessions = SESSIONS.lock().unwrap();
@@ -1040,10 +1058,9 @@ fn pending(turn: &str) -> bool {
     })
 }
 
-/// 等到这个会话闲下来（命令行干完一件事再退出：中途补充、排着的也干完）
+/// 等到这个会话闲下来（命令行干完一件事再退出：中途补充、排着的、派出去的也干完）
 pub fn wait_idle(session: &str) {
-    // 派出去的子智能体、工作流还没交回的也等（交回后会再干一轮验收）
-    while working(session).is_some() || crate::team::busy(session) {
+    while working(session).is_some() || awaits(session) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

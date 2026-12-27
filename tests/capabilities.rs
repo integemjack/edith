@@ -927,7 +927,7 @@ impl Desk {
         let mut desk =
             Desk { _child: Running(child), writer, messages, events: Vec::new(), next: 1, log, began, said: home.join("said.txt") };
         let hello = desk.until("起来、来握手", |message| message["method"] == "initialize");
-        let mut answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
+        let mut answer = json!({ "protocolVersion": "1", "name": "desktop", "receives": ["*", "changed", "rest"], "sessions": "all", "approves": true, "asks": true, "secrets": true });
         answer.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         // 不等 initialized，紧跟着就问（early）
         assert_eq!(hello["params"]["early"], true);
@@ -1883,9 +1883,10 @@ fn helpers_get_the_model_that_fits_the_work() {
                 && message["params"]["type"] == "done"
                 && message["params"]["data"]["answer"].as_str().is_some_and(|answer| answer.contains(text))
         };
-        if !desk.events.iter().any(|message| answer(message, "验收通过")) {
-            desk.until("收回来验收", |message| answer(message, "验收通过"));
-        }
+        // 派完停下的那一轮说后面还有，收回来的那一轮不说：事情到这才完
+        let more = |message: Value| message["params"]["data"]["more"].clone();
+        assert_eq!(more(desk.until("派完", |message| answer(message, "已在后台派出"))), true);
+        assert!(more(desk.until("收回来验收", |message| answer(message, "验收通过"))).is_null());
         desk.events.clear();
         let how =
             |request: &Value| format!("{} {}", request["model"].as_str().unwrap(), request["reasoning_effort"].as_str().unwrap_or("-"));
@@ -2678,11 +2679,15 @@ fn a_session_opens_others_and_talks_to_them() {
         (vec!["send_to_session".to_string(), "read_session".to_string()], 0)
     );
 
-    // 用户停下了下面那段：开它的只记一笔，不自己接着干
-    desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "慢" })));
+    // 用户停下了下面那段：开它的只记一笔，不自己接着干。它停下来时说过后面还有（more），这时说一声到此为止（rest）
+    let row = |desk: &mut Desk| rows(desk).into_iter().find(|row| row["id"] == id).unwrap();
+    let sent = desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "慢" })));
+    assert_eq!((&sent["more"], &row(&mut desk)["more"]), (&json!(true), &json!(true)), "{sent}");
     desk.events.clear();
     desk.ask("sessions.stop", json!({ "id": small })).unwrap();
-    desk.until("记下", |message| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "history");
+    desk.until("到此为止", |message| message["params"]["type"] == "rest" && message["params"]["session"] == id);
+    assert!(desk.events.iter().any(|message| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "history"));
+    assert!(row(&mut desk)["more"].is_null());
     std::thread::sleep(Duration::from_millis(300));
     assert!(rows(&mut desk).iter().all(|row| row["working"] == false));
     let history = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().clone();

@@ -182,17 +182,21 @@ fn leave(asks: &mut [Ask], ready: impl Fn(&Ask) -> bool) -> Vec<Ask> {
         .collect()
 }
 
-/// 一轮做完了：该回的送回去。派出去的子智能体、为它问了别的会话还没回来的，先等着。more：交回来的还有没看的，接着就是下一轮
+/// 发给别的会话、还等着回话的
+pub fn asking(session: &str) -> bool {
+    ASKS.lock().unwrap().iter().any(|ask| ask.from == session && !ask.quiet)
+}
+
+/// 一轮做完了：该回的送回去。派出去的子智能体（more）、为它问了别的会话还没回来的，先等着
 pub fn finished(session: &str, ask: u64, turn: &Value, more: bool) {
     let stopped = turn["stopped"] == true;
     let answer = turn["answer"].as_str().unwrap_or("").trim();
-    let out = more || crate::team::out(session) > 0;
     let ready = {
         let mut asks = ASKS.lock().unwrap();
         asks.iter_mut().filter(|one| one.n == ask).for_each(|one| one.done = true);
         asks.iter_mut().filter(|one| one.to == session && one.done).for_each(|one| one.said = answer.into());
         let waiting: HashSet<u64> = asks.iter().filter(|one| one.from == session).flat_map(|one| one.cause.clone()).collect();
-        leave(&mut asks, |one| one.to == session && one.done && (stopped || !out && !waiting.contains(&one.n)))
+        leave(&mut asks, |one| one.to == session && one.done && (stopped || !more && !waiting.contains(&one.n)))
     };
     let (how, said) = match turn["error"].as_str() {
         Some(error) => ("没做成", error),
@@ -248,6 +252,7 @@ fn reply(session: &str, asks: Vec<Ask>, how: &str, said: &str) {
         }
         ASKS.lock().unwrap().retain(|one| one.n != ask.n);
         crate::ledger::back(&ask.from, &[ticket]);
+        mind::rested(&ask.from);
     }
 }
 
