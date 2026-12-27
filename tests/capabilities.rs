@@ -2966,9 +2966,14 @@ fn a_helper_that_waits_for_quota_outlives_the_brain() {
     let tasks = json!([{ "task": chore("子任务", &[wait]), "name": "等的" }]);
     desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {tasks}"), "kind": "user" })).unwrap();
     desk.next("派完", done_in(&id));
+    let step =
+        |kind: &'static str| move |message: &Value| message["params"]["type"] == "agent.event" && message["params"]["data"]["type"] == kind;
+    desk.next("它动手了", step("tool"));
     std::fs::remove_file(&charged).unwrap();
     std::fs::write(&go, "").unwrap();
     let helper = desk.agent(&id, "等的")["id"].as_str().unwrap().to_string();
+    // Windows 上看不到它停下没有，只能数秒：从这一步做完数起（PowerShell 起得慢的时候，光它就要好几秒）
+    desk.next("那一步做完", step("result"));
     until_paused(&home, &helper);
     kill_brains(&home);
     desk = attach();
