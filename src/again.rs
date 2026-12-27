@@ -1,11 +1,13 @@
 //! 大脑没了又起来：上一个留下的，还接得着做的接着做（一直开着的大脑起来时，开门之前看一遍；[`pick_up`]）。
 //! - 停在那儿等人的一轮（批准、回答、密钥、额度；draft.rs 的 paused）：手上没有做到一半的事，同一轮接着等，界面上还是那张卡片；
-//! - 收下了还没轮到的话（ledger.rs）：照旧排着。排着它时在做的那一轮断在半路的，断了的收进历史，马上轮到排着的，
+//! - 收下了还没轮到的话、轮到了还没写进草稿的那句（ledger.rs）：照旧排着、轮到。排着它时在做的那一轮断在半路的，断了的收进历史，马上轮到排着的，
 //!   告诉模型先把断了的那件接着做完——本来就是做完那件再做它；隔了 [`FRESH`] 的不自己做，和以前一样只记进历史；
 //! - 派出去的子智能体停在那儿等人的，也接着等（team.rs 的 revive.rs）；
 //! - 别的会话交来、还欠着回话的（between.rs）跟着接回来，回话照样送得回去。
 //!
-//! 做到一半断了的不自己接：不知道那一步做没做，由用户点「接着做」。助手自己的、客人的会话有它们的主人管，不接。
+//! 做到一半断了的（它自己的那一轮、派出去的），不知道那一步做没做：由用户点「接着做」；开着「自动继续」（next.rs）的自己接，
+//! 先叫模型看看现在是什么样（[`CUT`]）。同一件事连着断了 [`CUTS`] 回的不再接，别是它把大脑弄没的。
+//! 助手自己的、客人的会话有它们的主人管，不接。
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -29,11 +31,18 @@ const FRESH: i64 = 24 * 3600 * 1000;
 pub const BROKEN: &str =
     "（说这句的时候你正在做上面那件事，做到一半 EDITH 中途退出了，没做完。先看看做到哪了、把它接着做完，再做这一句。）";
 
+/// 断在半路、开着「自动继续」自己接着做的那一轮，附在前面给模型的；界面认「开着「自动继续」」这几个字，不显示这行
+pub const CUT: &str = "（这句不是用户新打的：上一轮做到一半 EDITH 意外退出了，用户开着「自动继续」。先看看做到哪了——最后那一步可能做了，也可能没做——再接着做完、交付。）";
+/// 那一轮的话
+const GO_ON: &str = "接着做完上一轮";
+/// 同一件事最多自己接几回
+const CUTS: u32 = 2;
+
 impl Input {
     pub(super) fn pack(&self) -> Value {
         let origin = &self.origin;
         json!({
-            "text": self.text, "turn": self.turn, "item": self.item, "interjected": self.interjected, "said": self.said, "broken": self.broken,
+            "text": self.text, "turn": self.turn, "item": self.item, "interjected": self.interjected, "said": self.said, "broken": self.broken, "cuts": self.cuts,
             "origin": {
                 "capability": origin.capability, "kind": origin.kind, "from": origin.from, "once": origin.once, "images": origin.images,
                 "commands": origin.commands, "tools": origin.tools.to_json(), "prefs": origin.prefs.to_json(),
@@ -53,6 +62,7 @@ impl Input {
             interjected: value["interjected"] == true,
             said: texts(&value["said"]),
             broken: value["broken"] == true,
+            cuts: value["cuts"].as_u64().unwrap_or(0) as u32,
             origin: Origin {
                 capability: text(&origin["capability"]),
                 kind: text(&origin["kind"]),
@@ -99,6 +109,44 @@ struct Left {
     team: Vec<crate::team::Group>,
     /// 排着的，和 ledger 里的一条对一条（接不回来的是 None，照样记进历史）
     words: Vec<Option<Input>>,
+    /// 断在半路、自己接着做的那一轮
+    cut: Option<Input>,
+    /// 它（或者派它们的那一轮）开始时记的；刚轮到、还没开始就没了的，是那时记的
+    about: Value,
+}
+
+/// 上一个大脑断在半路的，要不要自己接着做：开着「自动继续」、断开不到 [`FRESH`]
+fn goes_on(id: &str) -> bool {
+    let recent = |path: std::path::PathBuf| {
+        path.metadata().and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago.as_millis() < FRESH as u128))
+    };
+    let near = [sessions::going(id), sessions::ledger(id)].into_iter().any(recent);
+    near && crate::next::auto(None).unwrap_or(false)
+}
+
+/// 断在半路的那一轮（mine：它自己那一轮的 about，没有就看 out：派出去、没交回的）自己接着做：要交给自己的话、它开始时记的 about
+fn cut(id: &str, mine: Option<Value>, out: &[String]) -> Option<(Input, Value)> {
+    let own = mine.is_some();
+    // 它已经说完了的，看派出去的
+    let about = mine.or_else(|| crate::team::about(id, out)).filter(Value::is_object)?;
+    let cuts = about["cuts"].as_u64().unwrap_or(0) as u32 + 1;
+    let was = if own {
+        Input::unpack(&about["input"])?.origin
+    } else {
+        let origin = Origin::agent(Tools::parse(&about["tools"])?, Prefs::from_params(&about["chat"]));
+        Origin { capability: about["origin"].as_str().unwrap_or("").to_string(), ..origin }
+    };
+    let was = was.now(id);
+    if cuts > CUTS || was.prefs.plan() {
+        return None;
+    }
+    let origin =
+        Origin { kind: crate::next::KIND.into(), from: String::new(), once: String::new(), images: Vec::new(), commands: false, ..was };
+    let mut input = Input { cuts, ..Input::new(GO_ON.into(), origin, super::new_turn_id(), false) };
+    if own {
+        input.owe(id, &about["input"]);
+    }
+    Some((input, about))
 }
 
 /// 上一个大脑留下的都看一遍，接得着的接着做
@@ -132,28 +180,44 @@ fn claim(id: String) -> Option<Left> {
     let ledger = crate::ledger::held(&id);
     let kept = ledger.as_ref().map(|ledger| &ledger.words[..]).unwrap_or_default();
     let mut words: Vec<Option<Input>> = kept.iter().map(|(_, input)| Input::unpack(input).filter(Input::lasts)).collect();
-    // 有用户刚说的才接着排：只剩子智能体交回的，由用户点「接着做」
+    // 有用户刚说的才接着排：只剩子智能体交回的，由用户点「接着做」（开着「自动继续」的不用点）
     let fresh = |message: &Value| message[AT].as_i64().is_some_and(|at| now_ms() - at < FRESH);
     let said = kept.iter().zip(&words).any(|(kept, input)| fresh(&kept.0) && input.as_ref().is_some_and(|input| input.origin.is_person()));
+    let out = ledger.as_ref().map(|ledger| ledger.out.clone()).unwrap_or_default();
+    let mine = crate::draft::about(&sessions::going(&id), Some(&session.history));
+    // 刚轮到、还没开始就没了的
+    let start = kept.iter().map(|(_, input)| &input["about"]).find(|about| about.is_object()).cloned();
+    let (mut cut, mut about) = (None, start.clone().unwrap_or_default());
     if paused.is_none() && !said {
-        words.clear();
+        let goes_on = goes_on(&id);
+        if goes_on && (mine.is_some() || start.is_none()) {
+            let (input, was) = self::cut(&id, mine, &out).unzip();
+            (cut, about) = (input, was.unwrap_or_default());
+        }
+        if cut.is_none() && !(goes_on && start.is_some()) {
+            words.clear();
+        }
     }
     for ((_, value), input) in kept.iter().zip(&mut words) {
         if let Some(input) = input {
             input.owe(&id, value);
         }
     }
-    let team = ledger.as_ref().map(|ledger| crate::team::claim(&id, &ledger.out)).unwrap_or_default();
-    Some(Left { id, session, paused, input, ledger, team, words })
+    let team = crate::team::claim(&id, &out);
+    // 它自己说完了、派出去的还有停着能接的（或者别的会话还欠着回话）：等它们交回，不用另开一轮
+    if words.is_empty() && !sessions::going(&id).exists() && (!team.is_empty() || out.iter().any(|one| crate::between::awaited(one))) {
+        cut = None;
+    }
+    Some(Left { id, session, paused, input, ledger, team, words, cut, about })
 }
 
 fn resume(left: Left) {
-    let Left { id, mut session, paused, input, ledger, team, words } = left;
+    let Left { id, mut session, paused, input, ledger, team, words, cut, about } = left;
     let back: Vec<String> = team.iter().flat_map(|group| group.ids()).collect();
     let (mut lost, mut messages) = (None, Vec::new());
     if let Some(ledger) = ledger {
         let (out, gone) = ledger.out.iter().cloned().partition::<Vec<_>, _>(|one| back.contains(one) || crate::between::awaited(one));
-        if paused.is_none() && words.is_empty() && out.is_empty() {
+        if paused.is_none() && words.is_empty() && out.is_empty() && cut.is_none() {
             return; // 没有接得着的：放开，谁先读这段会话谁收进历史
         }
         lost = crate::team::lost(&id, &gone);
@@ -161,16 +225,17 @@ fn resume(left: Left) {
         ledger.take(&id, out);
     }
     let mut state = State::default();
-    let mut notes: Vec<Value> = Vec::new();
+    let (mut notes, mut waiting): (Vec<Value>, Vec<Input>) = Default::default();
     for (message, input) in messages.into_iter().zip(words.into_iter().chain(std::iter::repeat_with(|| None))) {
         match input {
-            Some(input) if input.interjected => state.interjections.push(input),
-            Some(input) => state.queue.push_back(input),
+            Some(input) => waiting.push(input),
             None => notes.push(message),
         }
     }
     let first = match (&paused, input) {
         (Some((_, paused)), Some(input)) => {
+            let (joins, later) = waiting.into_iter().partition(|input| input.interjected);
+            (state.interjections, state.queue) = (joins, Vec::into(later));
             // 没交回就没了的：它做完手上这一步就看到
             if let Some(lost) = lost.take() {
                 let origin = Origin::agent(input.origin.tools.clone(), input.origin.prefs.clone());
@@ -180,7 +245,7 @@ fn resume(left: Left) {
             state.request = paused.about["request"].as_str().unwrap_or("").to_string();
             state.rounds = paused.about["rounds"].as_u64().unwrap_or(0) as u32;
             // begin 里会再加一次
-            state.rounds -= u32::from(input.origin.kind == crate::next::KIND && state.rounds > 0);
+            state.rounds -= u32::from(input.next() && state.rounds > 0);
             // 子智能体等着的：没接回来的不算
             let still = |one: &&Value| one["data"]["agent"].as_str().is_none_or(|agent| back.iter().any(|id| id == agent));
             let waiting = paused.waiting.iter().filter(still).cloned().collect();
@@ -192,6 +257,10 @@ fn resume(left: Left) {
         _ => {
             // 断在半路的那一轮先收进历史，再是没交回的、只记下的
             let before = session.history.len();
+            let since = Instant::now();
+            while crate::draft::busy(&sessions::going(&id)) && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             session = Session::load(&id).unwrap_or(session);
             let broken = session.history.len() > before;
             session.history.extend(lost.take().map(|note| json!({ "role": "user", "content": note })));
@@ -200,12 +269,20 @@ fn resume(left: Left) {
                 eprintln!("会话 {id} 上次没轮到的话没存下来：{error}");
                 session.keep();
             }
-            // 没塞进去的补充先，再是排着的（同 work 里一轮做完时）
-            let mut waiting: Vec<Input> = std::mem::take(&mut state.interjections);
-            waiting.extend(std::mem::take(&mut state.queue));
+            // 单子上就是先后：刚轮到的、没塞进去的补充、排着的（同 work 里一轮做完时）
             let mut waiting = waiting.into_iter();
             let first = waiting.next().map(|input| Input { broken, ..input });
             state.queue = waiting.collect();
+            let given = |key: &str| about[key] == true;
+            state.request = about["request"].as_str().unwrap_or("").to_string();
+            state.rounds = about["rounds"].as_u64().unwrap_or(0) as u32;
+            (state.asks, state.keys, state.offers) = (given("asks"), given("keys"), given("offers"));
+            state.cuts = cut.as_ref().map_or(about["cuts"].as_u64().unwrap_or(0) as u32, |input| input.cuts);
+            // 有排着的（子智能体交回的）：断了的那一轮在它后面说一声就行（BROKEN）
+            let first = first.or(cut);
+            // begin 里会再加一次
+            state.rounds -= u32::from(state.rounds > 0 && first.as_ref().is_some_and(Input::next));
+            state.starting = first.clone();
             first
         }
     };
@@ -220,8 +297,9 @@ fn resume(left: Left) {
         state.text = first.text.clone();
         state.tools = first.origin.tools.clone();
         state.ask = first.origin.between.ask;
+        state.unasked = first.origin.kind == crate::next::KIND;
         state.cancel = Arc::new(AtomicBool::new(false));
-        if state.request.is_empty() && first.origin.kind != "agent" {
+        if state.request.is_empty() && first.origin.kind != "agent" && first.cuts == 0 {
             state.request = first.text.clone();
         }
     }

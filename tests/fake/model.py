@@ -124,6 +124,10 @@ class Handler(BaseHTTPRequestHandler):
         def said(m):
             return m["role"] == "user" and not m["content"].startswith("［工具图片］")
         last_user = [m for m in messages if said(m)][-1]["content"]
+        # 断在半路、自己接着做的那一轮：旁边放了 .again 的，当成交来的是里面写的
+        if "接着做完上一轮" in last_user and os.path.exists(LOG + ".again"):
+            with open(LOG + ".again", encoding="utf-8") as f:
+                last_user = f.read()
         # 「Responses 测试」：像 GPT-5.4 往后的模型，chat/completions 上不让工具和思考同时开
         if "Responses 测试" in last_user:
             payload = json.dumps({"error": {"message": "Function tools with reasoning_effort are not supported for fake in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": None}}).encode()

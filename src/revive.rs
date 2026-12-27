@@ -30,7 +30,7 @@ pub(super) fn note_down(agent: &Agent, group: &str, plan: Value) {
         "allowed": agent.allowed, "cwd": agent.cwd, "tools": agent.tools.to_json(), "origin": agent.origin,
         "prefs": agent.prefs.to_json(), "chat": agent.chat.to_json(), "turn": *agent.turn.lock().unwrap(), "deadline": agent.deadline,
         "history": *agent.history.lock().unwrap(), "round": agent.transcript.lock().unwrap().len(),
-        "request": mind::request_of(&agent.session), "group": group, "plan": plan,
+        "request": mind::request_of(&agent.session), "cuts": mind::cuts_of(&agent.session), "group": group, "plan": plan,
     });
     let dir = going(&agent.session);
     let _ = std::fs::create_dir_all(&dir);
@@ -93,6 +93,11 @@ impl Group {
     fn waiting(&self) -> impl Iterator<Item = (&Agent, &Value)> {
         self.members.iter().flat_map(|member| member.paused.iter().flat_map(|paused| &paused.waiting).map(|one| (&*member.agent, one)))
     }
+}
+
+/// 上一个大脑派出去、没交回的这几个（ids 是账上的）派的时候记的
+pub fn about(session: &str, ids: &[String]) -> Option<Value> {
+    ids.iter().find_map(|id| crate::draft::about(&going(session).join(id), None))
 }
 
 /// 上一个大脑派出去、没交回的这几个：有停在那儿等人的认领回来（ids 是账上的）

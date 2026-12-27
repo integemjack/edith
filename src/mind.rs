@@ -167,13 +167,20 @@ struct Input {
     said: Vec<String>,
     /// 排着它的时候在做的那一轮，大脑没了、断在半路（again.rs）
     broken: bool,
+    /// 上一轮断在半路，自己接着做它：连着第几回了（again.rs；0 不是）
+    cuts: u32,
 }
 
 impl Input {
     fn new(text: String, origin: Origin, turn: String, interjected: bool) -> Input {
         let item = if interjected { new_turn_id() } else { turn.clone() };
         let said = Some(origin.once.clone()).filter(|once| !once.is_empty()).into_iter().collect();
-        Input { text, origin, turn, interjected, item, said, broken: false }
+        Input { text, origin, turn, interjected, item, said, broken: false, cuts: 0 }
+    }
+
+    /// 自己开的下一块（next.rs）
+    fn next(&self) -> bool {
+        self.origin.kind == crate::next::KIND && self.cuts == 0
     }
 }
 
@@ -183,7 +190,7 @@ fn plain<'a>(origin: &Origin, text: &'a str) -> &'a str {
 }
 
 impl State {
-    /// 收下了还没轮到的，记一份（大脑没了接得回来，ledger.rs）：旁注、要塞进这一轮的、排着的
+    /// 收下了还没轮到的，记一份（大脑没了接得回来，ledger.rs）：旁注、刚轮到还没写进草稿的、要塞进这一轮的、排着的
     fn keep(&self, session: &str) {
         let one = |input: &Input| -> (Value, Value) {
             let key = if input.interjected { "edith.interjection" } else { "edith.input" };
@@ -197,17 +204,32 @@ impl State {
             (message, input.pack())
         };
         let notes = self.notes.iter().map(|note| (json!({ "role": "user", "content": note }), Value::Null));
-        crate::ledger::waiting(session, notes.chain(self.interjections.iter().map(one)).chain(self.queue.iter().map(one)).collect());
+        let starting = self.starting.iter().map(|input| {
+            let (message, mut input) = one(input);
+            input["about"] = self.about();
+            (message, input)
+        });
+        let waiting = self.interjections.iter().chain(&self.queue).map(one);
+        crate::ledger::waiting(session, notes.chain(starting).chain(waiting).collect());
+    }
+
+    /// 接着做时还要用的
+    fn about(&self) -> Value {
+        json!({ "asks": self.asks, "keys": self.keys, "offers": self.offers, "request": self.request, "rounds": self.rounds, "cuts": self.cuts })
     }
 
     /// 轮到这一段了；回叫停它用的
     fn begin(&mut self, input: &Input) -> Arc<AtomicBool> {
         self.over = false;
         self.next = None;
-        if input.origin.kind == crate::next::KIND {
+        if input.next() {
             self.rounds += 1;
             self.request = input.text.clone();
         }
+        if input.origin.kind != "agent" {
+            self.cuts = input.cuts;
+        }
+        self.unasked = input.origin.kind == crate::next::KIND;
         self.turn = input.turn.clone();
         self.text = input.text.clone();
         self.tools = input.origin.tools.clone();
@@ -280,6 +302,8 @@ struct State {
     /// 等着塞进这一轮的（还是原话，塞的时候再包）
     interjections: Vec<Input>,
     queue: VecDeque<Input>,
+    /// 轮到了、还没写进草稿的（在等能力起来、跑钩子）：这时大脑没了，照没轮到的算
+    starting: Option<Input>,
     /// 干活时来的「只记下」：这一轮存档时记进去
     notes: Vec<String>,
     /// 正在干的这一轮许可的工具（补充 / 打断只在不越过它时生效）
@@ -297,6 +321,10 @@ struct State {
     /// 这一轮说了接着做哪一块、该不该另开一段做；用户没再说话，已经自己接着做了几轮
     next: Option<(String, bool)>,
     rounds: u32,
+    /// 这件事断在半路、自己接着做过几回了（again.rs）
+    cuts: u32,
+    /// 正在干的这一轮是自己开的（next.rs、again.rs）
+    unasked: bool,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
     /// 说过的每一句的编号（Origin.once）；还没人问过是 None
@@ -322,6 +350,11 @@ fn unsay(session: &str, input: &Input) {
     if let Some(said) = SESSIONS.lock().unwrap().get_mut(session).and_then(|state| state.said.as_mut()) {
         said.retain(|once| !input.said.contains(once));
     }
+}
+
+/// 这件事断在半路、自己接着做过几回了（派出去的子智能体一起记着）
+pub fn cuts_of(session: &str) -> u32 {
+    SESSIONS.lock().unwrap().get(session).map_or(0, |state| state.cuts)
 }
 
 /// 这个会话里最近交来的原话（子智能体交回的不算）
@@ -532,6 +565,13 @@ pub fn current(session: &str) -> Option<(String, String)> {
     SESSIONS.lock().unwrap().get(session).filter(|state| state.working && !state.over).map(|state| (state.turn.clone(), state.text.clone()))
 }
 
+/// 在干的那一轮不是谁说了话才开的：自己接着做下一块（空的）；断在半路、自己接着做的，用户当初要的是什么
+pub fn unasked(session: &str) -> Option<String> {
+    let all = SESSIONS.lock().unwrap();
+    let state = all.get(session).filter(|state| state.working && state.unasked)?;
+    Some(if state.cuts > 0 { state.request.clone() } else { String::new() })
+}
+
 /// 有会话在干活（含派出去的子智能体）
 pub fn any_working() -> bool {
     let sessions: Vec<String> = {
@@ -561,6 +601,7 @@ pub fn stop(session: &str) -> Option<Vec<String>> {
     let waiting = std::mem::take(&mut state.interjections).into_iter().chain(std::mem::take(&mut state.queue));
     let unsaid = waiting.filter(|input| !["agent", "session"].contains(&input.origin.kind.as_str()) && input.origin.is_user());
     let unsaid = unsaid.map(|input| input.text).collect();
+    state.starting = None;
     state.keep(session);
     let running = state.ask;
     state.cancel.store(true, Ordering::Relaxed);
@@ -648,6 +689,9 @@ pub fn submit(
         (state.working, state.over) = (true, false);
         (state.turn, state.text) = (turn.clone(), text.to_string());
         state.cancel = Arc::new(AtomicBool::new(false));
+        // 先记下再答应「收下了」
+        state.starting = Some(input.clone());
+        state.keep(session);
         let session = session.to_string();
         std::thread::spawn(move || work(session, input, None));
         return Ok((Disposition::Started, Some(turn)));
@@ -675,6 +719,15 @@ pub fn submit(
     Ok(taken)
 }
 
+/// 这一轮写进草稿了，或者没做成：不算还没开始的了
+fn started(session: &str) {
+    if let Some(state) = SESSIONS.lock().unwrap().get_mut(session)
+        && state.starting.take().is_some()
+    {
+        state.keep(session);
+    }
+}
+
 /// 一个会话的活：一轮接一轮，直到没有排着的。again：头一轮是上一个大脑停在那儿等人的，接着做
 fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
     let mut input = first;
@@ -683,11 +736,16 @@ fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
         let turn = input.turn.clone();
         let again = again.take();
         if again.is_none() {
-            emit(&session_id, &turn, "turn.started", json!({ "text": input.text, "origin": input.origin.to_json() }));
+            let mut data = json!({ "text": input.text, "origin": input.origin.to_json() });
+            if let Some(request) = unasked(&session_id).filter(|request| !request.is_empty()) {
+                data["request"] = json!(request);
+            }
+            emit(&session_id, &turn, "turn.started", data);
         }
         let mut done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel, again))
             .unwrap_or_else(|message| json!({ "answer": "", "stopped": false, "error": message }));
         forget(&session_id);
+        started(&session_id);
         if let Some(state) = SESSIONS.lock().unwrap().get_mut(&session_id) {
             state.over = true;
         }
@@ -728,6 +786,7 @@ fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input::new(text, origin, new_turn_id(), true);
             input.said = leftovers.into_iter().flat_map(|item| item.said).collect();
+            state.starting = Some(input.clone());
             state.keep(&session_id);
             cancel = state.begin(&input);
             continue;
@@ -762,6 +821,7 @@ fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
         }
         // 排着时用户改选了模型、思考、工作方式：照现在选着的（同 Friday）
         input.origin = input.origin.now(&session_id);
+        state.starting = Some(input.clone());
         state.keep(&session_id);
         cancel = state.begin(&input);
     }
@@ -865,12 +925,12 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
     };
     let draft = again.or_else(|| {
         let about = if again::able(&session, input) {
-            let sessions = SESSIONS.lock().unwrap();
-            let (request, rounds) = sessions.get(session_id).map(|state| (state.request.clone(), state.rounds)).unwrap_or_default();
+            let mut about = SESSIONS.lock().unwrap().get(session_id).map(State::about).unwrap_or_else(|| json!({}));
             // 命令自己定了模型的，记的是它定的
             let input = Input { origin: Origin { prefs: prefs.clone(), ..input.origin.clone() }, ..input.clone() };
-            json!({ "input": input.pack(), "grants": grants.iter().map(|grant| grant.pack()).collect::<Vec<_>>(),
-                "asks": asks, "keys": keys, "offers": offers, "request": request, "rounds": rounds })
+            about["input"] = input.pack();
+            about["grants"] = grants.iter().map(|grant| grant.pack()).collect();
+            about
         } else {
             Value::Null
         };
@@ -902,6 +962,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
     if input.broken {
         text = format!("{text}\n\n{}", again::BROKEN);
     }
+    if input.cuts > 0 {
+        text = stamped(&input.origin, format!("{}\n{}", again::CUT, input.text));
+    }
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
     if paused.is_none()
         && !["agent", crate::next::KIND].contains(&input.origin.kind.as_str())
@@ -921,6 +984,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
             text = format!("{text}\n\n{note}");
         }
     }
+    // 交给模型之前先写下来：从这里起断了的，照断在半路的算
+    if let Some(draft) = draft.as_ref().filter(|_| paused.is_none()) {
+        draft.keep(0, &[brain::said(&text, &input.origin.images)]);
+    }
+    started(session_id);
     // Claude Code 的智能体跑的工具（只显示）：这一轮记下来，存进回答那条消息的 x_edith_tools（id、name、input、status、output、
     // offset = 它出现时这一轮已经写了多少字，网关按它插回文字中间）；同一个 id 后来的状态盖前面的
     let externals: Mutex<Vec<Value>> = Mutex::new(Vec::new());

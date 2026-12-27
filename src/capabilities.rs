@@ -148,7 +148,14 @@ fn live(id: &str) -> Map<String, Value> {
     let words = mind::waiting_words(id);
     // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
     if let Some((turn, text)) = mind::current(id) {
-        live.insert("turn".into(), json!({ "id": turn, "text": text }));
+        let mut turn = json!({ "id": turn, "text": text });
+        if let Some(request) = mind::unasked(id) {
+            turn["kind"] = json!(crate::next::KIND);
+            if !request.is_empty() {
+                turn["request"] = json!(request);
+            }
+        }
+        live.insert("turn".into(), turn);
         live.insert("waiting".into(), json!(mind::waiting(id)));
     }
     // 派出去、还没交回的有几件：它自己停下了也写着；它们停着等用户的

@@ -242,7 +242,7 @@ EDITH                                  能力
 
 | 方法 | 参数 | 回话 |
 |---|---|---|
-| `sessions.list` | `{delta?}` | `[{id, title, cwd, created, updated, working, turn?, waiting?, team?, more?, adding?, queue?}]`，新的在前；在干活的带 `turn: {id, text}`（哪一轮、交来的原话，后连上来的界面据此接着显示）和 `waiting: [{type, data}]`（停下来等着用户的，没有是空的；还没答的 `approval`、`question` 事件原样，后连上来的据此接着标、接着能答），派出去的子智能体、工作流还没交回的带 `team`（几件；主智能体自己停下了也有）和 `asking`（它们停着等用户批的，样子同 `waiting`，`data.agent` 是哪一个）、`resting`（它们在等额度恢复的 `[{agent, kind, resumeAt}]`，没有是空的；`sessions.retry` 也叫得动它们），连发给别的会话、等着回话的都算上、还没完的带 `more: true`，补充进这一轮、它还没看到的带 `adding: [{turn, text}]`，排着的带 `queue: [{turn, text}]`。给了 `delta: true` 就回 `{sessions, gone}`：和上次给这条连接的比，变了的那几行、没了的那几个 id；第一次是全部。会话多、线路慢时省得每轮都传整份。在别的会话下面的（会话里开的、`sessions.create` 带 `parent` 的）带 `parent`（上面那段的 id）和 `born`（什么时候开的，毫秒，几段排先后用）；上面那段删掉了的照样带着，当成最外面的列 |
+| `sessions.list` | `{delta?}` | `[{id, title, cwd, created, updated, working, turn?, waiting?, team?, more?, adding?, queue?}]`，新的在前；在干活的带 `turn: {id, text, kind?, request?}`（哪一轮、交来的原话，后连上来的界面据此接着显示；`kind` 是 `next` 的是它自己接着做的，断在半路接着做的带 `request`：用户原来要的是什么）和 `waiting: [{type, data}]`（停下来等着用户的，没有是空的；还没答的 `approval`、`question` 事件原样，后连上来的据此接着标、接着能答），派出去的子智能体、工作流还没交回的带 `team`（几件；主智能体自己停下了也有）和 `asking`（它们停着等用户批的，样子同 `waiting`，`data.agent` 是哪一个）、`resting`（它们在等额度恢复的 `[{agent, kind, resumeAt}]`，没有是空的；`sessions.retry` 也叫得动它们），连发给别的会话、等着回话的都算上、还没完的带 `more: true`，补充进这一轮、它还没看到的带 `adding: [{turn, text}]`，排着的带 `queue: [{turn, text}]`。给了 `delta: true` 就回 `{sessions, gone}`：和上次给这条连接的比，变了的那几行、没了的那几个 id；第一次是全部。会话多、线路慢时省得每轮都传整份。在别的会话下面的（会话里开的、`sessions.create` 带 `parent` 的）带 `parent`（上面那段的 id）和 `born`（什么时候开的，毫秒，几段排先后用）；上面那段删掉了的照样带着，当成最外面的列 |
 | `sessions.create` | `{cwd?, focus?, id?, instructions?, owner?, parent?, first?}` | 新会话 `{id, title, cwd, created, updated, owner?}`；`cwd` 默认焦点会话的工作目录（没有焦点用大脑的工作目录）；`focus: true` 顺便设成焦点；`id`：用这个 UUID（客户端先定好 id 再建，比如 Friday 的网关），这个 id 已经有了就回那段会话。全权的连接还能给：`instructions`——这段会话专用的系统提示，接在主智能体的后面（子智能体不带；存在会话里；这个 id 已经有了、给的又和存着的不一样时换成新的，下一轮起用它——Friday 助手的人设改了这样跟上）；`owner`——「#」开头的名下（如 `#assistant`），Friday 的会话列表不列（同分出去的另一支 `#branch`）；`parent`——开在哪段会话下面（见下面的 `parent`）。`first`：第一句，参数同 `sense`（不用给 `session`；全权的给了 `engine` 也记成这段用的模型），和建会话一次做完：没交成就连这段也不留，断在哪都不会剩一段空的。回话多一个 `first`：这回交没交（话里贴着密钥的还有 `secrets`，同 `sense`）——断开了拿同一个 `id` 再来一遍，说过了的不会说两遍 |
 | `sessions.get` | `{id, from?, before?, limit?, live?}` | 会话全文：上面的字段 + `history`（OpenAI 格式的历史）+ `working`（在干的那一轮的 id 或 `null`）+ `focus`。给了后三个里的任何一个就只回历史的一段，多回 `from`（从第几条开始）、`total`（一共几条）：`before` 之前的最后 `limit` 条，往前凑到一轮的开头（一轮不拆开，所以可能多给）；给了 `from` 就从那条起，不凑。`live: true`：正在干着的话多回 `live: {turn, n, events}`——这一轮到现在的事件（`{type, at, data}`，连着的 `text` / `thinking` 合成一段、`until` 是最后一块到的时候），半路打开的界面照事件的顺序过一遍就补上了；之后来的事件带着 `n`，小于等于这里的 `n` 的已经在里面 |
 | `sessions.focus` | `{id}` | `{focus}`：设焦点 |
@@ -264,7 +264,7 @@ EDITH                                  能力
 | `models.fallback` | `{mode?, id?, auto?}` | 额度用完时：`mode` 是 `switch`（换一个能用的接着做，默认）或 `wait`（等它恢复）；`id` + `auto` 定能不能自动换到那个模型。记在 `config.json` 的 `quotaFallback`、`disallowedSubAgentEngines`，和 Friday 是同一份 |
 | `models.agents` | `{id}` | 派出去的子智能体用哪个模型：空的 = 和对话一样（默认）、`auto` = 按活挑（查看用快的、动手用均衡的、难题用强的，主智能体也能点名）、其余是固定那个的 `id`。`models.list` 带 `details` 时在 `agents` 里。记在 `config.json` 的 `subAgentEngineID`，和 Friday 是同一份。想多深不看这个：一律按派活时说的 `work` / `thinking` 定，不超过这段对话选的 |
 | `sessions.retry` | `{id}` | 这段会话在等额度恢复：现在就再试一次。`{retrying}`，没在等的是 false |
-| `modes.default` | `{mode?, autoContinue?}` | `{mode, autoContinue}`。`autoContinue`（`config.json` 的同名那项，默认关）：一轮做完、模型说了还能接着做哪一块的，不等用户点，自己接着开一轮（来源的 `kind` 是 `next`；用户没再说话最多连着 5 轮，到了就停下等点；`apart` 的、计划模式里的不自己做）。`mode`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
+| `modes.default` | `{mode?, autoContinue?}` | `{mode, autoContinue}`。`autoContinue`（`config.json` 的同名那项，默认关）：一轮做完、模型说了还能接着做哪一块的，不等用户点，自己接着开一轮；大脑中途没了、断在半路的，起来后也自己接着做（来源的 `kind` 都是 `next`；用户没再说话最多连着 5 轮，到了就停下等点；`apart` 的、计划模式里的不自己做）。`mode`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
 | `prompt.own` | `{text?}` | `{text}`：用户自己写的那段系统提示，每段对话都带上、接在 EDITH 自己的后面；给了就先改，空的是不要了。和 Friday 设置里的「系统提示词」是同一份（`config.json` 的 `systemPrompt`） |
 | `prompt.stops` | `{key?, on?}` | `{items: [{key, title, on}]}`：哪些事停下来交给用户（`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`），加一样 `paid`（用按量计费的能力前先问）；给了 `key` 就先改成 `on`。和 Friday 设置里的是同一份（`config.json` 的 `userStopsOff`、`confirmPaidCalls`） |
 | `models.offered` | `{baseURL, apiKey?, secret?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用 `secret` 那把，再没有用接口地址相同的那个存着的；向量、生图、语音这些不能对话的不列 |
@@ -524,7 +524,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 
 | `type` | `data` | 什么时候 |
 |---|---|---|
-| `turn.started` | `{text, origin: {capability, kind, from}}` | 开始一轮：交来的原话、从哪来（`capability` 为空是终端里打的） |
+| `turn.started` | `{text, origin: {capability, kind, from}, request?}` | 开始一轮：交来的原话、从哪来（`capability` 为空是终端里打的）；大脑断在半路、起来后自己接着做的带 `request`（用户原来要的是什么） |
 | `input` | `{text, origin}` | 干活时补充的话塞进了这一轮（工具跑完、下一段请求之前；原话，同 `turn.started`） |
 | `text` | `{text}` | 回答的文字，一块块到（拼起来是这一段回答） |
 | `thinking` | `{text}` | 模型的思考（模型给了才有） |

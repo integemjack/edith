@@ -248,6 +248,20 @@ fn halted(text: &str, history: &[Value]) -> Option<(Paused, Value)> {
     Some((paused, again))
 }
 
+/// 没人在做、断在半路的：开头记的 about（不接着做的是空的）。history 是存档里的：做完存好了、只是没来得及删的，还没开始的，不算
+pub fn about(path: &Path, history: Option<&[Value]>) -> Option<Value> {
+    let mut file = File::options().read(true).write(true).open(path).ok()?;
+    file.try_lock().ok()?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    if history.is_some_and(|history| replay(&text, history).is_empty()) {
+        return None;
+    }
+    let head: Value = serde_json::from_str(text.lines().next()?).ok()?;
+    Some(head["about"].clone())
+}
+
 /// 没有大脑管着的一段停在那儿等什么：等用户的是 ("asks", approval / question)，大脑再起来会接着问；等额度的是 ("rests", 几点再试)
 pub fn waits(path: &Path) -> Option<(&'static str, String)> {
     let text = std::fs::read(path).ok()?;

@@ -1154,9 +1154,11 @@ fn clocks_follow_the_person_not_the_machine() {
     let zone = chrono::FixedOffset::east_opt(345 * 60).unwrap();
     let clock = || chrono::Utc::now().with_timezone(&zone).format("%Y年%-m月%-d日 | %H:").to_string();
     let last = || requests(&home).last().unwrap()["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-    let told = |clock: &str| {
-        let said = last();
-        assert!(clock.split('|').all(|part| said.contains(part)) && said.contains("，用户那边的时间；这台机器是"), "{clock} {said}");
+    // 正好跨过整点的，说之前、说之后的都算
+    let told = |before: &str| {
+        let (said, after) = (last(), clock());
+        let right = [before, &after].iter().any(|clock| clock.split('|').all(|part| said.contains(part)));
+        assert!(right && said.contains("，用户那边的时间；这台机器是"), "{before} {said}");
     };
     let before = clock();
     let mut desk = Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "utcOffset": 345 }));
@@ -2952,6 +2954,257 @@ fn everyone_who_waits_outlives_the_brain() {
     let once = |what: &str| assert_eq!(told.iter().filter(|text| text.contains(what)).count(), 1, "{what}：{told:?}");
     ["「甲」交回结果", "「乙」交回结果", "派出去的没做完"].into_iter().for_each(once);
     assert!(told.iter().any(|text| text.contains("没做完") && text.contains("「丙」")), "{told:?}");
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+}
+
+/// 断在半路、自己接着做的那几轮（用户的话里认）
+fn went_on(history: &[Value]) -> usize {
+    let own = |one: &&Value| one["role"] == "user" && one["content"].as_str().is_some_and(|text| text.contains("接着做完上一轮"));
+    history.iter().filter(own).count()
+}
+
+/// 做到一半大脑没了：开着「自动继续」的，再起来自己接着做完，模型知道是断了、先看看做到哪；连着断了两回的不再接，用户又说了话的重新数。
+/// 没开的、在计划模式的、断了一天多的，等用户点
+#[test]
+fn a_broken_turn_goes_on_by_itself() {
+    let (work, home) = scratch("goes-on");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let slow = if cfg!(windows) { "Start-Sleep 300" } else { "sleep 300" };
+    let half = chore("只聊天", &["echo 1 > first.txt", slow]);
+    let open = || Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "offers": true }));
+    let make = |desk: &mut Desk| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let row = |desk: &mut Desk, id: &str| {
+        let rows = desk.ask("sessions.list", json!({})).unwrap();
+        rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone()
+    };
+    // 做完第一件、正做着第二件
+    let begin = |desk: &mut Desk, id: &str, text: &str| {
+        desk.events.clear();
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user" })).unwrap();
+        desk.next("做完第一件", |message| message["params"]["type"] == "result" && message["params"]["session"] == id);
+    };
+    let ends = |history: &[Value]| {
+        let last = history.iter().rposition(|one| one["role"] == "user").unwrap();
+        history[last..].iter().any(|one| one["x_edith_steps"].to_string().contains("中途退出"))
+    };
+
+    // 没开的
+    let mut desk = open();
+    let id = make(&mut desk);
+    begin(&mut desk, &id, &half);
+    kill_brains(&home);
+    desk = open();
+    assert!(ends(&desk.history(&id)) && row(&mut desk, &id)["working"] == false);
+
+    // 开着的：接着做到又断了，再接，再断；第三回停下
+    desk.ask("modes.default", json!({ "autoContinue": true })).unwrap();
+    std::fs::write(home.join("requests.jsonl.again"), "慢很久").unwrap();
+    begin(&mut desk, &id, &half);
+    for round in 1..=2 {
+        let sent = requests(&home).len();
+        kill_brains(&home);
+        desk = open();
+        let turn = row(&mut desk, &id)["turn"].clone();
+        assert_eq!((&turn["kind"], &turn["text"]), (&json!("next"), &json!("接着做完上一轮")), "{round}：{turn}");
+        assert!(turn["request"].as_str().unwrap().starts_with("只聊天"), "用户当初要的还在：{turn}");
+        assert!(wait_until(30, || requests(&home).len() > sent), "没接着做");
+        let last = requests(&home).last().unwrap()["messages"].as_array().unwrap().clone();
+        let told = last.last().unwrap()["content"].as_str().unwrap();
+        assert!(told.starts_with("（这句不是用户新打的：上一轮做到一半 EDITH 意外退出了，用户开着「自动继续」。"), "{told}");
+        assert!(last.iter().any(|one| one["role"] == "tool"), "做过的带着：{last:?}");
+    }
+    kill_brains(&home);
+    desk = open();
+    let history = desk.history(&id);
+    assert!(went_on(&history) == 2 && ends(&history) && row(&mut desk, &id)["working"] == false, "{history:?}");
+
+    // 用户又说了话：重新数。这回接上做完了
+    std::fs::remove_file(home.join("requests.jsonl.again")).unwrap();
+    begin(&mut desk, &id, &half);
+    kill_brains(&home);
+    desk = open();
+    desk.rest(&id);
+    let history = desk.history(&id);
+    let last = history.last().unwrap();
+    assert!(went_on(&history) == 3 && last["role"] == "assistant" && !ends(&history), "{history:?}");
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+
+    // 计划模式里的（停在一半的是计划）、断了一天多的：等用户点
+    let (plan, old) = (make(&mut desk), make(&mut desk));
+    let asked = json!({ "session": plan, "text": "慢很久", "kind": "user", "mode": "plan" });
+    desk.ask("sense", asked).unwrap();
+    desk.next("说着", |message| message["params"]["type"] == "text" && message["params"]["session"] == plan);
+    begin(&mut desk, &old, &half);
+    kill_brains(&home);
+    let file = unfinished(&home).into_iter().find(|path| path.ends_with(format!("{old}.going"))).unwrap();
+    let day = Duration::from_secs(25 * 3600);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - day).unwrap();
+    desk = open();
+    for id in [&plan, &old] {
+        let history = desk.history(id);
+        assert!(went_on(&history) == 0 && ends(&history) && row(&mut desk, id)["working"] == false, "{history:?}");
+    }
+}
+
+/// 收下的那一刻就记着：能力还没起来、那一轮还没开始，大脑就没了，再起来照样做，不用谁点；补的一句、交回的结果也在
+#[test]
+fn what_was_just_taken_is_not_lost() {
+    let (work, home) = scratch("just-taken");
+    let model = fake_model(&home.join("requests.jsonl"));
+    configure_cap(&home, json!([]), "");
+    let file = home.join("capabilities.json");
+    let config = std::fs::read_to_string(&file).unwrap().replace("\"CAP_RECEIVES\"", "\"CAP_LATE\":\"3\",\"CAP_RECEIVES\"");
+    std::fs::write(&file, &config).unwrap();
+    let make = |desk: &mut Desk| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let say = |id: &str, text: &str, urgency: &str| json!({ "session": id, "text": text, "kind": "user", "urgency": urgency });
+    let texts = |history: &[Value]| -> Vec<String> {
+        history.iter().map(|one| one["content"].as_str().unwrap().lines().next().unwrap().to_string()).collect()
+    };
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = make(&mut desk);
+    assert_eq!(desk.ask("sense", say(&id, "原样回答：第一句", "queue")).unwrap()["disposition"], "started");
+    assert_eq!(desk.ask("sense", say(&id, "原样回答：第二句", "queue")).unwrap()["disposition"], "queued");
+    kill_brains(&home);
+    assert!(!std::fs::read_to_string(home.join("requests.jsonl")).unwrap_or_default().contains("第一句"), "已经开始了");
+    desk = Desk::attach(&home, model.port, &work);
+    let both = |history: &[Value]| history.len() == 4;
+    assert!(wait_until(60, || both(&desk.history(&id))), "{:?}", desk.history(&id));
+    desk.rest(&id);
+    assert_eq!(texts(&desk.history(&id)), ["原样回答：第一句", "第一句", "原样回答：第二句", "第二句"]);
+
+    // 交回来的那一轮：头一回断在主智能体做着的时候，第二回断在它还没开始的时候。开着「自动继续」的接着验收
+    desk.ask("modes.default", json!({ "autoContinue": true })).unwrap();
+    let id = make(&mut desk);
+    let quick = chore("子任务", &[if cfg!(windows) { "Start-Sleep 2" } else { "sleep 2" }]);
+    desk.say(&id, &format!("按活派活 {}", json!([{ "task": quick, "name": "快的" }])));
+    desk.events.clear();
+    desk.ask("sense", say(&id, "慢很久", "queue")).unwrap();
+    desk.next("说着", |message| message["params"]["type"] == "text" && message["params"]["session"] == id.as_str());
+    assert!(wait_until(30, || desk.agent(&id, "快的")["state"] == "done"));
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..2 {
+        kill_brains(&home);
+        desk = Desk::attach(&home, model.port, &work);
+        assert!(
+            desk.ask("sessions.list", json!({})).unwrap().as_array().unwrap().iter().any(|row| row["id"] == id && row["working"] == true)
+        );
+    }
+    desk.all_back(&id);
+    let history = desk.history(&id);
+    let back: Vec<&Value> = history.iter().filter(|one| one["role"] == "user" && one["content"].to_string().contains("交回结果")).collect();
+    assert_eq!(back.len(), 1, "{history:?}");
+    assert!(history.last().unwrap()["content"].as_str().unwrap().contains("验收通过"), "{history:?}");
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+}
+
+/// 断的是别的会话交来的那句：自己接着做完，回话照样送回去；交它的那段不用另外接
+#[test]
+fn a_broken_answer_is_still_owed() {
+    let (work, home) = scratch("goes-on-owed");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    desk.ask("modes.default", json!({ "autoContinue": true })).unwrap();
+    let make = |desk: &mut Desk| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let (from, to) = (make(&mut desk), make(&mut desk));
+    // 先起个名字：拿第一句当名字的话，里面带着「调用工具」「只聊天」的，假模型会当真
+    desk.ask("sessions.rename", json!({ "id": from, "title": "问的" })).unwrap();
+    let ask = json!({ "id": to[..8], "message": "慢很久" });
+    desk.events.clear();
+    desk.say(&from, &format!("调用工具 send_to_session 参数 {ask}"));
+    desk.next("说着", |message| message["params"]["type"] == "text" && message["params"]["session"] == to.as_str());
+    std::fs::write(home.join("requests.jsonl.again"), "原样回答：一共七个").unwrap();
+    kill_brains(&home);
+    desk = Desk::attach(&home, model.port, &work);
+    desk.all_back(&from);
+    let (asked, answered) = (desk.history(&from), desk.history(&to));
+    let back = |one: &Value| one["role"] == "user" && one["content"].as_str().is_some_and(|text| text.contains("一共七个"));
+    assert_eq!((went_on(&answered), went_on(&asked), asked.iter().filter(|one| back(one)).count()), (1, 0, 1), "{asked:?}");
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+}
+
+/// 断的是派出去的：主智能体知道哪几个没做完，重新派、验收；还停着等批准的照样等它自己的。排着的交回结果也不用用户点
+#[test]
+fn broken_helpers_go_on_by_themselves() {
+    let (work, home) = scratch("goes-on-team");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let asks = |message: &Value| message["method"] == "approve";
+    let slow = if cfg!(windows) { "Start-Sleep 300" } else { "sleep 300" };
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    desk.ask("modes.default", json!({ "autoContinue": true })).unwrap();
+    let make = |desk: &mut Desk| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let say = |id: &str, text: &str| json!({ "session": id, "text": text, "kind": "user", "mode": "auto" });
+    let hand_out = |desk: &mut Desk, id: &str, name: &str, command: &str| {
+        let tasks = json!([{ "task": chore("子任务", &[command]), "name": name }]);
+        desk.ask("sense", say(id, &format!("按活派活 {tasks}"))).unwrap();
+        desk.next("派完", done_in(id));
+    };
+    let told = |history: &[Value], what: &str| -> Vec<String> {
+        let said = history.iter().filter(|one| one["role"] == "user").filter_map(|one| one["content"].as_str());
+        said.filter(|text| text.contains(what)).map(str::to_string).collect()
+    };
+
+    // 主智能体说完了，派出去的在做
+    let id = make(&mut desk);
+    hand_out(&mut desk, &id, "慢的", slow);
+    let again = json!([{ "task": "子任务：再做一遍", "name": "再来" }]);
+    std::fs::write(home.join("requests.jsonl.again"), format!("按活派活 {again}")).unwrap();
+    kill_brains(&home);
+    desk = desk_that_asks(&home, model.port, &work);
+    assert!(wait_until(30, || desk.agents(&id).iter().any(|agent| agent["name"] == "再来")), "没接着派");
+    desk.all_back(&id);
+    let history = desk.history(&id);
+    assert_eq!((went_on(&history), told(&history, "派出去的没做完").len()), (1, 1), "{history:?}");
+    assert!(history.last().unwrap()["content"].as_str().unwrap().contains("验收通过"), "{history:?}");
+    std::fs::remove_file(home.join("requests.jsonl.again")).unwrap();
+
+    // 派出去的停在那儿等批准、主智能体自己断在半路：它自己接着做完，派出去的接着问
+    let id = make(&mut desk);
+    std::fs::write(work.join("a.txt"), "x").unwrap();
+    hand_out(&mut desk, &id, "清理的", &remove("a.txt"));
+    desk.next("来问", asks);
+    desk.events.clear();
+    desk.ask("sense", say(&id, "慢很久")).unwrap();
+    desk.next("说着", |message| message["params"]["type"] == "text" && message["params"]["session"] == id);
+    kill_brains(&home);
+    desk = desk_that_asks(&home, model.port, &work);
+    let asked = desk.next("又来问", asks);
+    desk.rest(&id);
+    let history = desk.history(&id);
+    assert_eq!(went_on(&history), 1, "{history:#?}");
+    desk.decide(&asked, "allow");
+    desk.next("验收", done_in(&id));
+    desk.all_back(&id);
+    let history = desk.history(&id);
+    assert!(went_on(&history) == 1 && told(&history, "交回结果").len() == 1 && !work.join("a.txt").exists(), "{history:?}");
+
+    // 只是派出去的在等：主智能体没有要接着做的
+    let id = make(&mut desk);
+    std::fs::write(work.join("b.txt"), "x").unwrap();
+    hand_out(&mut desk, &id, "清理的", &remove("b.txt"));
+    desk.next("来问", asks);
+    kill_brains(&home);
+    desk = desk_that_asks(&home, model.port, &work);
+    let asked = desk.next("又来问", asks);
+    desk.decide(&asked, "allow");
+    desk.next("验收", done_in(&id));
+    desk.all_back(&id);
+    assert_eq!(went_on(&desk.history(&id)), 0);
+
+    // 交回的排在断了的那一轮后面：接着轮到它，说一声前面那件没做完
+    let id = make(&mut desk);
+    hand_out(&mut desk, &id, "快的", if cfg!(windows) { "Start-Sleep 2" } else { "sleep 2" });
+    desk.events.clear();
+    desk.ask("sense", say(&id, "慢很久")).unwrap();
+    desk.next("说着", |message| message["params"]["type"] == "text" && message["params"]["session"] == id);
+    assert!(wait_until(30, || desk.agent(&id, "快的")["state"] == "done"));
+    std::thread::sleep(Duration::from_millis(300));
+    kill_brains(&home);
+    desk = desk_that_asks(&home, model.port, &work);
+    desk.all_back(&id);
+    let history = desk.history(&id);
+    let back = told(&history, "交回结果");
+    assert!(went_on(&history) == 0 && back.len() == 1 && back[0].contains("把它接着做完，再做这一句"), "{history:?}");
+    assert!(history.last().unwrap()["content"].as_str().unwrap().contains("验收通过"), "{history:?}");
     assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
 }
 

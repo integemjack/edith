@@ -663,6 +663,11 @@ const IMAGE_PREFIX: &str = "file://";
 
 /// 带图的用户消息：图记路径。模型看不了图也照样记（发请求时 inline_images 换成写着路径的一句话，模型能照路径调 analyze_image；
 /// 存档里留着图，换成能看图的模型时还能看）
+/// 用户那条消息
+pub fn said(text: &str, images: &[String]) -> Value {
+    json!({ "role": "user", "content": user_content(text, images) })
+}
+
 fn user_content(text: &str, images: &[String]) -> Value {
     if images.is_empty() {
         return json!(text);
@@ -1287,8 +1292,7 @@ pub fn run(
     on: &mut dyn FnMut(Event),
     interject: &mut dyn FnMut() -> Vec<String>,
 ) -> Turn {
-    let said = json!({ "role": "user", "content": user_content(user_text, images) });
-    carry_on(model, history, vec![said], (&[], &[]), cwd, cancel, context, on, interject)
+    carry_on(model, history, vec![said(user_text, images)], (&[], &[]), cwd, cancel, context, on, interject)
 }
 
 /// 从接上了 messages 的地方往下干。held：停在那儿等人时大脑没了，手上还没做的几个工具（停在第一个上）、前面几个给的图
