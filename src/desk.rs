@@ -1004,8 +1004,9 @@ pub fn settled_engine(id: &str) -> Option<String> {
 
 /// 另外加的目录：写全、没有重复、不是工作目录自己。新加的要真有这个目录，以前加的不在了照样留着
 fn settle_dirs(given: Vec<String>, had: &[String]) -> Result<Vec<String>, String> {
-    let slash = |dir: &str| crate::tools::slash_path(Path::new(dir));
-    let same = |a: &str, b: &str| slash(a) == slash(b);
+    // Windows 上同一个目录有长短两种写法：比真正在哪；不在了的比字面
+    let real = |dir: &str| crate::tools::slash_path(&std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()));
+    let same = |a: &str, b: &str| real(a) == real(b);
     let mut out: Vec<String> = Vec::new();
     for dir in given {
         let dir = match dir.strip_prefix("~/") {
