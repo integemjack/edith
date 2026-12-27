@@ -156,6 +156,41 @@ fn ticket(ask: &Ask) -> String {
     format!("{TICKET}{}:{}", ask.to, ask.n)
 }
 
+/// 大脑没了接得回来：还欠着的那一句（again.rs）
+pub fn pack(n: u64) -> Value {
+    let asks = ASKS.lock().unwrap();
+    let Some(ask) = asks.iter().find(|ask| ask.n == n) else { return Value::Null };
+    json!({ "n": ask.n, "from": ask.from, "tools": ask.tools.to_json(), "prefs": ask.prefs.to_json(), "hops": ask.hops, "cause": ask.cause })
+}
+
+/// 接回来：to 还欠着 from 这一句
+pub fn unpack(to: &str, value: &Value) -> Option<u64> {
+    let ask = Ask {
+        n: value["n"].as_u64()?,
+        from: value["from"].as_str().filter(|from| sessions::exists(from))?.to_string(),
+        to: to.to_string(),
+        tools: Tools::parse(&value["tools"])?,
+        prefs: Prefs::from_params(&value["prefs"]),
+        hops: value["hops"].as_u64().unwrap_or(0) as u32,
+        cause: value["cause"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(),
+        done: false,
+        said: String::new(),
+        settled: false,
+        cut: false,
+        quiet: false,
+        leaving: false,
+    };
+    let n = ask.n;
+    NEXT.fetch_max(n + 1, Ordering::Relaxed);
+    ASKS.lock().unwrap().push(ask);
+    Some(n)
+}
+
+/// 单子上这一张还等得到回话
+pub fn awaited(ticket: &str) -> bool {
+    ASKS.lock().unwrap().iter().any(|ask| self::ticket(ask) == ticket)
+}
+
 /// 是不是同一段会话发来的
 pub fn same(one: u64, other: u64) -> bool {
     let asks = ASKS.lock().unwrap();

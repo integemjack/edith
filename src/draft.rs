@@ -4,6 +4,10 @@
 //! 一行一条：开头 `{"start":…,"first":{…}}`（存档里已经有几条、第一条用户消息上要记的 x_ 键），`{"message":{…}}` 是接上的一条，`{"step":{…}}` 是做完的一步，`{"said":[…]}` 是塞进来的几句的编号，
 //! `{"text":"…"}` 是还没成一条的回答（后面来了 message 就作废）。做的那个大脑一直锁着它，拿得到锁就是没人在做了；
 //! 锁不了的盘（有的网络盘）不记，还是原来那样。
+//!
+//! 停下来等人的（批准、回答、密钥、额度）手上没有做到一半的事，大脑没了也接得着：等着时最后一行是 `{"paused":{…}}`（手上还没做的几个工具调用、
+//! 界面看得到的事件、在等什么），等到了接一行 `{"paused":null}`。大脑起来时把停着的认领走（[`paused`]、again.rs），同一轮接着等；
+//! 开头那行的 `about` 是接着做要的（没有的不接着做）。
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -33,17 +37,27 @@ struct State {
     wrote: Instant,
     /// 塞进来的几句的编号：等话写下来时一起写，不会编号在、话没了
     said: Vec<String>,
+    /// 停下来时一起记的：手上还没做的几个工具调用（和前面几个给的图）、到现在的用量；事件写过几件了
+    batch: Value,
+    stats: Value,
+    events: usize,
+}
+
+impl State {
+    fn new(file: File, kept: usize, events: usize) -> State {
+        let (text, said) = Default::default();
+        State { file, kept, text, wrote: Instant::now(), said, batch: Value::Null, stats: Value::Null, events }
+    }
 }
 
 impl Draft {
     /// 开始记。别的大脑正在这段会话里干活、盘锁不了：None
-    pub fn begin(path: PathBuf, start: usize, first: Value) -> Option<Draft> {
+    pub fn begin(path: PathBuf, start: usize, first: Value, about: Value) -> Option<Draft> {
         let file = File::options().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
         file.try_lock().ok()?;
         file.set_len(0).ok()?;
-        let draft =
-            Draft { path, state: Mutex::new(State { file, kept: 0, text: String::new(), wrote: Instant::now(), said: Vec::new() }) };
-        draft.state.lock().unwrap().put(&[json!({ "start": start, "first": first })]);
+        let draft = Draft { path, state: Mutex::new(State::new(file, 0, 0)) };
+        draft.state.lock().unwrap().put(&[json!({ "start": start, "first": first, "about": about })]);
         Some(draft)
     }
 
@@ -70,6 +84,37 @@ impl Draft {
     /// 做完的一步（工具的成败、用了多久）
     pub fn step(&self, step: &Value) {
         self.state.lock().unwrap().put(&[json!({ "step": step })]);
+    }
+
+    /// 手上还有这几个工具没做，前面几个给了这些图；都做完了给空的
+    pub fn batch(&self, calls: &[Value], images: &[String]) {
+        self.state.lock().unwrap().batch = if calls.is_empty() { Value::Null } else { json!({ "calls": calls, "images": images }) };
+    }
+
+    /// 做完一个，结果先写下来（同一批的都做完才接上，keep 那时不再写）
+    pub fn result(&self, message: &Value) {
+        let mut state = self.state.lock().unwrap();
+        state.kept += 1;
+        state.put(&[json!({ "message": message })]);
+    }
+
+    pub fn stats(&self, stats: &Value) {
+        self.state.lock().unwrap().stats = stats.clone();
+    }
+
+    /// 停下来等人了。live 是界面看得到的这一轮：{n, events, waiting}
+    pub fn pause(&self, live: &Value) {
+        let mut state = self.state.lock().unwrap();
+        let events: Vec<Value> = live["events"].as_array().into_iter().flatten().skip(state.events).cloned().collect();
+        state.events += events.len();
+        let paused =
+            json!({ "events": events, "n": live["n"], "waiting": live["waiting"], "batch": state.batch, "stats": state.stats, "tries": 0 });
+        state.put(&[json!({ "paused": paused })]);
+    }
+
+    /// 等到了：先写下来再去做，不会做了又问一遍
+    pub fn go_on(&self) {
+        self.state.lock().unwrap().put(&[json!({ "paused": null })]);
     }
 
     /// 做完、存好了（没调就没了的——没存成、中途崩了——留给下次读这段会话的接）
@@ -119,6 +164,75 @@ pub fn adopt(path: PathBuf, history: &[Value]) -> Option<Left> {
     let text = String::from_utf8_lossy(&text);
     let messages = replay(&text, history);
     Some(Left { messages, path, file })
+}
+
+/// 停在那儿等人的一轮
+#[derive(Debug, PartialEq)]
+pub struct Paused {
+    pub first: Value,
+    pub about: Value,
+    /// 这一轮到现在接上的
+    pub messages: Vec<Value>,
+    pub said: Vec<String>,
+    /// 界面看得到的这一轮（mind.rs 的 Live）
+    pub events: Vec<Value>,
+    pub n: u64,
+    pub waiting: Vec<Value>,
+    /// 手上还没做的几个工具调用（停在第一个上；空的是停在两步之间）、前面几个给的图
+    pub calls: Vec<Value>,
+    pub images: Vec<String>,
+    pub stats: Value,
+}
+
+/// 认领了还没等到人就又没了，连着这么多回的不再接：别是接它把大脑弄没的
+const TRIES: u64 = 3;
+
+/// 上一个大脑没了时停在那儿等人的：认领来接着写（一直锁着，别人读这段会话时接不走）。history 是存档里的
+pub fn paused(path: PathBuf, history: &[Value]) -> Option<(Draft, Paused)> {
+    let mut file = File::options().read(true).write(true).open(&path).ok()?;
+    file.try_lock().ok()?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    let (paused, again) = halted(&String::from_utf8_lossy(&text), history)?;
+    let mut state = State::new(file, paused.messages.len(), paused.events.len());
+    state.put(&[json!({ "paused": again })]);
+    Some((Draft { path, state: Mutex::new(state) }, paused))
+}
+
+/// 最后一行写着停在那儿、能接着做、存档还是停下时的样子；认领时再写一遍的（记着第几回了）
+fn halted(text: &str, history: &[Value]) -> Option<(Paused, Value)> {
+    let lines = text.strip_suffix('\n')?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>().ok()?;
+    let (head, last) = (lines.first()?, &lines.last()?["paused"]);
+    let tries = last["tries"].as_u64()?;
+    if tries >= TRIES || !head["about"].is_object() || head["start"].as_u64() != Some(history.len() as u64) {
+        return None;
+    }
+    let mut again = last.clone();
+    (again["events"], again["tries"]) = (json!([]), json!(tries + 1));
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let texts = |value: &Value| value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let paused = Paused {
+        first: head["first"].clone(),
+        about: head["about"].clone(),
+        messages: lines.iter().filter(|line| line["message"].is_object()).map(|line| line["message"].clone()).collect(),
+        said: lines.iter().flat_map(|line| texts(&line["said"])).collect(),
+        events: lines.iter().flat_map(|line| list(&line["paused"]["events"])).collect(),
+        n: last["n"].as_u64().unwrap_or(0),
+        waiting: list(&last["waiting"]),
+        calls: list(&last["batch"]["calls"]),
+        images: texts(&last["batch"]["images"]),
+        stats: last["stats"].clone(),
+    };
+    Some((paused, again))
+}
+
+/// 没有大脑管着的一段，停在那儿等用户什么（approval、question）：大脑再起来会接着问
+pub fn asks(path: &Path) -> Option<String> {
+    let text = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let line = |line: Option<&str>| line.and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or_default();
+    let (head, last) = (line(text.lines().next()), line(text.lines().next_back()));
+    head["about"].as_object().and(last["paused"]["waiting"][0]["type"].as_str()).map(str::to_string)
 }
 
 pub struct Left {
@@ -184,13 +298,13 @@ mod tests {
         let path = std::env::temp_dir().join(format!("edith-draft-{}.going", uuid::Uuid::new_v4()));
         let user = json!({ "role": "user", "content": "查一下" });
         let call = json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "a", "type": "function", "function": { "name": "run_shell", "arguments": "{}" } }] });
-        let draft = Draft::begin(path.clone(), 1, json!({ "x_edith_turn": 2 })).unwrap();
+        let draft = Draft::begin(path.clone(), 1, json!({ "x_edith_turn": 2 }), Value::Null).unwrap();
         draft.keep(0, std::slice::from_ref(&user));
         draft.state.lock().unwrap().wrote -= EVERY;
         draft.text("先看看");
         draft.keep(0, &[user.clone(), call.clone()]);
         // 在做着：别人接不走，也开不了第二份
-        assert!(adopt(path.clone(), &[]).is_none() && Draft::begin(path.clone(), 0, json!({})).is_none());
+        assert!(adopt(path.clone(), &[]).is_none() && Draft::begin(path.clone(), 0, json!({}), Value::Null).is_none());
         draft.step(&json!({ "type": "tool", "call": "a", "ok": false }));
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         draft.done();
@@ -216,5 +330,53 @@ mod tests {
         assert_eq!(left.messages.len(), 3);
         left.done();
         assert!(adopt(path, &[]).is_none());
+    }
+
+    #[test]
+    fn stopped_for_the_person_is_kept_as_it_was() {
+        let path = std::env::temp_dir().join(format!("edith-draft-{}.going", uuid::Uuid::new_v4()));
+        let (user, call) =
+            (json!({ "role": "user", "content": "清一下" }), json!({ "role": "assistant", "tool_calls": [{ "id": "a" }, { "id": "b" }] }));
+        let draft = Draft::begin(path.clone(), 1, json!({ "x_edith_turn": 2 }), json!({ "input": {} })).unwrap();
+        draft.keep(0, &[user.clone(), call.clone()]);
+        draft.batch(&[json!({ "id": "a" }), json!({ "id": "b" })], &[]);
+        draft.result(&json!({ "role": "tool", "tool_call_id": "a", "content": "好了" }));
+        draft.batch(&[json!({ "id": "b" })], &["图".into()]);
+        let live = |events: &[&str], waiting: Value| json!({ "events": events, "n": events.len(), "waiting": waiting });
+        draft.pause(&live(&["说了", "做了"], json!([{ "type": "approval", "data": { "call": "b" } }])));
+        drop(draft);
+        assert_eq!(asks(&path).as_deref(), Some("approval"));
+        let old = [json!({ "role": "user", "content": "以前的" })];
+        assert!(paused(path.clone(), &[]).is_none(), "存档不是停下时的样子了");
+        for n in 0..=TRIES {
+            let again = paused(path.clone(), &old);
+            assert_eq!(again.is_some(), n < TRIES, "起来几回都没等到人就又没了：不再接");
+            let Some((draft, again)) = again else { break };
+            assert!(paused(path.clone(), &old).is_none() || cfg!(not(any(unix, windows))), "认领了的别人接不走");
+            assert_eq!((again.messages.len(), &again.messages[2]["content"], &again.first["x_edith_turn"]), (3, &json!("好了"), &json!(2)));
+            assert_eq!(
+                (again.events.len(), again.n, again.calls, again.images),
+                (2, 2, vec![json!({ "id": "b" })], vec!["图".to_string()])
+            );
+            drop(draft);
+        }
+        // 等到了、去做了：断在这以后的不接；又停下来等的只记新的几件
+        std::fs::remove_file(&path).unwrap();
+        let draft = Draft::begin(path.clone(), 1, json!({}), json!({ "input": {} })).unwrap();
+        draft.keep(0, &[user, call]);
+        draft.pause(&live(&["说了"], json!([])));
+        draft.go_on();
+        draft.pause(&live(&["说了", "做了"], json!([])));
+        let text = std::fs::read(&path);
+        draft.go_on();
+        drop(draft);
+        assert!(paused(path.clone(), &old).is_none() && asks(&path).is_none());
+        if let Ok(text) = text {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(paused(path.clone(), &old).unwrap().1.events, [json!("说了"), json!("做了")]);
+        }
+        std::fs::remove_file(path).unwrap();
+        // 不接的（终端里打的）没有 about
+        assert!(halted("{\"about\":null,\"start\":0}\n{\"paused\":{\"tries\":0}}\n", &[]).is_none());
     }
 }

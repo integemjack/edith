@@ -106,9 +106,26 @@ impl Context {
         self.prefs.now(&self.session).mode
     }
 
+    /// 停下来等用户（批准、回答、密钥、额度）了：这一刻记进草稿，大脑没了也接得着（draft.rs）。还给的丢掉时是等到了。
+    /// 派出去的子智能体不记
+    pub fn hold(&self) -> Option<Hold> {
+        let draft = self.draft.clone()?;
+        draft.pause(&crate::mind::standing(&self.session)?);
+        Some(Hold(draft))
+    }
+
     /// 用户给这段会话另外加的目录（派出去的子智能体也算在里面）
     pub fn dirs(&self) -> Vec<String> {
         crate::desk::chosen_prefs(&self.session).dirs.or_else(|| self.prefs.dirs.clone()).unwrap_or_default()
+    }
+}
+
+/// 停着等（Context::hold）
+pub struct Hold(std::sync::Arc<crate::draft::Draft>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.go_on();
     }
 }
 
@@ -159,8 +176,18 @@ impl Prefs {
                 .get("dirs")
                 .and_then(Value::as_array)
                 .map(|dirs| dirs.iter().filter_map(Value::as_str).filter(|dir| !dir.trim().is_empty()).map(str::to_string).collect()),
-            chosen: None,
+            chosen: params.get("chosen").filter(|chosen| chosen.is_object()).map(|chosen| std::sync::Arc::new(Prefs::from_params(chosen))),
         }
+    }
+
+    /// from_params 认得的样子（chosen 也带着）
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({ "mode": self.mode, "thinking": self.thinking, "engine": self.engine, "team": self.team,
+            "toolRounds": self.tool_rounds, "dirs": self.dirs });
+        if let Some(chosen) = &self.chosen {
+            value["chosen"] = chosen.to_json();
+        }
+        value
     }
 
     /// 交来之后用户在会话上改选了哪几样，那几样照现在的；没改的照交来时给的
@@ -1075,6 +1102,8 @@ fn out_of_quota(
         kind: kind_name(kind).to_string(),
         resume_at: planned.resume_at.to_rfc3339(),
     });
+    // Claude Code 的不记：它自己的智能体做到哪了接不回来
+    let _held = (!is_agent_power(model)).then(|| context.hold());
     let mut seconds = (planned.resume_at - now).num_milliseconds().max(0) as f64 / 1000.0;
     // 测试用：最多等这么多秒（真用时没有这个变量）
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
@@ -1237,12 +1266,30 @@ pub fn run(
     on: &mut dyn FnMut(Event),
     interject: &mut dyn FnMut() -> Vec<String>,
 ) -> Turn {
+    let said = json!({ "role": "user", "content": user_content(user_text, images) });
+    carry_on(model, history, vec![said], (&[], &[]), cwd, cancel, context, on, interject)
+}
+
+/// 从接上了 messages 的地方往下干。held：停在那儿等人时大脑没了，手上还没做的几个工具（停在第一个上）、前面几个给的图
+#[allow(clippy::too_many_arguments)]
+pub fn carry_on(
+    model: &Model,
+    history: Vec<Value>,
+    messages: Vec<Value>,
+    held: (&[Value], &[String]),
+    cwd: &Path,
+    cancel: &AtomicBool,
+    context: &Context,
+    on: &mut dyn FnMut(Event),
+    interject: &mut dyn FnMut() -> Vec<String>,
+) -> Turn {
     let mut model = model.clone();
     // v2.86 按需工具按原样历史里调过的算（主智能体：会话存档；子智能体：它自己的历史）+ 这一段调的
     let mut calls: Vec<Value> = match &context.prior_calls {
         Some(prior) => prior.to_vec(),
         None => calls_of(&history),
     };
+    calls.extend(calls_of(&messages));
     let mut settings = settle(&model, cwd, context, &calls);
     let mut brain = Loop::new(loop_config(&model), history);
     brain.begin(settings.clone());
@@ -1250,7 +1297,9 @@ pub fn run(
     if context.me.is_none() {
         brain.fold_from_here();
     }
-    brain.append(vec![json!({ "role": "user", "content": user_content(user_text, images) })]);
+    let said = messages.iter().rev().filter(|message| message["role"] == "assistant").filter_map(|message| message["content"].as_str());
+    let mut answer = said.into_iter().find(|text| !text.trim().is_empty()).unwrap_or("").to_string();
+    brain.append(messages);
     let finish = |brain: &Loop, model: &Model, answer: String, error: Option<String>, stopped: bool| Turn {
         model: model.clone(),
         history: brain.history().to_vec(),
@@ -1266,10 +1315,109 @@ pub fn run(
             draft.keep(before, brain.appended());
         }
     };
-    let mut answer = String::new();
     // 2026-11-26 这一轮带图用了能不能看图还没确认的模型、接口收了图（做完时等核对的结果，images_dropped）
     let mut unverified = false;
     let mut stuck = Stuck::default();
+    // 做手上这几个工具，结果接回去；返回的是到此为止了。given：接着做的，前面几个给的图
+    let mut act = |brain: &mut Loop,
+                   settings: &mut Settings,
+                   model: &Model,
+                   answer: &str,
+                   todo: &Value,
+                   given: Option<&[String]>,
+                   on: &mut dyn FnMut(Event),
+                   interject: &mut dyn FnMut() -> Vec<String>|
+     -> Option<Turn> {
+        keep(brain);
+        let mut results = Vec::new();
+        crate::tools::set_vision(sees(model));
+        crate::tools::take_images();
+        let mut images: Vec<String> = given.map(<[String]>::to_vec).unwrap_or_default();
+        let (doing, begun) = (Stuck::calls_of(todo), std::time::Instant::now());
+        let blocked = stuck.blocks(&doing);
+        let todo = todo.as_array().map(Vec::as_slice).unwrap_or_default();
+        for (at, call) in todo.iter().enumerate() {
+            let id = call["id"].as_str().unwrap_or("").to_string();
+            let name = call["name"].as_str().unwrap_or("").to_string();
+            let arguments = call["arguments"].as_object().cloned().unwrap_or_default();
+            // 接着做的那一个，界面上已经有了
+            if at > 0 || given.is_none() {
+                on(Event::Tool { id: id.clone(), name: name.clone(), arguments: Value::Object(arguments.clone()) });
+            }
+            if let Some(draft) = &context.draft {
+                draft.batch(&todo[at..], &images);
+            }
+            crate::tools::take_lines();
+            let outcome = if let Some(rejected) = call["rejected"].as_str() {
+                Outcome { ok: false, text: rejected.to_string() }
+            } else if cancel.load(Ordering::Relaxed) {
+                Outcome { ok: false, text: "（用户停下了，没有执行）".into() }
+            } else if blocked {
+                let times = stuck.times;
+                Outcome {
+                    ok: false,
+                    text: format!(
+                        "没有执行：这一步和前面 {times} 次一模一样，结果也一样。换个做法；是在等什么就先等一会儿（sleep）再看；做不下去就直接说卡在哪"
+                    ),
+                }
+            } else if name == crate::history::NAME && context.me.is_none() {
+                // v2.86 看这段会话较早的原文：存档 + 这一轮还没存的
+                crate::history::run(&arguments, context, brain.appended())
+            } else {
+                execute(&id, &name, &arguments, cwd, cancel, context)
+            };
+            let lines = crate::tools::take_lines();
+            images.extend(crate::tools::take_images());
+            on(Event::Result { id: id.clone(), name: name.clone(), ok: outcome.ok, text: outcome.text.clone(), lines });
+            if let Some(draft) = &context.draft {
+                draft.result(&json!({ "role": "tool", "tool_call_id": id, "name": name, "content": outcome.text }));
+            }
+            results.push((id, name, outcome.text));
+        }
+        if let Some(draft) = &context.draft {
+            draft.batch(&[], &[]);
+        }
+        let texts = results.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        stuck.note(doing, texts, begun.elapsed().as_secs() < 2);
+        let added: Vec<Value> = interject().into_iter().map(|text| json!({ "role": "user", "content": text })).collect();
+        if !added.is_empty() {
+            on(Event::Notice(format!("收到 {} 段补充，接着做时一起考虑", added.len())));
+        }
+        // 截图：跟在工具结果后面一条用户消息（图片记路径、发请求时才读成 base64；较早的截图 friday-core 换成一句话）
+        let image_message = (!images.is_empty()).then(|| {
+            let mut parts: Vec<Value> =
+                images.iter().map(|path| json!({ "type": "image_url", "image_url": { "url": format!("{IMAGE_PREFIX}{path}") } })).collect();
+            parts.push(json!({ "type": "text", "text": format!("{}上面是工具给的图", friday_core::engine_loop::IMAGE_MARKER) }));
+            json!({ "role": "user", "content": parts })
+        });
+        let wanted: Vec<Value> = added.iter().filter_map(crate::between::wanted).collect();
+        brain.tool_results(results, images.len(), image_message, added, None);
+        if stuck.times >= Stuck::STOP {
+            return Some(finish(
+                brain,
+                model,
+                answer.to_string(),
+                Some(format!("模型连着 {} 次做一模一样的一步，先停下了：换个说法，或者换个模型", stuck.times)),
+                false,
+            ));
+        }
+        // 这一步取回了工具（load_tools）、或者调了还没给的按需工具：下一段请求就给它们
+        if let Some(last) = brain.appended().iter().rev().find(|message| message["tool_calls"].is_array()) {
+            calls.extend(calls_of(std::slice::from_ref(last)));
+        }
+        calls.extend(wanted);
+        let tools_next = tool_specs(context, &calls);
+        if tools_next.len() != settings.tools.len() {
+            settings.tools = tools_next;
+            brain.configure(settings.clone());
+        }
+        None
+    };
+    if !held.0.is_empty()
+        && let Some(turn) = act(&mut brain, &mut settings, &model, &answer, &json!(held.0), Some(held.1), on, interject)
+    {
+        return turn;
+    }
     loop {
         if cancel.load(Ordering::Relaxed) {
             return finish(&brain, &model, answer, None, true);
@@ -1395,75 +1543,8 @@ pub fn run(
                 return finish(&brain, &model, answer, None, cancel.load(Ordering::Relaxed));
             }
         }
-        keep(&brain);
-        let mut results = Vec::new();
-        crate::tools::set_vision(sees(&model));
-        crate::tools::take_images();
-        let mut images: Vec<String> = Vec::new();
-        let (doing, begun) = (Stuck::calls_of(&decision["calls"]), std::time::Instant::now());
-        let blocked = stuck.blocks(&doing);
-        for call in decision["calls"].as_array().into_iter().flatten() {
-            let id = call["id"].as_str().unwrap_or("").to_string();
-            let name = call["name"].as_str().unwrap_or("").to_string();
-            let arguments = call["arguments"].as_object().cloned().unwrap_or_default();
-            on(Event::Tool { id: id.clone(), name: name.clone(), arguments: Value::Object(arguments.clone()) });
-            crate::tools::take_lines();
-            let outcome = if let Some(rejected) = call["rejected"].as_str() {
-                Outcome { ok: false, text: rejected.to_string() }
-            } else if cancel.load(Ordering::Relaxed) {
-                Outcome { ok: false, text: "（用户停下了，没有执行）".into() }
-            } else if blocked {
-                let times = stuck.times;
-                Outcome {
-                    ok: false,
-                    text: format!(
-                        "没有执行：这一步和前面 {times} 次一模一样，结果也一样。换个做法；是在等什么就先等一会儿（sleep）再看；做不下去就直接说卡在哪"
-                    ),
-                }
-            } else if name == crate::history::NAME && context.me.is_none() {
-                // v2.86 看这段会话较早的原文：存档 + 这一轮还没存的
-                crate::history::run(&arguments, context, brain.appended())
-            } else {
-                execute(&id, &name, &arguments, cwd, cancel, context)
-            };
-            let lines = crate::tools::take_lines();
-            images.extend(crate::tools::take_images());
-            on(Event::Result { id: id.clone(), name: name.clone(), ok: outcome.ok, text: outcome.text.clone(), lines });
-            results.push((id, name, outcome.text));
-        }
-        let texts = results.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>().join("\n");
-        stuck.note(doing, texts, begun.elapsed().as_secs() < 2);
-        let added: Vec<Value> = interject().into_iter().map(|text| json!({ "role": "user", "content": text })).collect();
-        if !added.is_empty() {
-            on(Event::Notice(format!("收到 {} 段补充，接着做时一起考虑", added.len())));
-        }
-        // 截图：跟在工具结果后面一条用户消息（图片记路径、发请求时才读成 base64；较早的截图 friday-core 换成一句话）
-        let image_message = (!images.is_empty()).then(|| {
-            let mut parts: Vec<Value> =
-                images.iter().map(|path| json!({ "type": "image_url", "image_url": { "url": format!("{IMAGE_PREFIX}{path}") } })).collect();
-            parts.push(json!({ "type": "text", "text": format!("{}上面是工具给的图", friday_core::engine_loop::IMAGE_MARKER) }));
-            json!({ "role": "user", "content": parts })
-        });
-        let wanted: Vec<Value> = added.iter().filter_map(crate::between::wanted).collect();
-        brain.tool_results(results, images.len(), image_message, added, None);
-        if stuck.times >= Stuck::STOP {
-            return finish(
-                &brain,
-                &model,
-                answer,
-                Some(format!("模型连着 {} 次做一模一样的一步，先停下了：换个说法，或者换个模型", stuck.times)),
-                false,
-            );
-        }
-        // 这一步取回了工具（load_tools）、或者调了还没给的按需工具：下一段请求就给它们
-        if let Some(last) = brain.appended().iter().rev().find(|message| message["tool_calls"].is_array()) {
-            calls.extend(calls_of(std::slice::from_ref(last)));
-        }
-        calls.extend(wanted);
-        let tools_next = tool_specs(context, &calls);
-        if tools_next.len() != settings.tools.len() {
-            settings.tools = tools_next;
-            brain.configure(settings.clone());
+        if let Some(turn) = act(&mut brain, &mut settings, &model, &answer, &decision["calls"], None, on, interject) {
+            return turn;
         }
     }
 }

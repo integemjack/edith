@@ -90,6 +90,19 @@ pub fn going(id: &str) -> PathBuf {
     dir().join(format!("{id}.going"))
 }
 
+/// 上一个大脑留下了东西的（没做完的一轮、没交回的、排着的）
+pub fn unfinished() -> Vec<String> {
+    let kept = |path: PathBuf| {
+        let of = path.extension().is_some_and(|kind| kind == "going" || kind == "ledger");
+        path.file_stem().filter(|_| of).map(|id| id.to_string_lossy().into_owned())
+    };
+    let mut ids: Vec<String> =
+        std::fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|entry| kept(entry.path())).filter(|id| exists(id)).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// 派出去还没交回的、还没轮到的话（ledger.rs）
 pub fn ledger(id: &str) -> PathBuf {
     dir().join(format!("{id}.ledger"))
@@ -217,6 +230,11 @@ impl Session {
         }
         OWNERS.lock().unwrap().insert(session.id.clone(), session.owner.clone());
         Some(session)
+    }
+
+    /// 存档里的样子，不补没做完的
+    pub fn stored(id: &str) -> Option<Session> {
+        Session::read(&file(id))
     }
 
     /// 别的目录里的一段（搬东西用，friday.rs）：只读，不补没做完的
@@ -680,7 +698,7 @@ fn known(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<Session>> {
 }
 
 /// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段，置顶的都在）。
-/// 目录没了的、在全局数据目录里面的（做实验用的）不算
+/// 目录没了的、在全局数据目录里面的（做实验用的）不算。停在那儿等用户的带着 asks（approval、question）
 pub fn elsewhere() -> Vec<Value> {
     // 会话记的目录是 canonicalize 过的（Windows 上带 \\?\），数据目录也一样过一遍才比得上
     let (own, home) = (home::project_dir(), home::dir());
@@ -694,6 +712,11 @@ pub fn elsewhere() -> Vec<Value> {
         let mut sessions = heads(&project);
         sessions.retain(|session| session.owner.is_empty() && !session.cwd.is_empty());
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+        let drafts = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
+        let asks: BTreeMap<String, String> = drafts
+            .filter(|path| path.extension().is_some_and(|kind| kind == "going"))
+            .filter_map(|path| Some((path.file_stem()?.to_string_lossy().into_owned(), crate::draft::asks(&path)?)))
+            .collect();
         let Some((updated, dir)) = sessions.first().map(|newest| (newest.updated.clone(), newest.cwd.clone())) else { continue };
         let sessions: Vec<Value> = sessions
             .iter()
@@ -704,6 +727,9 @@ pub fn elsewhere() -> Vec<Value> {
                     let mut summary = session.summary();
                     if pinned {
                         summary["pinned"] = json!(true);
+                    }
+                    if let Some(asks) = asks.get(&session.id) {
+                        summary["asks"] = json!(asks);
                     }
                     summary
                 })

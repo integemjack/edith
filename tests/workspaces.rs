@@ -445,7 +445,7 @@ fn work_sent_out_is_not_silently_lost() {
     second.close();
 }
 
-/// 收下了还没轮到的话（补充的、排着的），大脑没了也接进历史；撤回的不接
+/// 收下了还没轮到的话（补充的、排着的），大脑没了再起来照样一句句轮到；撤回的不算
 #[test]
 fn words_waiting_their_turn_survive() {
     let (work, home) = scratch("waiting");
@@ -472,12 +472,25 @@ fn words_waiting_their_turn_survive() {
     drop(first);
     let mut second = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     second.shake();
-    second.send(json!({ "jsonrpc": "2.0", "id": 6, "method": "sessions.get", "params": { "id": session } }));
-    let got = second.until(|message| message["id"] == 6);
-    let history: Vec<&str> =
-        got["result"]["history"].as_array().unwrap().iter().filter_map(|message| message["content"].as_str()).collect();
-    assert_eq!(history.len(), 4, "{got}");
-    assert!(history[0].contains("慢慢说") && history[2].contains("顺便补一句") && history[3].starts_with("排第一的"), "{got}");
+    // 一句句答完
+    let mut id = 100;
+    let history = loop {
+        second.send(json!({ "jsonrpc": "2.0", "id": id, "method": "sessions.get", "params": { "id": session } }));
+        let got = second.until(|message| message["id"] == id)["result"].clone();
+        if got["working"].is_null() {
+            break got["history"].as_array().unwrap().clone();
+        }
+        id += 1;
+        assert!(id < 400, "没答完：{got}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let said: Vec<&str> =
+        history.iter().filter(|message| message["role"] == "user").filter_map(|message| message["content"].as_str()).collect();
+    assert!(
+        said.len() == 3 && ["慢慢说", "顺便补一句", "排第一的"].iter().zip(&said).all(|(words, said)| said.contains(words)),
+        "{history:?}"
+    );
+    assert!(history[3]["role"] == "assistant" && history.last().unwrap()["role"] == "assistant", "都答了：{history:?}");
     second.send(say(7, "只聊天", &session, "queue"));
     second.until(|message| message["params"]["type"] == "done");
     // 都送到了、也都空了：不留东西

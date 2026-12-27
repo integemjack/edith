@@ -496,11 +496,17 @@ fn read_approvals() {
     });
 }
 
-/// 起这个目录的大脑：接能力、开本机接入
-fn prepare() -> Result<(), String> {
+/// 起这个目录的大脑：接能力、开本机接入。stays：一直开着的，上一个留下来的由它接着做
+fn prepare(stays: bool) -> Result<(), String> {
     brain::setup_prompts();
     install_interrupt();
     capabilities::expect();
+    if stays {
+        // 要批准时没人能批就等能批准的连上来
+        approval::wait_for_approver();
+        // 开门之前：界面一连上来就读会话，读的会把没做完的收进历史
+        mind::pick_up();
+    }
     instance::serve()?;
     trust::ensure();
     capabilities::start_all(&mut |message| eprintln!("\x1b[33m{message}\x1b[0m"));
@@ -540,9 +546,7 @@ fn run(options: Options) -> Result<(), String> {
     // 程序文件现在的样子：登记（prepare）之前就记下，登记完马上被换掉的也认得出来
     let exe = std::env::current_exe().ok();
     let built = exe.as_deref().and_then(build_stamp);
-    prepare()?;
-    // 一直开着：要批准时没人能批就等能批准的连上来
-    approval::wait_for_approver();
+    prepare(true)?;
     let printer = Arc::new(Mutex::new(Printer::new(options.quiet, options.verbose)));
     mind::listen(move |envelope| printer.lock().unwrap().show(envelope.kind, &envelope.session, &envelope.data, true));
     watch_interrupt(true);
@@ -667,7 +671,7 @@ fn work(options: Options) -> Result<(), String> {
     session.save()?;
     // 先定好焦点会话再起能力（同 run）
     mind::set_focus(&session.id);
-    prepare()?;
+    prepare(false)?;
     let printer = Arc::new(Mutex::new(Printer::new(options.quiet, options.verbose)));
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let failed = failure.clone();

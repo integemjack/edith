@@ -269,7 +269,7 @@ EDITH                                  能力
 | `prompt.stops` | `{key?, on?}` | `{items: [{key, title, on}]}`：哪些事停下来交给用户（`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`），加一样 `paid`（用按量计费的能力前先问）；给了 `key` 就先改成 `on`。和 Friday 设置里的是同一份（`config.json` 的 `userStopsOff`、`confirmPaidCalls`） |
 | `models.offered` | `{baseURL, apiKey?, secret?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用 `secret` 那把，再没有用接口地址相同的那个存着的；向量、生图、语音这些不能对话的不列 |
 | `sessions.search` | `{query}` | 找内容里有这几个词（空格分开、都要出现、不分大小写）的会话，新的在前，最多 50 段：`[{id, text}]`，`text` 是最后一处的前后一段。只找用户的话和回答 |
-| `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated, parent, pinned}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
+| `sessions.elsewhere` | 无 | `[{dir, sessions: [{id, title, cwd, created, updated, parent, pinned, asks}]}]`：这台机器上别的目录里的会话（最近用过的目录在前）。`asks` 是它停在那儿等用户（那边的大脑没开着也算）：`approval` 等批准、`question` 等回答；不在等就不带。只能看；要打开就接到那个目录的大脑上。目录没了的不列 |
 | `sessions.pin` | `{id, pinned?}` | 置顶、不置顶（记在 `friday.json`，和 Friday 同一份）；`sessions.list` 里置顶的带 `pinned: true` |
 | `sessions.touch` | `{id, what?}` | 没经过 EDITH 改了会话（直接写了 `friday.json`、存档）的来说一声，别的连接收到 `changed`；`what` 是 `list`（缺省）/ `prefs` / `history`。改了模型表（`config.json`）写 `{what: "models"}`，不带 `id` |
 | `sessions.rename` | `{id, title}` | 改会话名字，回 `{title}`；在干活时也能改 |
@@ -450,7 +450,7 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 1–3 题，每题 2–4 个选项；`recommended` 从 0 起，没有是 `null`。回话 `{"answers": ["卡片式"], "reply"?: "…"}`：`answers` 每题一条（选项名，
 多选用「、」连起来；用户自己写的原样；空 = 没选），全空是跳过；`reply` 是没点选项、直接回的一句，有它时不看 `answers`。
 
-这一轮停在这里等，不限时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」；子智能体、别的会话交回来的不算）就收掉题，按那句接着做。
+这一轮停在这里等，不限时；停下这一轮就不等了；答题的界面断了、大脑重启了，等下一个连上来再问（编号不变）。等着时用户另外说了话（`sense` 的「补充」；子智能体、别的会话交回来的不算）就收掉题，按那句接着做。
 没有能答题的界面交来的话，模型拿不到这个工具（Friday 的网关 2026-12-23 起也声明 `asks`、`secrets`）。
 
 #### `questions.answer`（能力发来的请求）

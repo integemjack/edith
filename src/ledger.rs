@@ -1,6 +1,7 @@
 //! 大脑没了也要留住的：派出去还没交回的（out，子智能体的 id）、收下了还没轮到的话（next，照进历史的样子）。
 //! 一段会话一份 `sessions/<id>.ledger`，大脑一直锁着，两样都空了就删。大脑中途没了会留下来，谁先读这段会话谁接进历史
 //! （[`left`]），不然用户排着的话没了、主智能体一直当派出去的还在跑。同 draft.rs；锁不了的盘不记。
+//! 还接得着做的（again.rs），大脑起来时整份接过来（[`held`]）；inputs 和 next 一条对一条，是排着时的原样。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -11,8 +12,7 @@ use serde_json::{Value, json};
 
 struct Ledger {
     file: File,
-    out: Vec<String>,
-    next: Vec<Value>,
+    kept: Kept,
 }
 
 /// 攒到这么长就从头写
@@ -22,33 +22,38 @@ static LEDGERS: LazyLock<Mutex<HashMap<String, Ledger>>> = LazyLock::new(|| Mute
 
 /// 派出去了几个
 pub fn sent(session: &str, ids: &[String]) {
-    change(session, |out, _| out.extend_from_slice(ids));
+    change(session, |ledger| ledger.out.extend_from_slice(ids));
 }
 
 /// 交回了几个
 pub fn back(session: &str, ids: &[String]) {
-    change(session, |out, _| out.retain(|id| !ids.contains(id)));
+    change(session, |ledger| ledger.out.retain(|id| !ids.contains(id)));
 }
 
-/// 还没轮到的话现在是这些
-pub fn waiting(session: &str, messages: Vec<Value>) {
-    change(session, |_, next| *next = messages);
+/// 还没轮到的话现在是这些：照进历史的样子、排着时的原样
+pub fn waiting(session: &str, words: Vec<(Value, Value)>) {
+    change(session, |ledger| (ledger.next, ledger.inputs) = words.into_iter().unzip());
 }
 
-fn change(session: &str, edit: impl FnOnce(&mut Vec<String>, &mut Vec<Value>)) {
+#[derive(Default)]
+struct Kept {
+    out: Vec<String>,
+    next: Vec<Value>,
+    inputs: Vec<Value>,
+}
+
+fn change(session: &str, edit: impl FnOnce(&mut Kept)) {
     let mut all = LEDGERS.lock().unwrap();
-    let mut ledger = all.remove(session);
-    let (mut out, mut next) =
-        ledger.as_mut().map(|ledger| (std::mem::take(&mut ledger.out), std::mem::take(&mut ledger.next))).unwrap_or_default();
-    edit(&mut out, &mut next);
+    let (file, mut kept) = all.remove(session).map(|ledger| (Some(ledger.file), ledger.kept)).unwrap_or_default();
+    edit(&mut kept);
     let path = crate::sessions::ledger(session);
-    if out.is_empty() && next.is_empty() {
-        if let Some(ledger) = ledger {
-            crate::draft::discard(&path, &ledger.file);
+    if kept.out.is_empty() && kept.next.is_empty() {
+        if let Some(file) = file {
+            crate::draft::discard(&path, &file);
         }
         return;
     }
-    let file = ledger.map(|ledger| ledger.file).or_else(|| {
+    let file = file.or_else(|| {
         let file = File::options().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
         file.try_lock().ok()?;
         Some(file)
@@ -56,27 +61,55 @@ fn change(session: &str, edit: impl FnOnce(&mut Vec<String>, &mut Vec<Value>)) {
     let Some(mut file) = file else { return };
     // 每改一次往后接一行，读的认最后一行完整的（换行写在前面：上次只写进去半行的不连累这行）。
     // 改写原来那段的话，正好在中间被杀，就什么都不剩了。攒多了才从头来；记不下来（盘满了）不耽误干活
-    let text = format!("\n{}", json!({ "out": out, "next": next }));
+    let text = format!("\n{}", json!({ "out": kept.out, "next": kept.next, "inputs": kept.inputs }));
     let _ = match file.seek(SeekFrom::End(0)) {
         Ok(long) if long > MOST => file.set_len(0).and_then(|_| file.rewind()),
         end => end.map(drop),
     }
     .and_then(|_| file.write_all(text.as_bytes()));
-    all.insert(session.to_string(), Ledger { file, out, next });
+    all.insert(session.to_string(), Ledger { file, kept });
 }
 
-/// 上一个大脑留下的：要接进历史的几条、和留下的那份（存好了再 discard）
-pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
+/// 上一个大脑留下的一份（没人在用）
+pub struct Held {
+    file: File,
+    pub out: Vec<String>,
+    /// 照进历史的样子、排着时的原样（老版本记的没有）
+    pub words: Vec<(Value, Value)>,
+}
+
+pub fn held(session: &str) -> Option<Held> {
+    let (kept, file) = read(session)?;
+    let list = |key: &str| kept[key].as_array().cloned().unwrap_or_default();
+    let words = list("next").into_iter().zip(list("inputs").into_iter().chain(std::iter::repeat(Value::Null))).collect();
+    Some(Held { file, out: ids(&kept), words })
+}
+
+impl Held {
+    /// 接过来接着记：派出去的还剩 out，排着的下次 waiting 时改写（之前没了，留下的还是原来那份）
+    pub fn take(self, session: &str, out: Vec<String>) {
+        LEDGERS.lock().unwrap().insert(session.to_string(), Ledger { file: self.file, kept: Kept { out, ..Kept::default() } });
+    }
+}
+
+fn ids(kept: &Value) -> Vec<String> {
+    kept["out"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn read(session: &str) -> Option<(Value, File)> {
     // 每次读会话都来看一眼：平常没有这个文件
     let mut file = File::options().read(true).write(true).open(crate::sessions::ledger(session)).ok()?;
     file.try_lock().ok()?;
     let mut text = Vec::new();
     let _ = file.read_to_end(&mut text);
-    let text = String::from_utf8_lossy(&text);
-    let kept = last(&text);
-    let ids: Vec<String> = kept["out"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-    let mut messages: Vec<Value> =
-        crate::team::lost(session, &ids).map(|note| json!({ "role": "user", "content": note })).into_iter().collect();
+    Some((last(&String::from_utf8_lossy(&text)), file))
+}
+
+/// 上一个大脑留下的：要接进历史的几条、和留下的那份（存好了再 discard）
+pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
+    let (kept, file) = read(session)?;
+    let lost = crate::team::lost(session, &ids(&kept));
+    let mut messages: Vec<Value> = lost.map(|note| json!({ "role": "user", "content": note })).into_iter().collect();
     messages.extend(kept["next"].as_array().into_iter().flatten().cloned());
     Some((messages, file))
 }
@@ -107,7 +140,8 @@ mod tests {
         std::thread::scope(|scope| {
             let writing = scope.spawn(|| {
                 for round in 0..300 {
-                    waiting(id, vec![json!({ "role": "user", "content": "排着的话".repeat(1 + round % 9 * 40) })]);
+                    let word = json!({ "role": "user", "content": "排着的话".repeat(1 + round % 9 * 40) });
+                    waiting(id, vec![(word, json!({ "turn": "t" }))]);
                 }
             });
             while !writing.is_finished() {
@@ -119,7 +153,7 @@ mod tests {
         let mut file = File::options().append(true).open(&path).unwrap();
         file.write_all(b"\n{\"next\":[],\"ou").unwrap();
         let read = || last(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(read()["next"].as_array().unwrap().len(), 1);
+        assert_eq!((read()["next"].as_array().unwrap().len(), &read()["inputs"][0]["turn"]), (1, &json!("t")));
         waiting(id, Vec::new());
         assert_eq!((read()["next"].as_array().unwrap().len(), &read()["out"]), (0, &json!(["a"])));
         back(id, &["a".to_string()]);

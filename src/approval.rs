@@ -60,6 +60,17 @@ pub fn resolve(session: &str, call: &str, agent: &str, decision: Decision) -> bo
     }
 }
 
+/// 大脑刚起来，停在这件上的一轮马上接着问（on）：还没问出来就答了的先收着。没问出来就结束了的划掉
+pub fn expect(session: &str, call: &str, on: bool) {
+    let mut answered = ANSWERED.lock().unwrap();
+    let key = waiting_key(session, call, "");
+    if on {
+        answered.entry(key).or_insert(None);
+    } else {
+        answered.remove(&key);
+    }
+}
+
 /// 这个子智能体正等着人批准（它的时限这会儿不走）
 pub fn asking(agent: &str) -> bool {
     ANSWERED.lock().unwrap().keys().any(|key| key.rsplit('/').next() == Some(agent))
@@ -530,7 +541,9 @@ pub fn check(
         return Err(instead(&need.summary));
     }
     approval("waiting", json!(true));
+    let held = context.hold();
     let asked = ask(&request, &context.origin, guest, cancel).or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
+    drop(held);
     match &asked {
         None => approval("waiting", json!(false)),
         Some(Decision::Instead) => approval("instead", json!(true)),
@@ -565,7 +578,7 @@ fn ask(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Optio
     // 等着时别处能替用户答（approvals.resolve）；客人的不行（客人不能替自己放开审批）
     let key = request_key(request);
     if !guest {
-        ANSWERED.lock().unwrap().insert(key.clone(), None);
+        ANSWERED.lock().unwrap().entry(key.clone()).or_insert(None);
     }
     let decision = ask_waiting(request, origin, guest, cancel);
     ANSWERED.lock().unwrap().remove(&key);

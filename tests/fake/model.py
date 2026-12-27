@@ -304,6 +304,15 @@ class Handler(BaseHTTPRequestHandler):
             events.append(say(""))
         elif "老调一个" in last_user:
             events.append(call("read_file", {"path": "没有.txt"}))
+        elif "一起做 [" in last_user:
+            # 「一起做 [{name, arguments}, …]」：一次调几个，都做完了把结果连起来答出来
+            if tools_since:
+                events.append(say("都做完了：" + "｜".join(m["content"] for m in tools_since)))
+            else:
+                todo = json.JSONDecoder().raw_decode(last_user[last_user.index("一起做 [") + 4:])[0]
+                events.append(chunk({"role": "assistant", "content": "先做第一个，再做第二个。", "tool_calls": [
+                    {"index": i, "id": f"both_{i}", "type": "function", "function": {"name": one["name"], "arguments": json.dumps(one["arguments"], ensure_ascii=False)}}
+                    for i, one in enumerate(todo)]}, "tool_calls"))
         elif called and not tools_since:
             # 「调用工具 X」：调 X（没参数），再把结果原样答出来；「想一会儿」先想 3 秒
             time.sleep(3 if "想一会儿" in last_user else 0)

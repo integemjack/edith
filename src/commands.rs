@@ -118,6 +118,17 @@ pub struct Grant {
     pattern: String,
 }
 
+impl Grant {
+    pub fn pack(&self) -> Value {
+        json!([self.tool, self.pattern])
+    }
+
+    pub fn unpack(value: &Value) -> Vec<Grant> {
+        let text = |value: &Value| value.as_str().unwrap_or("").to_string();
+        value.as_array().into_iter().flatten().map(|one| Grant { tool: text(&one[0]), pattern: text(&one[1]) }).collect()
+    }
+}
+
 /// 头里的 allowed-tools：逗号、空白、YAML 列表都认，括号里的不拆（Bash(git add:*)）
 fn grants(value: &str) -> Vec<Grant> {
     let (mut rules, mut depth) = (vec![String::new()], 0usize);

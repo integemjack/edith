@@ -37,6 +37,17 @@ pub fn answer(request: &Value) -> bool {
     }
 }
 
+/// 见 [`crate::approval::expect`]
+pub fn expect(session: &str, call: &str, on: bool) {
+    let mut answered = ANSWERED.lock().unwrap();
+    let key = (session.to_string(), call.to_string());
+    if on {
+        answered.entry(key).or_insert(None);
+    } else {
+        answered.remove(&key);
+    }
+}
+
 /// 别处答了没有（拿走）
 pub fn take_answer(request: &Value) -> Option<Value> {
     ANSWERED.lock().unwrap().get_mut(&key(request)).and_then(Option::take)
@@ -210,9 +221,11 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     });
     // 在问用户、问完了：告诉看状态的能力（助手把题推到聊天工具里，在哪答都行）
     let tell = |data: Value| crate::mind::emit(&context.session, &context.turn, "question", data);
-    ANSWERED.lock().unwrap().insert(key(&request), None);
+    ANSWERED.lock().unwrap().entry(key(&request)).or_insert(None);
     tell(json!({ "call": call, "waiting": true, "questions": request["questions"] }));
+    let held = context.hold();
     let (answer, text) = wait(&request, &questions, context, cancel);
+    drop(held);
     ANSWERED.lock().unwrap().remove(&key(&request));
     tell(json!({ "call": call, "waiting": false, "answer": answer }));
     done(true, text)

@@ -39,7 +39,7 @@ const READ_ONLY: &[&str] = &[
 ];
 
 impl Tools {
-    fn parse(value: &Value) -> Option<Tools> {
+    pub fn parse(value: &Value) -> Option<Tools> {
         Some(match value {
             Value::String(text) if text == "all" => Tools::All,
             Value::String(text) if text == "read" => Tools::Read,
@@ -49,7 +49,7 @@ impl Tools {
         })
     }
 
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         match self {
             Tools::All => json!("all"),
             Tools::Read => json!("read"),
