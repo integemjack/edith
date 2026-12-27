@@ -934,8 +934,17 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
     let stats: Mutex<Option<Value>> = Mutex::new(paused.map(|paused| paused.stats.clone()).filter(Value::is_object));
     // 接着等的，说过的不再说
     let told = |text: &str| paused.is_some_and(|paused| paused.events.iter().any(|event| event["data"]["text"] == text));
+    // 在等额度：恢复的时间没怎么变就算说过了（字里写着「还有几分钟」，总在变）
+    let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    let same = |quota: &Value, kind: &str, resume_at: &str| {
+        let apart = at(quota["resumeAt"].as_str().unwrap_or("")).zip(at(resume_at)).map(|(old, new)| (new - old).num_minutes().abs());
+        quota["kind"] == kind && apart.is_some_and(|minutes| minutes < 5)
+    };
+    let waited = |kind: &str, resume_at: &str| {
+        paused.is_some_and(|paused| paused.events.iter().any(|event| same(&event["data"]["quota"], kind, resume_at)))
+    };
     let mut on_event = |mut event: Event| {
-        if matches!(&event, Event::Quota { text, .. } if told(text)) {
+        if matches!(&event, Event::Quota { kind, resume_at, .. } if waited(kind, resume_at)) {
             return;
         }
         if let Event::Stats(last) = &mut event {

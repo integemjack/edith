@@ -349,7 +349,14 @@ mod tests {
         let old = [json!({ "role": "user", "content": "以前的" })];
         assert!(paused(path.clone(), &[]).is_none(), "存档不是停下时的样子了");
         for n in 0..=TRIES {
-            let again = paused(path.clone(), &old);
+            // 别的测试正好在起程序的话，子进程换上新程序之前也拿着这把锁：等它放开
+            let again = (0..50).find_map(|_| {
+                let again = paused(path.clone(), &old);
+                if again.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                again
+            });
             assert_eq!(again.is_some(), n < TRIES, "起来几回都没等到人就又没了：不再接");
             let Some((draft, again)) = again else { break };
             assert!(paused(path.clone(), &old).is_none() || cfg!(not(any(unix, windows))), "认领了的别人接不走");

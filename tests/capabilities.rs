@@ -2495,6 +2495,13 @@ fn waiting_for_quota_outlives_the_brain() {
     let waits = |message: &Value| message["params"]["data"]["quota"].is_object();
     desk.next("说在等额度", waits);
     kill_brains(&home);
+    // 上一次说的时候还早一分钟：「还有几分钟」不一样了，也是同一句
+    let going = walk(&home).into_iter().find(|path| path.ends_with(format!("{id}.going"))).unwrap();
+    // Windows 上刚被杀的过一会儿才放开它锁着的，这会儿读不了
+    let mut text = String::new();
+    assert!(wait_until(10, || std::fs::read_to_string(&going).map(|now| text = now).is_ok()));
+    assert!(text.contains(" 1 小时"), "{text}");
+    std::fs::write(&going, text.replace(" 1 小时", " 2 小时")).unwrap();
     desk = attach();
     std::thread::sleep(Duration::from_millis(500));
     let got = desk.ask("sessions.get", json!({ "id": id, "live": true })).unwrap();
