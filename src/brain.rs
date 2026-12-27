@@ -1109,7 +1109,7 @@ fn out_of_quota(
     let planned = quota::wait_for(kind, resume_at, *quota_waits, now);
     let text = quota::wait_text(kind, planned.resume_at, planned.known, now);
     // 先记上再说：界面一看到在等，马上就能叫它再试
-    let waiting = standin::wait(&context.session);
+    let waiting = standin::wait(&context.session, context.me.as_ref().map(|me| me.id.as_str()));
     on(Event::Quota {
         text: format!("{text}（{}）", message.chars().take(200).collect::<String>()),
         kind: kind_name(kind).to_string(),

@@ -156,6 +156,7 @@ fn live(id: &str) -> Map<String, Value> {
     if out > 0 {
         live.insert("team".into(), json!(out));
         live.insert("asking".into(), json!(crate::team::asking(id)));
+        live.insert("resting".into(), json!(crate::team::resting(id)));
     }
     if mind::awaits(id) {
         live.insert("more".into(), json!(true));

@@ -112,14 +112,16 @@ static WAITING: Mutex<Option<HashMap<String, (usize, u64)>>> = Mutex::new(None);
 /// 在等额度（丢掉就是不等了）
 pub struct Waiting {
     session: String,
+    /// 等着的是哪个子智能体
+    agent: Option<String>,
     nudges: u64,
 }
 
-pub fn wait(session: &str) -> Waiting {
+pub fn wait(session: &str, agent: Option<&str>) -> Waiting {
     let mut all = WAITING.lock().unwrap();
     let entry = all.get_or_insert_default().entry(session.to_string()).or_default();
     entry.0 += 1;
-    Waiting { session: session.to_string(), nudges: entry.1 }
+    Waiting { session: session.to_string(), agent: agent.map(str::to_string), nudges: entry.1 }
 }
 
 impl Waiting {
@@ -131,13 +133,19 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut all = WAITING.lock().unwrap();
-        let all = all.get_or_insert_default();
-        if let Some(entry) = all.get_mut(&self.session) {
-            entry.0 -= 1;
-            if entry.0 == 0 {
-                all.remove(&self.session);
+        {
+            let mut all = WAITING.lock().unwrap();
+            let all = all.get_or_insert_default();
+            if let Some(entry) = all.get_mut(&self.session) {
+                entry.0 -= 1;
+                if entry.0 == 0 {
+                    all.remove(&self.session);
+                }
             }
+        }
+        // 界面上不再写着在等
+        if let Some(agent) = &self.agent {
+            crate::team::queued(agent, false);
         }
     }
 }

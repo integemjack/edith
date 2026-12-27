@@ -2974,15 +2974,35 @@ fn a_helper_that_waits_for_quota_outlives_the_brain() {
     let helper = desk.agent(&id, "等的")["id"].as_str().unwrap().to_string();
     // Windows 上看不到它停下没有，只能数秒：从这一步做完数起（PowerShell 起得慢的时候，光它就要好几秒）
     desk.next("那一步做完", step("result"));
+    // 界面上看得出它在等额度、等到几点；后连上来的也看得出
+    let resting = |message: &Value| message["params"]["type"] == "agent" && message["params"]["data"]["activity"]["kind"] == "quota";
+    let told = desk.next("说它在等额度", resting)["params"]["data"].clone();
+    let at = told["activity"]["resumeAt"].as_str().unwrap().to_string();
+    assert!(chrono::DateTime::parse_from_rfc3339(&at).is_ok() && told["state"] == "running" && told["activity"]["of"] == "usage", "{told}");
+    let row = |desk: &mut Desk| {
+        let rows = desk.ask("sessions.list", json!({})).unwrap();
+        rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap()["resting"].clone()
+    };
+    assert_eq!(row(&mut desk), json!([{ "agent": helper, "kind": "usage", "resumeAt": at }]));
     until_paused(&home, &helper);
     kill_brains(&home);
     desk = attach();
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(desk.agent(&id, "等的")["state"], "running");
+    let since = Instant::now();
+    while row(&mut desk) == json!([]) {
+        assert!(since.elapsed() < SLOW, "起来了没接着等：{:?}", desk.agents(&id));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((row(&mut desk)[0]["agent"].clone(), desk.agent(&id, "等的")["activity"]["kind"].clone()), (json!(helper), json!("quota")));
+    // 叫现在再试：还没有，接着等
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    desk.next("去试了", |message| message["params"]["type"] == "agent" && message["params"]["data"]["activity"]["kind"] == "generating");
+    desk.next("还是没有", resting);
+    until_paused(&home, &helper);
     kill_brains(&home);
     std::fs::write(&charged, "").unwrap();
     desk = attach();
     desk.all_back(&id);
+    assert_eq!(row(&mut desk), Value::Null);
     let talk = desk.talk(&id);
     assert!(
         talk.iter().any(|text| text.contains("「等的」") && text.contains("交回结果")) && talk.last().unwrap() == "验收通过",

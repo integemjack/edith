@@ -462,6 +462,16 @@ pub fn asking(session: &str) -> Vec<Value> {
     agents.iter().map(|agent| agent.asking.lock().unwrap().clone()).filter(|asking| !asking.is_null()).collect()
 }
 
+/// 派出去的在等额度的那几个
+pub fn resting(session: &str) -> Vec<Value> {
+    let agents: Vec<Arc<Agent>> = AGENTS.lock().unwrap().values().filter(|agent| agent.session == session).cloned().collect();
+    let one = |agent: &Arc<Agent>| {
+        let activity = agent.activity.lock().unwrap();
+        (activity["kind"] == "quota").then(|| json!({ "agent": agent.id, "kind": activity["of"], "resumeAt": activity["resumeAt"] }))
+    };
+    agents.iter().filter_map(one).collect()
+}
+
 /// 请求模型要排队了 / 轮到了：界面上标成等着
 pub fn queued(id: &str, waiting: bool) {
     let Some(agent) = AGENTS.lock().unwrap().get(id).cloned() else { return };
@@ -556,6 +566,7 @@ fn record(agent: &Agent, event: &Event) {
                 ("result", data)
             }
             Event::Notice(text) => ("notice", json!({ "text": text })),
+            Event::Quota { text, kind, resume_at } => ("notice", json!({ "text": text, "quota": { "kind": kind, "resumeAt": resume_at } })),
             _ => return,
         }
     };
@@ -569,6 +580,10 @@ fn record(agent: &Agent, event: &Event) {
         }
         Event::Result { .. } => {
             *agent.activity.lock().unwrap() = json!({ "kind": "generating" });
+            publish(agent);
+        }
+        Event::Quota { kind, resume_at, .. } => {
+            *agent.activity.lock().unwrap() = json!({ "kind": "quota", "of": kind, "resumeAt": resume_at });
             publish(agent);
         }
         _ => {}

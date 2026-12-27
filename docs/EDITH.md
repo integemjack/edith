@@ -216,6 +216,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   设置里不让自动换的、Claude Code（它有自己的智能体）不算。换上的也连不上、密钥不对，十分钟里不再挑它，接着换下一个；都换不了就等原来那个恢复。
   还没恢复时，下一轮、子智能体一上来就用顶着的那个；恢复了自己用回来。等着的时候每秒看一眼：有人叫现在再试（`sessions.retry`）、
   `service-usage.json` 里写着恢复了（网关查余额查到的，或者别的会话用成功了）、这段会话改选了别的模型、有别的能换了，就马上接着做。
+  子智能体在等的写在它的 `activity` 里（`quota`，到几点；`team::record`），不等了改回来（`standin::Waiting` 丢掉的时候），界面和常驻那份的状态板照着标；叫一次现在再试，这段会话和它派出去的一起试。
 - **记忆库**（`src/memory.rs`，同 Friday 的 MEMORY.md 精简）：`memory.json`，一条是 `{id（m + 4 位）, kind, text, project, pinned, source, state, uses, …}`。
   模型用 `save_memory` 把用户明说要记住的当场记下（`replaces` 改掉记过的那条），`search_memory` 按关键词查（这个项目的和通用的，没有再找全部项目；连着写的中文按两个字两个字对）；
   常驻的（pinned）和用户定的规矩每轮放进系统提示，主智能体、子智能体都有。规矩（`is_rule`，同 Friday v2.97）：用户自己说的（source 是 `said` / `user` / 空，
