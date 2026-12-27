@@ -12,6 +12,7 @@ use friday_core::{model_news, model_traits};
 use serde_json::{Map, Value, json};
 
 use crate::home;
+use crate::rule::Rule;
 use crate::sessions::{self, Session};
 
 /// config.json 顶层那个模型的 id（同网关）
@@ -961,7 +962,33 @@ const PREFS: [(&str, &str); 4] = [("mode", "permissionMode"), ("thinking", "thin
 const DIRS: &str = "directories";
 const MAX_DIRS: usize = 20;
 
-/// 这段会话上选的：`{mode, thinking, engine, team, dirs}`，没选过的是 null，dirs 没加过是空的。mode、team 没选过时给新对话的默认
+/// friday.json 里这段会话答过「都行」的
+const ALLOWED: &str = "allowed";
+const MAX_ALLOWED: usize = 200;
+
+pub fn allowed(id: &str) -> Vec<Rule> {
+    rules(&read()["settings"][id.to_lowercase()])
+}
+
+fn rules(chosen: &Value) -> Vec<Rule> {
+    chosen[ALLOWED].as_array().into_iter().flatten().filter_map(Rule::from_json).collect()
+}
+
+/// 这段会话里再加一条不用问的（太多了去掉最早的）
+pub fn allow(id: &str, rule: &Rule) -> Result<(), String> {
+    update(|value| {
+        let entry = object(value, "settings").entry(id.to_lowercase()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        let mut all = rules(entry);
+        all.retain(|had| had != rule);
+        all.push(rule.clone());
+        entry[ALLOWED] = all[all.len().saturating_sub(MAX_ALLOWED)..].iter().map(Rule::to_json).collect();
+    })
+}
+
+/// 这段会话上选的：`{mode, thinking, engine, team, dirs, allowed}`，没选过的是 null，dirs、allowed 没有是空的。mode、team 没选过时给新对话的默认
 pub fn prefs(id: &str) -> Value {
     let value = read();
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
@@ -976,6 +1003,7 @@ pub fn prefs(id: &str) -> Value {
     let team = out["team"].as_str().or(value["teamMode"].as_str()).unwrap_or("");
     out["team"] = json!(if ["ultra", "workflow"].contains(&team) { "workflow" } else { "default" });
     out["dirs"] = json!(chosen[DIRS].as_array().cloned().unwrap_or_default());
+    out["allowed"] = rules(chosen).iter().map(Rule::to_json).collect();
     out
 }
 
@@ -1052,7 +1080,9 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     let team = given.team.map(|team| if team == "workflow" { "ultra".to_string() } else { "delegatesHeavy".into() });
     let new = [("permissionMode", given.mode), ("thinking", given.thinking), ("engineID", given.engine), ("teamMode", team)];
     let dirs = given.dirs.map(|dirs| settle_dirs(dirs, &known_dirs())).transpose()?;
-    if dirs.is_none() && new.iter().all(|(_, value)| value.is_none()) {
+    // 「都行」的：只留给的这几条。只能从这里收回，放开的要在批准时点
+    let keep: Option<Vec<Rule>> = params["allowed"].as_array().map(|all| all.iter().filter_map(Rule::from_json).collect());
+    if dirs.is_none() && keep.is_none() && new.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
     }
     update(|value| {
@@ -1068,6 +1098,9 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
         // 都去掉了也记着：建子会话时不再照上级的
         if let Some(dirs) = dirs {
             entry[DIRS] = json!(dirs);
+        }
+        if let Some(keep) = keep {
+            entry[ALLOWED] = rules(entry).iter().filter(|rule| keep.contains(rule)).map(Rule::to_json).collect();
         }
     })
 }
@@ -1686,7 +1719,10 @@ mod tests {
 
         // 选的：和网关同一份、同一种写法
         set_prefs(&session.id, &json!({ "mode": "plan", "team": "workflow", "thinking": "乱写" })).unwrap();
-        assert_eq!(prefs(&session.id), json!({ "mode": "plan", "thinking": null, "engine": null, "team": "workflow", "dirs": [] }));
+        assert_eq!(
+            prefs(&session.id),
+            json!({ "mode": "plan", "thinking": null, "engine": null, "team": "workflow", "dirs": [], "allowed": [] })
+        );
         let saved = read();
         assert_eq!(saved["settings"][&session.id], json!({ "permissionMode": "plan", "teamMode": "ultra" }));
         assert_eq!((&saved["pinned"], &saved["settings"]["other"]["thinking"]), (&json!(["x"]), &json!("low")));

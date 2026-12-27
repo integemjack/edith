@@ -10,8 +10,9 @@
 //! （`edith attach` 接上来的终端就是一个）。权限不全的连接（中转的远程设备）自己不能批自己的。没人能批就不做。
 //!
 //! 不问：`--auto`（或环境变量 `EDITH_PERMISSION_MODE=auto`、`~/.edith/config.json` 的 `permissions.mode: "auto"`）；
-//! `permissions.allow` 里的规则；这个会话里答过「都行」的。`permissions.deny` 的规则什么时候都挡。
-//! 规则写法：`工具名` 或 `工具名(目标)`，目标末尾 `*` 按前缀：`run_shell(git status*)`、`fetch_url(github.com)`、`write_file`。
+//! `permissions.allow` 里的规则；这个会话里答过「都行」的（记在会话的设置里，重启了也算；同时等着的同类一起放行）。
+//! `permissions.deny` 的规则什么时候都挡。
+//! 规则写法：`工具名` 或 `工具名(目标)`，目标末尾 `*` 按前缀：`run_shell(git status*)`、`fetch_url(github.com)`、`write_file`（见 rule.rs）。
 //! 只认全局的 config.json：项目里的配置不能替你放开权限。
 
 use std::collections::HashMap;
@@ -26,8 +27,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::brain::Context;
-use crate::home;
 use crate::permissions::Tools;
+use crate::rule::{READS, Rule, WRITES};
+use crate::{home, rule};
 
 /// 命令行接上来跑的（edith attach "…"，多半是脚本在等它退出）：没有能批准的界面连着时最多等多久。别的不限时，人走开多久回来都还能点（同 Friday）。
 /// EDITH_APPROVER_PATIENCE（秒）只给测试用
@@ -38,7 +40,14 @@ static ALONE: LazyLock<Duration> = LazyLock::new(|| {
 
 /// 2026-11-25 正在等批准的（键 waiting_key）→ 别处替用户答的决定（approvals.resolve：Friday 助手按设置自己批、用户在聊天工具里点了批准）。
 /// 等着的那件（ask）和问审批人的循环（capabilities::ask_approval）都看它，谁先到算谁的；问着的 Friday 客户端照样收 approve.cancel
-static ANSWERED: LazyLock<Mutex<HashMap<String, Option<Decision>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static ANSWERED: LazyLock<Mutex<HashMap<String, Waiting>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Default)]
+struct Waiting {
+    answer: Option<Decision>,
+    /// 等的是什么：同一段会话里别的那件答了「都行」、管得到它的一起放行。钩子一定要问的不记
+    need: Option<Need>,
+}
 
 /// 一件待批准的键：会话 / 工具调用 / 子 Agent（主智能体的为空）
 pub fn waiting_key(session: &str, call: &str, agent: &str) -> String {
@@ -52,8 +61,8 @@ fn request_key(request: &Value) -> String {
 /// 别处替用户答一件正在等的（approvals.resolve）：答上了回 true；没在等（答过了、没这件）回 false
 pub fn resolve(session: &str, call: &str, agent: &str, decision: Decision) -> bool {
     match ANSWERED.lock().unwrap().get_mut(&waiting_key(session, call, agent)) {
-        Some(slot @ None) => {
-            *slot = Some(decision);
+        Some(waiting) if waiting.answer.is_none() => {
+            waiting.answer = Some(decision);
             true
         }
         _ => false,
@@ -65,7 +74,7 @@ pub fn expect(session: &str, call: &str, agent: &str, on: bool) {
     let mut answered = ANSWERED.lock().unwrap();
     let key = waiting_key(session, call, agent);
     if on {
-        answered.entry(key).or_insert(None);
+        answered.entry(key).or_default();
     } else {
         answered.remove(&key);
     }
@@ -78,7 +87,7 @@ pub fn asking(agent: &str) -> bool {
 
 /// 这件有没有被别处答了（拿走），或者用户没点、另外说了话。子智能体等着的不看：那句是跟主智能体说的
 pub fn take_answer(request: &Value) -> Option<Decision> {
-    let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.take();
+    let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.answer.take();
     answered.or_else(|| spoke(request).then_some(Decision::Instead))
 }
 
@@ -155,13 +164,20 @@ pub struct Need {
     /// 给人看的一句
     pub summary: String,
     /// 答「都行」时记下的规则
-    always: String,
+    always: Rule,
     /// 访问本机 / 内网
     pub private_network: bool,
     /// 读敏感的文件（什么权限模式都问）
     pub sensitive: bool,
     /// 自动模式下也问（能力说的：Friday 浏览器里点付款 / 登录、往密码框和卡号输入）
     pub stop: bool,
+}
+
+impl Need {
+    /// 敏感的：整个目录放开过的也还要问
+    fn guarded(&self) -> bool {
+        self.sensitive || WRITES.contains(&self.tool.as_str()) && sensitive(Path::new(&self.target))
+    }
 }
 
 /// 调用工具前的钩子（能力管的 PreToolUse）对这次调用的意见
@@ -186,7 +202,7 @@ pub fn need_from(name: &str, value: &Value) -> Option<Option<Need>> {
     let summary = if text("summary").is_empty() { format!("{name}：{target}") } else { text("summary") };
     Some(Some(Need {
         tool: name.to_string(),
-        always: if text("rule").is_empty() { name.to_string() } else { text("rule") },
+        always: Rule::parse(if text("rule").is_empty() { name } else { object["rule"].as_str().unwrap() }),
         target,
         summary,
         private_network: flag("privateNetwork"),
@@ -197,8 +213,8 @@ pub fn need_from(name: &str, value: &Value) -> Option<Option<Need>> {
 
 /// 0 按配置、1 问、2 不问（--auto）
 static MODE: AtomicU8 = AtomicU8::new(0);
-/// 会话里答过「都行」的规则
-static SESSION_RULES: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 会话里答过「都行」、没往设置里记的：客人的、藏起来的会话（用户看不到，也就收不回），写不进去的
+static SESSION_RULES: LazyLock<Mutex<HashMap<String, Vec<Rule>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn set_auto(auto: bool) {
     MODE.store(if auto { 2 } else { 1 }, Ordering::Relaxed);
@@ -220,28 +236,38 @@ fn rules(kind: &str) -> Vec<String> {
     settings()[kind].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// 规则对得上这件事
-fn matches(rule: &str, need: &Need) -> bool {
-    let (tool, pattern) = match rule.split_once('(') {
-        Some((tool, rest)) => (tool.trim(), Some(rest.trim_end_matches(')').trim())),
-        None => (rule.trim(), None),
-    };
-    if tool != need.tool {
-        return false;
+fn denied(need: &Need) -> Option<String> {
+    rules("deny").into_iter().find(|rule| Rule::parse(rule).denies(&need.tool, &need.target))
+}
+
+fn allowed(need: &Need) -> bool {
+    rules("allow").iter().any(|rule| Rule::parse(rule).allows(&need.tool, &need.target))
+}
+
+/// 会话里答过「都行」的里有管这件的
+fn said_so(session: &str, need: &Need) -> bool {
+    let kept = SESSION_RULES.lock().unwrap().get(session).cloned().unwrap_or_default();
+    kept.iter().chain(&crate::desk::allowed(session)).any(|rule| rule.covers(&need.tool, &need.target, need.guarded()))
+}
+
+/// 答了「都行」：记下，正等着的同类一起放行
+fn remember(context: &Context, rule: &Rule) {
+    let session = context.session.as_str();
+    let shown = context.tools == Tools::All && crate::sessions::owner_of(session).is_empty();
+    if shown && crate::desk::allow(session, rule).is_ok() {
+        crate::mind::changed(session, "prefs");
+    } else {
+        SESSION_RULES.lock().unwrap().entry(session.to_string()).or_default().push(rule.clone());
     }
-    match pattern {
-        None | Some("*") | Some("") => true,
-        Some(pattern) => {
-            let pattern = expand_home(pattern);
-            match pattern.strip_suffix('*') {
-                Some(prefix) => need.target.starts_with(prefix),
-                None => need.target == pattern,
-            }
+    for (_, waiting) in ANSWERED.lock().unwrap().iter_mut().filter(|(key, _)| key.starts_with(&format!("{session}/"))) {
+        let same = waiting.need.as_ref().is_some_and(|need| rule.covers(&need.tool, &need.target, need.guarded()));
+        if same && waiting.answer.is_none() {
+            waiting.answer = Some(Decision::Allow);
         }
     }
 }
 
-fn expand_home(text: &str) -> String {
+pub fn expand_home(text: &str) -> String {
     match text.strip_prefix("~/") {
         Some(rest) => crate::tools::slash_path(&home::user_home().join(rest)),
         None => text.to_string(),
@@ -250,17 +276,22 @@ fn expand_home(text: &str) -> String {
 
 // MARK: - 要不要批准
 
-const READ_TOOLS: &[&str] = &["list_directory", "read_file", "find_files", "search_files", "search_keywords"];
-
-/// 敏感的：密钥、凭据、EDITH 自己的数据（主令牌、模型的 apiKey）
+/// 敏感的：密钥、凭据、EDITH 自己的数据（主令牌、模型的 apiKey）。链接指过去的也算
 pub fn sensitive(path: &Path) -> bool {
+    secret(path, crate::tools::slash_path)
+        || rule::real(path).is_some_and(|there| secret(Path::new(&there), |root| rule::real(root).unwrap_or_default()))
+}
+
+/// written：path 是哪种写法（照字面的、真正在哪的），拿来比的目录也用哪种
+fn secret(path: &Path, written: impl Fn(&Path) -> String) -> bool {
     let text = crate::tools::slash_path(path);
-    let edith = crate::tools::slash_path(&home::dir());
-    let under = |root: &str| text == root || text.starts_with(&format!("{root}/"));
-    // 技能、插件是装来给它看的
-    let open = || {
-        under(&format!("{edith}/skills")) || crate::plugins::enabled().iter().any(|plugin| under(&crate::tools::slash_path(&plugin.dir)))
+    let under = |root: &Path| {
+        let root = written(root);
+        !root.is_empty() && (text == root || text.starts_with(&format!("{root}/")))
     };
+    let edith = home::dir();
+    // 技能、插件是装来给它看的
+    let open = || under(&edith.join("skills")) || crate::plugins::enabled().iter().any(|plugin| under(&plugin.dir));
     if under(&edith) && !open() {
         return true;
     }
@@ -295,17 +326,17 @@ pub fn sensitive(path: &Path) -> bool {
 
 /// 读的时候不用问的地方：工作目录、这个会话的目录、用户给它另外加的（dirs）、临时目录、permissions.additionalDirectories
 fn inside_roots(path: &Path, cwd: &Path, dirs: &[String]) -> bool {
-    let canonical = |path: &Path| crate::tools::slash_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-    let target = canonical(path);
     // 技能的文件夹也算：use_skill 读了之后要用里面的脚本、参考资料
     let mut roots = vec![home::workspace(), cwd.to_path_buf(), std::env::temp_dir()];
     roots.extend(crate::skills::dirs());
     roots.extend(dirs.iter().map(PathBuf::from));
     roots.extend(rules("additionalDirectories").iter().map(|dir| PathBuf::from(expand_home(dir))));
-    roots.iter().any(|root| {
-        let root = canonical(root);
-        target == root || target.starts_with(&format!("{}/", root.trim_end_matches('/')))
-    })
+    roots.iter().any(|root| inside(path, root))
+}
+
+fn inside(path: &Path, root: &Path) -> bool {
+    let (Some(path), Some(root)) = (rule::real(path), rule::real(root)) else { return false };
+    path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
 }
 
 /// 网址的主机、端口
@@ -360,13 +391,13 @@ fn text(arguments: &Map<String, Value>, key: &str) -> String {
     arguments.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() > limit { format!("{}…", text.chars().take(limit).collect::<String>()) } else { text.to_string() }
 }
 
 /// 这个工具调用要不要批准；要的话是什么事
 pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path, dirs: &[String]) -> Option<Need> {
-    let need = |target: String, summary: String, always: String| Need {
+    let need = |target: String, summary: String, always: Rule| Need {
         tool: name.to_string(),
         target,
         summary,
@@ -376,39 +407,43 @@ pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path, dirs: &[
         stop: false,
     };
     let path = |key: &str| crate::tools::resolve(arguments.get(key).and_then(Value::as_str).unwrap_or("."), cwd);
-    if READ_TOOLS.contains(&name) {
+    if READS.contains(&name) {
         let target = path("path");
         let shown = crate::tools::slash_path(&target);
         if sensitive(&target) {
             return Some(Need {
-                sensitive: true,
-                ..need(shown.clone(), format!("读敏感的文件 / 目录：{shown}"), format!("{name}({shown})"))
+                sensitive: true, ..need(shown.clone(), format!("读敏感的文件 / 目录：{shown}"), Rule::new(name, &shown))
             });
         }
         if !inside_roots(&target, cwd, dirs) {
             let folder = if target.is_dir() { shown.clone() } else { target.parent().map(crate::tools::slash_path).unwrap_or_default() };
-            return Some(need(shown.clone(), format!("读工作目录外的：{shown}"), format!("{name}({}/*)", folder.trim_end_matches('/'))));
+            return Some(need(shown.clone(), format!("读工作目录外的：{shown}"), Rule::within(name, &folder)));
         }
         return None;
     }
     match name {
         "write_file" | "edit_file" => {
-            let shown = crate::tools::slash_path(&path("path"));
+            let target = path("path");
+            let shown = crate::tools::slash_path(&target);
             let verb = if name == "write_file" { "写文件" } else { "改文件" };
-            Some(need(shown.clone(), format!("{verb}：{shown}"), name.to_string()))
+            // 都行：项目里、加进来的目录里的都行；别处的、敏感的只是这一个
+            let roots = [home::workspace(), cwd.to_path_buf()].into_iter().chain(dirs.iter().map(PathBuf::from));
+            let root = roots.filter(|_| !sensitive(&target)).find(|root| inside(&target, root));
+            let always = root.map_or_else(|| Rule::new(name, &shown), |root| Rule::within(name, &crate::tools::slash_path(&root)));
+            Some(need(shown.clone(), format!("{verb}：{shown}"), always))
         }
         "run_shell" => {
             let command = text(arguments, "command");
             Some(need(
                 command.clone(),
                 format!("跑命令：{}（在 {}）", clip(&command, 300), crate::tools::strip_verbatim(cwd).display()),
-                format!("run_shell({command})"),
+                Rule::new(name, &command),
             ))
         }
         "fetch_url" => {
             let url = text(arguments, "url");
             let host = host_of(&url).map(|(host, _)| host).unwrap_or_default();
-            let mut need = need(host.clone(), format!("打开网页：{}", clip(&url, 300)), format!("fetch_url({host})"));
+            let mut need = need(host.clone(), format!("打开网页：{}", clip(&url, 300)), Rule::new(name, &host));
             if private_url(&url) {
                 need.private_network = true;
                 need.summary = format!("访问本机 / 内网地址：{}", clip(&url, 300));
@@ -418,10 +453,10 @@ pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path, dirs: &[
         _ => {
             let shown = clip(&Value::Object(arguments.clone()).to_string(), 300);
             if crate::capabilities::is_action(name) && !crate::capabilities::is_read_only(name) {
-                return Some(need(name.to_string(), format!("能力的动作 {name}：{shown}"), name.to_string()));
+                return Some(need(name.to_string(), format!("能力的动作 {name}：{shown}"), Rule::new(name, "")));
             }
             if crate::mcp::is_tool(name) && !crate::mcp::is_read_only(name) && !crate::mcp::auto_approved(name) {
-                return Some(need(name.to_string(), format!("MCP 工具 {name}：{shown}"), name.to_string()));
+                return Some(need(name.to_string(), format!("MCP 工具 {name}：{shown}"), Rule::new(name, "")));
             }
             None
         }
@@ -450,10 +485,10 @@ pub fn free(name: &str, arguments: &Map<String, Value>, cwd: &Path, mode: Option
     let Some(need) = classify(name, arguments, cwd, &[]) else { return true };
     !need.sensitive
         && !need.private_network
-        && !rules("deny").iter().any(|rule| matches(rule, &need))
+        && denied(&need).is_none()
         && (auto()
             || mode_allows(name, arguments, mode, need.stop)
-            || rules("allow").iter().any(|rule| matches(rule, &need))
+            || allowed(&need)
             || grants.iter().any(|grant| grant.allows(name, &need.target, cwd)))
 }
 
@@ -480,7 +515,7 @@ pub fn check(
             tool: name.to_string(),
             target: name.to_string(),
             summary: format!("用 {name}：{shown}"),
-            always: name.to_string(),
+            always: Rule::new(name, ""),
             private_network: false,
             sensitive: false,
             stop: false,
@@ -491,7 +526,7 @@ pub fn check(
     if need.private_network && guest {
         return Err(format!("不许：{}（权限不全的连接交来的这一轮不能访问本机 / 内网）", need.summary));
     }
-    if let Some(rule) = rules("deny").into_iter().find(|rule| matches(rule, &need)) {
+    if let Some(rule) = denied(&need) {
         return Err(format!("不许：{}（~/.edith/config.json 的 permissions.deny：{rule}）", need.summary));
     }
     // 钩子说免确认（同 Claude Code：deny 规则照样拦）
@@ -516,8 +551,7 @@ pub fn check(
     {
         return Ok(false);
     }
-    let session_rules = SESSION_RULES.lock().unwrap().get(&context.session).cloned().unwrap_or_default();
-    if !forced && rules("allow").iter().chain(session_rules.iter()).any(|rule| matches(rule, &need)) {
+    if !forced && (allowed(&need) || said_so(&context.session, &need)) {
         return Ok(!guest && need.private_network);
     }
     let request = json!({
@@ -526,6 +560,8 @@ pub fn check(
         "tool": need.tool,
         "target": need.target,
         "summary": need.summary,
+        // 答「都行」放开的是什么
+        "always": need.always.words(),
         "arguments": arguments,
         "origin": context.origin,
         // 是哪一个工具调用（同 tool 事件的 id：界面按它把确认按钮放在那张工具卡片上）
@@ -548,7 +584,8 @@ pub fn check(
     }
     approval("waiting", json!(true));
     let held = context.hold(json!({ "type": "approval", "data": about("waiting", json!(true)) }));
-    let asked = ask(&request, &context.origin, guest, cancel).or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
+    let asked = ask(&request, (!forced).then_some(&need), &context.origin, guest, cancel)
+        .or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
     drop(held);
     match &asked {
         None => approval("waiting", json!(false)),
@@ -564,7 +601,7 @@ pub fn check(
     match decision {
         Decision::Allow => Ok(need.private_network),
         Decision::Always => {
-            SESSION_RULES.lock().unwrap().entry(context.session.clone()).or_default().push(need.always.clone());
+            remember(context, &need.always);
             Ok(need.private_network)
         }
         Decision::Deny(reason) => {
@@ -580,11 +617,11 @@ fn instead(summary: &str) -> String {
 }
 
 /// 问谁（见 ask_once）；一直开着的大脑没人能批时等一个连上来（问着的断了也接着等），等到这一轮被停下；命令行里跑的只等 ALONE
-fn ask(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
+fn ask(request: &Value, need: Option<&Need>, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
     // 等着时别处能替用户答（approvals.resolve）；客人的不行（客人不能替自己放开审批）
     let key = request_key(request);
     if !guest {
-        ANSWERED.lock().unwrap().entry(key.clone()).or_insert(None);
+        ANSWERED.lock().unwrap().entry(key.clone()).or_default().need = need.cloned();
     }
     let decision = ask_waiting(request, origin, guest, cancel);
     ANSWERED.lock().unwrap().remove(&key);
@@ -715,7 +752,7 @@ mod tests {
         // approvals.resolve：只有正在等的那件能被别处答；答过一次就不能再答；等着的拿走这个决定
         let request = json!({ "session": "s-resolve", "call": "call_1", "agent": null });
         assert!(!resolve("s-resolve", "call_1", "", Decision::Allow), "没在等");
-        ANSWERED.lock().unwrap().insert(request_key(&request), None);
+        ANSWERED.lock().unwrap().insert(request_key(&request), Waiting::default());
         assert!(resolve("s-resolve", "call_1", "", Decision::Deny("先别删".into())));
         assert!(!resolve("s-resolve", "call_1", "", Decision::Allow), "已经答过了");
         assert!(!resolve("s-resolve", "call_2", "", Decision::Allow), "不是这件");
@@ -737,18 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_and_addresses() {
-        let need = Need {
-            tool: "run_shell".into(),
-            target: "git status -s".into(),
-            summary: String::new(),
-            always: String::new(),
-            private_network: false,
-            sensitive: false,
-            stop: false,
-        };
-        assert!(matches("run_shell(git status*)", &need) && matches("run_shell", &need) && !matches("run_shell(git push*)", &need));
-        assert!(!matches("write_file", &need));
+    fn addresses_and_answers() {
         assert!(private_url("http://127.0.0.1:8080/x") && private_url("http://[::1]/") && private_url("http://169.254.169.254/latest"));
         assert!(private_url("http://localhost/") && private_url("http://10.1.2.3/") && private_url("http://192.168.20.239:22/"));
         assert!(!private_url("https://93.184.216.34/"));
@@ -757,6 +783,21 @@ mod tests {
                 && sensitive(Path::new("/w/.env.local"))
                 && !sensitive(Path::new("/w/src/main.rs"))
         );
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("edith-sensitive-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+            let link = |name: &str, to: &Path| {
+                let at = dir.join(name);
+                let _ = std::fs::remove_file(&at);
+                std::os::unix::fs::symlink(to, &at).unwrap();
+                sensitive(&at)
+            };
+            std::fs::write(dir.join(".env"), "x").unwrap();
+            std::fs::write(dir.join("a.txt"), "x").unwrap();
+            assert!(link("笔记", &dir.join(".env")) && link("钥匙", &dir.join(".ssh")) && !link("别的", &dir.join("a.txt")));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         assert_eq!(Decision::from_line("n 别删"), Decision::Deny("别删".into()));
         assert_eq!(Decision::from_line("a"), Decision::Always);
     }
@@ -792,7 +833,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(need.always, "friday__browser_navigate(localhost)");
+        assert_eq!(need.always, Rule::new("friday__browser_navigate", "localhost"));
         assert!(need.private_network && !need.stop);
         assert!(need_from("x", &json!(1)).is_none());
     }

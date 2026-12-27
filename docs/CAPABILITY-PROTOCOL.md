@@ -252,7 +252,7 @@ EDITH                                  能力
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
-| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?, dirs?, parent?}` | 这段会话上选的 `{mode, thinking, engine, team, dirs}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。`dirs` 是工作目录以外另外加的目录（全路径，最多 20 个，新加的要真有；整份换，空的是都去掉）：下一句起系统提示里告诉它，读里面的不用再批准，`files.find` 也找得到，命令改了里面的也算进 `changes.*`；`sense` 不用带。子会话建好时照上级的抄一份（自己先设过的不动，设成空的也算），以后各管各的；还没建出来的给 `parent`，回的 `dirs` 就是建好以后会有的。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
+| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?, dirs?, allowed?, parent?}` | 这段会话上选的 `{mode, thinking, engine, team, dirs, allowed}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。`dirs` 是工作目录以外另外加的目录（全路径，最多 20 个，新加的要真有；整份换，空的是都去掉）：下一句起系统提示里告诉它，读里面的不用再批准，`files.find` 也找得到，命令改了里面的也算进 `changes.*`；`sense` 不用带。子会话建好时照上级的抄一份（自己先设过的不动，设成空的也算），以后各管各的；还没建出来的给 `parent`，回的 `dirs` 就是建好以后会有的。`allowed` 是答过「都行」、不再问的：`[{tool, target, under, text}]`，`text` 是给人看的一句；给它是只留这几条（收回别的），原来没有的加不进去。答了「都行」会推 `changed` 的 `prefs`。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句（`sense` 带 `at` 是一次做完） |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
@@ -403,7 +403,8 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 ```json
 {"jsonrpc": "2.0", "id": 30, "method": "approve", "params": {
   "session": "…", "turn": "…", "tool": "run_shell", "target": "rm -rf build", "summary": "跑命令：rm -rf build（在 /w）",
-  "arguments": {"command": "rm -rf build"}, "origin": "phone", "call": "call_8f2…"
+  "arguments": {"command": "rm -rf build"}, "origin": "phone", "call": "call_8f2…",
+  "always": "跑命令：rm -rf build"
 }}
 ```
 
@@ -413,7 +414,8 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 
 能批准的全权连接有几个（几个 Friday 客户端开着）就都问，等着的时候才连上来的也问，谁先答算谁的；其余的收一条 `approve.cancel`（通知 `{session, call, agent}`），把待确认收掉。
 
-回话：`{"decision": "allow" | "always" | "deny", "reason"?: "…"}`。`always`：这个会话里同类的都行；`deny` 的 `reason` 交给模型。
+回话：`{"decision": "allow" | "always" | "deny", "reason"?: "…"}`。`always`：这个会话里同类的都行，放开的是什么就是请求里的 `always` 那句（命令是这一条，网页是这个网站，写和改是这个项目里的文件），
+同一段会话里等着的同类也一起放行（它们各收一条 `approve.cancel`），以后在 `sessions.prefs` 的 `allowed` 里看得到、收得回；`deny` 的 `reason` 交给模型。
 不限时，人走开多久回来都还能点；这一轮被停下就不等了。没人能批的就不做——`edith run`（一直开着的大脑）例外：等能批准的连上来再问它，
 问着的那个断了也接着等下一个，Friday 客户端关了再打开、换一台设备连上来照样能批。命令行接上来跑的（`edith attach "…"`，多半是脚本在等它退出）
 没有能批准的界面连着时只等 10 分钟，开始等时推一条 `notice`。子智能体的时限（`deadline_seconds`）等批准时不走。

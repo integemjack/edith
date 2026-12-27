@@ -2283,6 +2283,104 @@ fn done_in(id: &str) -> impl Fn(&Value) -> bool {
     move |message| message["params"]["type"] == "done" && message["params"]["session"] == id
 }
 
+/// 「这个会话里都行」：放开的是点的那一类、只在这段会话里；别的界面知道，看得到、收得回；大脑重启了也算
+#[test]
+fn what_was_allowed_for_the_session_lasts() {
+    let (work, home) = scratch("allowed");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let asks = |message: &Value| message["method"] == "approve";
+    let write = |file: &str| json!({ "name": "write_file", "arguments": { "path": file, "content": "x" } });
+    let shell = |command: &str| json!({ "name": "run_shell", "arguments": { "command": command } });
+    let say = |id: &str, calls: &[Value]| json!({ "session": id, "text": format!("一起做 {}", json!(calls)), "kind": "user" });
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    let mut other = desk_that_asks(&home, model.port, &work);
+    let make = |desk: &mut Desk| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let id = make(&mut desk);
+    let outside = work.with_file_name("外面.txt");
+
+    // 写项目里的、跑这条命令：各点一次「都行」，同类的不再问；外面的、别的命令、敏感的照样问
+    let first = [
+        write("a.txt"),
+        write("b.txt"),
+        shell("echo 1"),
+        shell("echo 1"),
+        shell("echo 2"),
+        write(outside.to_str().unwrap()),
+        write(".env"),
+    ];
+    desk.ask("sense", say(&id, &first)).unwrap();
+    let mut seen = Vec::new();
+    for decision in ["always", "always", "deny", "deny", "deny"] {
+        let asked = desk.next("来问", asks);
+        seen.push((asked["params"]["target"].as_str().unwrap().to_string(), asked["params"]["always"].as_str().unwrap().to_string()));
+        desk.decide(&asked, decision);
+    }
+    desk.next("做完", done_in(&id));
+    let end = |text: &str| text.rsplit(['/', '\\']).next().unwrap().to_string();
+    let targets: Vec<String> = seen.iter().map(|one| end(&one.0)).collect();
+    assert_eq!(targets, ["a.txt", "echo 1", "echo 2", "外面.txt", ".env"], "{seen:?}");
+    assert!(seen[0].1.starts_with("写、改 ") && seen[0].1.ends_with(" 里的文件") && seen[1].1 == "跑命令：echo 1", "{seen:?}");
+    assert!(seen[3].1.ends_with("外面.txt") && seen[4].1.ends_with(".env"), "{seen:?}");
+    assert!(work.join("a.txt").exists() && work.join("b.txt").exists() && !outside.exists() && !work.join(".env").exists());
+
+    // 别的界面也知道；看得到放开了什么
+    let told = |message: &Value| message["params"]["type"] == "changed" && message["params"]["data"]["what"] == "prefs";
+    assert_eq!(other.next("告诉别的界面", told)["params"]["session"], json!(id));
+    let list = |desk: &mut Desk, id: &str| desk.ask("sessions.prefs", json!({ "id": id })).unwrap()["allowed"].clone();
+    let all = list(&mut other, &id);
+    assert_eq!(all.as_array().unwrap().iter().map(|one| one["text"].clone()).collect::<Vec<_>>(), [json!(seen[0].1), json!(seen[1].1)]);
+
+    // 大脑没了再起来还算；别的会话不算
+    kill_brains(&home);
+    drop(other);
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    std::fs::remove_file(work.join("a.txt")).unwrap();
+    desk.ask("sense", say(&id, &[write("a.txt"), shell("echo 1")])).unwrap();
+    let next = desk.next("没再问就做完了", |message| asks(message) || done_in(&id)(message));
+    assert!(next["params"]["type"] == "done" && work.join("a.txt").exists(), "{next}");
+    let another = make(&mut desk);
+    assert_eq!(list(&mut desk, &another), json!([]));
+    desk.ask("sense", say(&another, &[shell("echo 1")])).unwrap();
+    let asked = desk.next("别的会话照样问", asks);
+    desk.decide(&asked, "deny");
+    desk.next("做完", done_in(&another));
+
+    // 项目里的链接指到敏感的上：照样问
+    #[cfg(unix)]
+    {
+        std::fs::write(work.join(".env"), "KEY=1").unwrap();
+        std::os::unix::fs::symlink(work.join(".env"), work.join("笔记")).unwrap();
+        desk.ask("sense", say(&id, &[write("笔记")])).unwrap();
+        let asked = desk.next("顺着链接的来问", asks);
+        assert!(asked["params"]["always"].as_str().unwrap().ends_with("笔记"), "{asked}");
+        desk.decide(&asked, "deny");
+        desk.next("做完", done_in(&id));
+    }
+
+    // 收回一条：又问了。从这里只能收回，加不进去
+    let mut keep = vec![all[0].clone(), json!({ "tool": "run_shell", "target": "" })];
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": id, "allowed": keep })).unwrap()["allowed"], json!([all[0]]));
+    desk.ask("sense", say(&id, &[shell("echo 1")])).unwrap();
+    let asked = desk.next("收回了又问", asks);
+    desk.decide(&asked, "deny");
+    desk.next("做完", done_in(&id));
+    keep.clear();
+    desk.ask("sessions.prefs", json!({ "id": id, "allowed": keep })).unwrap();
+
+    // 几个子智能体一起等着同一类的：点一个「都行」，都放行
+    let tasks: Vec<Value> = (0..3).map(|n| json!({ "task": chore("子任务", &["echo 一样的"]), "name": format!("第{n}个") })).collect();
+    desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {}", json!(tasks)), "kind": "user" })).unwrap();
+    let asked: Vec<Value> = (0..3).map(|_| desk.next("都来问", asks)).collect();
+    desk.decide(&asked[1], "always");
+    desk.all_back(&id);
+    assert!(desk.agents(&id).iter().all(|agent| agent["state"] == "done"), "{:?}", desk.agents(&id));
+    for other in [&asked[0], &asked[2]] {
+        desk.next("别的两张卡片收掉", |message| {
+            message["method"] == "approve.cancel" && message["params"]["agent"] == other["params"]["agent"]
+        });
+    }
+}
+
 /// 停在那儿等批准时大脑没了：再起来还是问同一件，做过的不重做，排着的照旧排着；答题、填密钥、等额度也一样
 #[test]
 fn what_waits_for_the_person_outlives_the_brain() {

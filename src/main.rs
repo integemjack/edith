@@ -77,6 +77,7 @@ mod pictures;
 mod plugins;
 mod protocol;
 mod question;
+mod rule;
 mod secrets;
 mod sessions;
 mod skills;
