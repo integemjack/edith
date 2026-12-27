@@ -2601,6 +2601,19 @@ fn waiting_for_quota_outlives_the_brain() {
     assert!(wait_until(10, || std::fs::read_to_string(&going).map(|now| text = now).is_ok()));
     assert!(text.contains(" 1 小时"), "{text}");
     std::fs::write(&going, text.replace(" 1 小时", " 2 小时")).unwrap();
+    // 记着等的是哪家的、等到几点（edith-friday 到点把大脑叫起来）；别的目录的列表里也看得出来
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let rests = &last["paused"]["quota"];
+    let at = rests["resumeAt"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > chrono::Utc::now()), "{rests}");
+    assert_eq!((&rests["kind"], &rests["key"]), (&json!("usage"), &json!(format!("http://127.0.0.1:{}/v1|none", model.port))));
+    let shop = work.with_file_name("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let mut there = Desk::attach(&home, model.port, &shop);
+    let row = there.ask("sessions.elsewhere", json!({})).unwrap()[0]["sessions"][0].clone();
+    assert_eq!((&row["id"], &row["rests"], &row["asks"]), (&json!(id), &json!(at), &Value::Null));
+    drop(there);
+    kill_brains(&home);
     desk = attach();
     std::thread::sleep(Duration::from_millis(500));
     let got = desk.ask("sessions.get", json!({ "id": id, "live": true })).unwrap();

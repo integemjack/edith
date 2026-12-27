@@ -6,7 +6,7 @@
 //! 锁不了的盘（有的网络盘）不记，还是原来那样。
 //!
 //! 停下来等人的（批准、回答、密钥、额度）手上没有做到一半的事，大脑没了也接得着：等着时最后一行是 `{"paused":{…}}`（手上还没做的几个工具调用、
-//! 界面看得到的事件、在等什么），等到了接一行 `{"paused":null}`。大脑起来时把停着的认领走（[`paused`]、again.rs），同一轮接着等；
+//! 界面看得到的事件、在等什么，等额度的还有哪家的、等到几点），等到了接一行 `{"paused":null}`。大脑起来时把停着的认领走（[`paused`]、again.rs），同一轮接着等；
 //! 开头那行的 `about` 是接着做要的（没有的不接着做）。
 //!
 //! 主智能体派出去的子智能体也各记一份（team.rs、revive.rs），只为了停着时接得回来。
@@ -109,8 +109,11 @@ impl Draft {
         let mut state = self.state.lock().unwrap();
         let events: Vec<Value> = live["events"].as_array().into_iter().flatten().skip(state.events).cloned().collect();
         state.events += events.len();
-        let paused =
+        let mut paused =
             json!({ "events": events, "n": live["n"], "waiting": live["waiting"], "batch": state.batch, "stats": state.stats, "tries": 0 });
+        if live["quota"].is_object() {
+            paused["quota"] = live["quota"].clone();
+        }
         state.put(&[json!({ "paused": paused })]);
     }
 
@@ -245,13 +248,15 @@ fn halted(text: &str, history: &[Value]) -> Option<(Paused, Value)> {
     Some((paused, again))
 }
 
-/// 没有大脑管着的一段，停在那儿等用户什么（approval、question）：大脑再起来会接着问
-pub fn asks(path: &Path) -> Option<String> {
+/// 没有大脑管着的一段停在那儿等什么：等用户的是 ("asks", approval / question)，大脑再起来会接着问；等额度的是 ("rests", 几点再试)
+pub fn waits(path: &Path) -> Option<(&'static str, String)> {
     let text = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&text);
     let line = |line: Option<&str>| line.and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or_default();
     let (head, last) = (line(text.lines().next()), line(text.lines().next_back()));
-    head["about"].as_object().and(last["paused"]["waiting"][0]["type"].as_str()).map(str::to_string)
+    head["about"].as_object()?;
+    let word = |key, value: &Value| Some((key, value.as_str()?.to_string()));
+    word("asks", &last["paused"]["waiting"][0]["type"]).or_else(|| word("rests", &last["paused"]["quota"]["resumeAt"]))
 }
 
 pub struct Left {
@@ -364,7 +369,7 @@ mod tests {
         let live = |events: &[&str], waiting: Value| json!({ "events": events, "n": events.len(), "waiting": waiting });
         draft.pause(&live(&["说了", "做了"], json!([{ "type": "approval", "data": { "call": "b" } }])));
         drop(draft);
-        assert_eq!(asks(&path).as_deref(), Some("approval"));
+        assert_eq!(waits(&path), Some(("asks", "approval".into())));
         let old = [json!({ "role": "user", "content": "以前的" })];
         assert!(paused(path.clone(), &[]).is_none(), "存档不是停下时的样子了");
         for n in 0..=TRIES {
@@ -392,13 +397,16 @@ mod tests {
         draft.keep(0, &[user, call]);
         draft.pause(&live(&["说了"], json!([])));
         draft.go_on();
-        draft.pause(&live(&["说了", "做了"], json!([])));
+        let mut rests = live(&["说了", "做了"], json!([]));
+        rests["quota"] = json!({ "kind": "usage", "resumeAt": "2026-12-28T06:33:00Z", "key": "https://a|K" });
+        draft.pause(&rests);
         let text = std::fs::read(&path);
         draft.go_on();
         drop(draft);
-        assert!(paused(path.clone(), &old).is_none() && asks(&path).is_none());
+        assert!(paused(path.clone(), &old).is_none() && waits(&path).is_none());
         if let Ok(text) = text {
             std::fs::write(&path, text).unwrap();
+            assert_eq!(waits(&path), Some(("rests", "2026-12-28T06:33:00Z".into())));
             assert_eq!(paused(path.clone(), &old).unwrap().1.events, [json!("说了"), json!("做了")]);
         }
         std::fs::remove_file(path).unwrap();

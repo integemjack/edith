@@ -31,7 +31,7 @@ use crate::tools::Outcome;
 
 #[path = "revive.rs"]
 mod revive;
-pub use revive::{Group, asks, claim, forget, go_on, held};
+pub use revive::{Group, claim, forget, go_on, held, waits};
 use revive::{Start, handed, note_down};
 
 /// 最多几层（主智能体是第 0 层）

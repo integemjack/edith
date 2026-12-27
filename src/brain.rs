@@ -107,15 +107,18 @@ impl Context {
     }
 
     /// 停下来等用户（批准、回答、密钥、额度）了：这一刻记进草稿，大脑没了也接得着（draft.rs）。还给的丢掉时是等到了。
-    /// what：在等哪一件（事件的样子）；主智能体在等什么界面上看得到（mind::standing），不看它
+    /// what：在等哪一件（事件的样子）；主智能体在等什么界面上看得到（mind::standing），不看它。等额度的是 quota：
+    /// 哪家的、等到几点单记着，大脑没了，edith-friday 到点把它叫起来
     pub fn hold(&self, what: Value) -> Option<Hold> {
-        let standing = match &self.me {
+        let (what, quota) = if what["type"] == "quota" { (Value::Null, what["data"].clone()) } else { (what, Value::Null) };
+        let mut standing = match &self.me {
             None => crate::mind::standing(&self.session)?,
             Some(me) => {
                 crate::team::asks_for(&me.id, what.clone());
                 json!({ "n": 0, "events": [], "waiting": if what.is_null() { json!([]) } else { json!([what]) } })
             }
         };
+        standing["quota"] = quota;
         if let Some(draft) = &self.draft {
             draft.pause(&standing);
         }
@@ -1116,15 +1119,20 @@ fn out_of_quota(
         resume_at: planned.resume_at.to_rfc3339(),
     });
     // Claude Code 的不记：它自己的智能体做到哪了接不回来
-    let _held = (!is_agent_power(model)).then(|| context.hold(Value::Null));
+    let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
+    let rests = json!({ "kind": kind_name(kind), "resumeAt": planned.resume_at.to_rfc3339(), "key": key });
+    let _held = (!is_agent_power(model)).then(|| context.hold(json!({ "type": "quota", "data": rests })));
     let mut seconds = (planned.resume_at - now).num_milliseconds().max(0) as f64 / 1000.0;
     // 测试用：最多等这么多秒（真用时没有这个变量）
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
         seconds = seconds.min(most);
     }
+    // 两样谁先到算谁：电脑睡着的时候只有钟点在走，钟点往回拨了还有过了多久
     let until = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+    let at = now + chrono::Duration::milliseconds((seconds * 1000.0) as i64);
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+        let left = left.min((at - chrono::Utc::now()).num_milliseconds() as f64 / 1000.0);
         if left <= 0.0 || cancel.load(Ordering::Relaxed) {
             return None;
         }

@@ -51,10 +51,10 @@ pub fn held(session: &str) -> bool {
     files(session).iter().any(|path| crate::draft::busy(path))
 }
 
-/// 没有大脑管着的一段，派出去的有停在那儿等用户的（asks：在等什么；project：哪个目录的数据）
-pub fn asks(project: &Path, session: &str) -> Option<String> {
+/// 没有大脑管着的一段，派出去的停在那儿等什么（见 draft::waits；project：哪个目录的数据）：有等用户的先说，都是等额度的说最早的
+pub fn waits(project: &Path, session: &str) -> Option<(&'static str, String)> {
     let dir = project.join("agents").join(session).join("going");
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|file| crate::draft::asks(&file.path()))
+    std::fs::read_dir(dir).ok()?.flatten().filter_map(|file| crate::draft::waits(&file.path())).min()
 }
 
 /// 没人接的：没用了

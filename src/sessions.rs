@@ -698,7 +698,7 @@ fn known(path: &Path, meta: &std::fs::Metadata) -> Option<Arc<Session>> {
 }
 
 /// 这台机器上别的目录里的会话（主人的）：`[{dir, sessions}]`，最近用过的目录在前、里面新的在前（一个目录最多 100 段，置顶的都在）。
-/// 目录没了的、在全局数据目录里面的（做实验用的）不算。停在那儿等用户的带着 asks（approval、question）
+/// 目录没了的、在全局数据目录里面的（做实验用的）不算。停在那儿等用户的带着 asks（approval、question），等额度的带着 rests（几点再试）
 pub fn elsewhere() -> Vec<Value> {
     // 会话记的目录是 canonicalize 过的（Windows 上带 \\?\），数据目录也一样过一遍才比得上
     let (own, home) = (home::project_dir(), home::dir());
@@ -713,9 +713,9 @@ pub fn elsewhere() -> Vec<Value> {
         sessions.retain(|session| session.owner.is_empty() && !session.cwd.is_empty());
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
         let drafts = std::fs::read_dir(project.join("sessions")).into_iter().flatten().flatten().map(|entry| entry.path());
-        let asks: BTreeMap<String, String> = drafts
+        let waits: BTreeMap<String, (&str, String)> = drafts
             .filter(|path| path.extension().is_some_and(|kind| kind == "going"))
-            .filter_map(|path| Some((path.file_stem()?.to_string_lossy().into_owned(), crate::draft::asks(&path)?)))
+            .filter_map(|path| Some((path.file_stem()?.to_string_lossy().into_owned(), crate::draft::waits(&path)?)))
             .collect();
         let Some((updated, dir)) = sessions.first().map(|newest| (newest.updated.clone(), newest.cwd.clone())) else { continue };
         let sessions: Vec<Value> = sessions
@@ -730,9 +730,9 @@ pub fn elsewhere() -> Vec<Value> {
                     }
                     // 它自己停着的；派出去的停着的（账上才有没交回的，不必每段都看）
                     let ledger = project.join("sessions").join(format!("{}.ledger", session.id));
-                    let team = || ledger.exists().then(|| crate::team::asks(&project, &session.id)).flatten();
-                    if let Some(asks) = asks.get(&session.id).cloned().or_else(team) {
-                        summary["asks"] = json!(asks);
+                    let team = || ledger.exists().then(|| crate::team::waits(&project, &session.id)).flatten();
+                    if let Some((what, value)) = waits.get(&session.id).cloned().or_else(team) {
+                        summary[what] = json!(value);
                     }
                     summary
                 })

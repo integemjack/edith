@@ -477,8 +477,12 @@ fn words_waiting_their_turn_survive() {
     let history = loop {
         second.send(json!({ "jsonrpc": "2.0", "id": id, "method": "sessions.get", "params": { "id": session } }));
         let got = second.until(|message| message["id"] == id)["result"].clone();
-        if got["working"].is_null() {
-            break got["history"].as_array().unwrap().clone();
+        // 一轮做完、排着的下一轮还没开始时也没在做
+        let history = got["history"].as_array().unwrap();
+        if got["working"].is_null()
+            && history.iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains("排第一的")))
+        {
+            break history.clone();
         }
         id += 1;
         assert!(id < 400, "没答完：{got}");
