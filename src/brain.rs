@@ -387,9 +387,14 @@ fn wait(seconds: f64, cancel: &AtomicBool) {
 fn hook_input(context: &Context, cwd: &Path, fields: Value) -> Value {
     let mut input = json!({
         "session_id": context.session,
+        "turn": context.turn,
         "cwd": cwd.to_string_lossy(),
         "permission_mode": context.mode().unwrap_or_else(|| "default".into()),
     });
+    // 派出去的在用（同 Claude Code 的 agent_id）
+    if let Some(me) = &context.me {
+        input["agent_id"] = json!(me.id);
+    }
     if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
         input.extend(fields);
     }
@@ -1018,6 +1023,8 @@ fn out_of_quota(
     *quota_waits += 1;
     let planned = quota::wait_for(kind, resume_at, *quota_waits, now);
     let text = quota::wait_text(kind, planned.resume_at, planned.known, now);
+    // 先记上再说：界面一看到在等，马上就能叫它再试
+    let waiting = standin::wait(&context.session);
     on(Event::Quota {
         text: format!("{text}（{}）", message.chars().take(200).collect::<String>()),
         kind: kind_name(kind).to_string(),
@@ -1028,7 +1035,6 @@ fn out_of_quota(
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
         seconds = seconds.min(most);
     }
-    let waiting = standin::wait(&context.session);
     let until = std::time::Instant::now() + Duration::from_secs_f64(seconds);
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();

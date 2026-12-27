@@ -170,6 +170,8 @@ fn model_endpoint_and_hooks() {
     assert_eq!(before[0]["tool_name"], "cap__remember");
     assert_eq!(before[0]["tool_input"]["text"], "hi");
     assert!(before[0]["session_id"].as_str().is_some_and(|session| !session.is_empty()) && before[0]["cwd"].is_string());
+    // 是哪一轮的、是不是派出去的在用
+    assert!(before[0]["turn"].as_str().is_some_and(|turn| !turn.is_empty()) && before[0]["agent_id"].is_null());
     let after = hooks(&messages, "PostToolUse");
     assert_eq!(after[0]["tool_input"]["text"], "改过", "PostToolUse 交的是改过的参数");
     assert_eq!(after[0]["tool_response"]["success"], true);
@@ -177,9 +179,24 @@ fn model_endpoint_and_hooks() {
     assert_eq!((&submit["prompt"], &submit["memories"]), (&json!("用能力记一下"), &json!([])));
     let stops = hooks(&messages, "Stop");
     assert_eq!(stops.len(), 2, "{stops:?}");
+    assert!(stops.iter().all(|stop| stop["turn"] == before[0]["turn"]), "{stops:?}");
     assert_eq!((stops[0]["stop_hook_active"].as_bool(), stops[1]["stop_hook_active"].as_bool()), (Some(false), Some(true)));
     let act = messages.iter().find(|message| message["method"] == "act").expect("没收到 act");
     assert_eq!(act["params"]["arguments"]["text"], "改过");
+}
+
+/// 派出去的子智能体用工具：钩子看得出是它，不是主智能体
+#[test]
+fn hooks_know_who_is_acting() {
+    let (work, home) = scratch("hook-agent");
+    let model = fake_model(&home.join("requests.jsonl"));
+    configure_openings(&home, model.port, "change", "");
+    let output = command(&home, model.port, &work, &["-C", work.to_str().unwrap(), "派活测试，再往下派"]).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let messages = received(&home);
+    let calls = hooks(&messages, "PreToolUse");
+    let agents: Vec<bool> = calls.iter().map(|call| call["agent_id"].as_str().is_some_and(|id| !id.is_empty())).collect();
+    assert_eq!(agents[..2], [false, true], "{calls:?}");
 }
 
 #[test]
@@ -2740,6 +2757,16 @@ fn a_session_opens_others_and_talks_to_them() {
     assert!(rows(&mut desk).iter().all(|row| row["working"] == false));
     let history = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().clone();
     assert!(history.last().unwrap()["content"].as_str().unwrap().contains("被停下了"), "{history:?}");
+    // 停下的是在等的这段：下面那段接着做，它当场就到此为止，不挂到下面做完
+    assert_eq!(desk.say(id, &call("send_to_session", json!({ "id": small[..8], "message": "慢很久" })))["more"], true);
+    desk.events.clear();
+    desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+    let rest = |message: &Value| message["params"]["type"] == "rest" && message["params"]["session"] == id;
+    if !desk.events.iter().any(rest) {
+        desk.until("当场到此为止", rest);
+    }
+    assert!(row(&mut desk)["more"].is_null() && rows(&mut desk).iter().any(|row| row["id"] == small.as_str() && row["working"] == true));
+    desk.ask("sessions.stop", json!({ "id": small })).unwrap();
 
     // 不是主人的、藏起来的会话没有这几样
     let hidden = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e73";

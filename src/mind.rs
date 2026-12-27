@@ -446,11 +446,16 @@ pub fn any_working() -> bool {
 
 /// 停下这个会话正在干的一轮（派出去的子智能体、工作流也停）；没在干返回 None。没轮到的也不干了：用户说的几句还给叫停的那边
 pub fn stop(session: &str) -> Option<Vec<String>> {
+    let waited = awaits(session);
     crate::team::stop_session(session);
     let mut sessions = SESSIONS.lock().unwrap();
     let Some(state) = sessions.get_mut(session).filter(|state| state.working) else {
         drop(sessions);
         crate::between::stopped(session, 0);
+        // 只在等别的会话回话的：不等了，现在就到此为止
+        if waited {
+            rested(session);
+        }
         return None;
     };
     let waiting = std::mem::take(&mut state.interjections).into_iter().chain(std::mem::take(&mut state.queue));
@@ -581,7 +586,8 @@ fn work(session_id: String, first: Input) {
         }
         // 派出去的还没回来、回来了还没看：接着还有一轮。用户停下的不算：派出去的也跟着停了
         let more = crate::team::busy(&session_id) || returned(&session_id);
-        if done["stopped"] != true && (more || crate::between::asking(&session_id)) {
+        let waits = done["stopped"] != true && (more || crate::between::asking(&session_id));
+        if waits {
             done["more"] = json!(true);
         }
         emit(&session_id, &turn, "done", done.clone());
@@ -617,6 +623,11 @@ fn work(session_id: String, first: Input) {
             None => {
                 state.working = false;
                 state.turn.clear();
+                drop(sessions);
+                // 收着尾的这一下派出去的正好了结了、也没有再开一轮：那边看着还在干活，没说，这里补上
+                if waits {
+                    rested(&session_id);
+                }
                 return;
             }
         }
@@ -724,7 +735,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
     if input.origin.kind != "agent" && crate::capabilities::has_hook("UserPromptSubmit") {
-        let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text),
+        let fields = json!({ "session_id": session_id, "turn": input.turn, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text),
             "memories": crate::memory::given() });
         let outcome = crate::capabilities::run_hook("UserPromptSubmit", fields);
         if outcome.block || outcome.permission.as_deref() == Some("deny") {
@@ -850,6 +861,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         }
         let fields = json!({
             "session_id": session_id,
+            "turn": input.turn,
             "cwd": cwd.to_string_lossy(),
             "stop_hook_active": round > 0,
             "last_assistant_message": turn.answer,

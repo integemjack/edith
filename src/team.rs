@@ -256,99 +256,112 @@ pub fn available(context: &Context) -> Vec<&'static str> {
     }
 }
 
-/// 说明里几处看「子智能体用哪个模型」怎么设的：按活挑时列出有哪些模型、有 engine 这一项
-fn describe(tool: &str, param: &str) -> String {
-    let key = if param.is_empty() { format!("tool.{tool}") } else { format!("tool.{tool}.{param}") };
-    let chooses = crate::staff::chooses();
-    let hint = if param.is_empty() { crate::staff::pool() } else { String::new() };
-    let tail = match param.contains('.') {
-        true => "tool-part.item-work",
-        false => "tool-part.work",
-    };
-    let tail =
-        if param.ends_with("work") { text(&format!("{tail}.{}", if chooses { "choose" } else { "fixed" }), &[]) } else { String::new() };
-    let field = if chooses { "engine?, " } else { "" };
-    text(&key, &[("engineHint", hint), ("workTail", tail), ("engineField", field.to_string())])
+/// 派活工具的说明：几处看「子智能体用哪个模型」怎么设的（按活挑时列出有哪些模型、有 engine 这一项）
+struct Words {
+    chooses: bool,
+    pool: String,
 }
 
-fn string(tool: &str, param: &str) -> Value {
-    json!({ "type": "string", "description": describe(tool, param) })
-}
+impl Words {
+    fn describe(&self, tool: &str, param: &str) -> String {
+        let key = if param.is_empty() { format!("tool.{tool}") } else { format!("tool.{tool}.{param}") };
+        let hint = if param.is_empty() { self.pool.clone() } else { String::new() };
+        let tail = match param.contains('.') {
+            true => "tool-part.item-work",
+            false => "tool-part.work",
+        };
+        let how = if self.chooses { "choose" } else { "fixed" };
+        let tail = if param.ends_with("work") { text(&format!("{tail}.{how}"), &[]) } else { String::new() };
+        let field = if self.chooses { "engine?, " } else { "" };
+        text(&key, &[("engineHint", hint), ("workTail", tail), ("engineField", field.to_string())])
+    }
 
-fn work_enum(tool: &str, param: &str) -> Value {
-    json!({ "type": "string", "enum": ["look", "change", "hard"], "description": describe(tool, param) })
-}
+    fn string(&self, tool: &str, param: &str) -> Value {
+        json!({ "type": "string", "description": self.describe(tool, param) })
+    }
 
-fn thinking_enum(tool: &str, param: &str) -> Value {
-    json!({ "type": "string", "enum": ["off", "low", "medium", "high"], "description": describe(tool, param) })
-}
+    fn one_of(&self, tool: &str, param: &str, values: &[&str]) -> Value {
+        json!({ "type": "string", "enum": values, "description": self.describe(tool, param) })
+    }
 
-fn function(name: &str, properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "function", "function": {
-        "name": name,
-        "description": describe(name, ""),
-        "parameters": { "type": "object", "properties": properties, "required": required },
-    }})
+    fn function(&self, name: &str, properties: Value, required: &[&str]) -> Value {
+        json!({ "type": "function", "function": {
+            "name": name,
+            "description": self.describe(name, ""),
+            "parameters": { "type": "object", "properties": properties, "required": required },
+        }})
+    }
 }
 
 /// 派发工具的定义（说明来自 prompts-tools.md）
 pub fn specs(context: &Context) -> Vec<Value> {
+    let names = available(context);
+    if names.is_empty() {
+        return Vec::new();
+    }
     let (chooses, ready) = (crate::staff::chooses(), !crate::subagents::all().is_empty());
+    let words = Words { chooses, pool: crate::staff::pool() };
     let item = |tool: &str, prefix: &str| {
         let key = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
         let mut item = json!({
-            "task": string(tool, &key("task")),
-            "name": string(tool, &key("name")),
-            "role": string(tool, &key("role")),
-            "work": work_enum(tool, &key("work")),
-            "thinking": thinking_enum(tool, &key("thinking")),
+            "task": words.string(tool, &key("task")),
+            "name": words.string(tool, &key("name")),
+            "role": words.string(tool, &key("role")),
+            "work": words.one_of(tool, &key("work"), &["look", "change", "hard"]),
+            "thinking": words.one_of(tool, &key("thinking"), &["off", "low", "medium", "high"]),
         });
         if chooses {
-            item["engine"] = string(tool, &key("engine"));
+            item["engine"] = words.string(tool, &key("engine"));
         }
         if ready {
-            item["subagent_type"] = string(tool, &key("subagent_type"));
+            item["subagent_type"] = words.string(tool, &key("subagent_type"));
         }
         item
     };
     let mut delegate = item("delegate_task", "");
-    delegate["deadline_seconds"] = json!({ "type": "integer", "description": describe("delegate_task", "deadline_seconds") });
+    delegate["deadline_seconds"] = json!({ "type": "integer", "description": words.describe("delegate_task", "deadline_seconds") });
     let mut step = item("run_workflow", "steps");
-    step["id"] = string("run_workflow", "steps.id");
-    step["check"] = string("run_workflow", "steps.check");
-    step["after"] = json!({ "type": "array", "items": { "type": "string" }, "description": describe("run_workflow", "steps.after") });
-    available(context)
+    step["id"] = words.string("run_workflow", "steps.id");
+    step["check"] = words.string("run_workflow", "steps.check");
+    step["after"] = json!({ "type": "array", "items": { "type": "string" }, "description": words.describe("run_workflow", "steps.after") });
+    names
         .into_iter()
         .map(|name| match name {
-            "delegate_task" => function(name, delegate.clone(), &["task"]),
-            "run_parallel_tasks" => function(
+            "delegate_task" => words.function(name, delegate.clone(), &["task"]),
+            "run_parallel_tasks" => words.function(
                 name,
                 json!({
-                    "tasks": { "type": "array", "description": describe(name, "tasks"),
+                    "tasks": { "type": "array", "description": words.describe(name, "tasks"),
                                "items": { "type": "object", "properties": item(name, "tasks"), "required": ["task"] } },
-                    "deadline_seconds": { "type": "integer", "description": describe(name, "deadline_seconds") },
+                    "deadline_seconds": { "type": "integer", "description": words.describe(name, "deadline_seconds") },
                 }),
                 &["tasks"],
             ),
-            "run_workflow" => function(
+            "run_workflow" => words.function(
                 name,
                 json!({
-                    "goal": string(name, "goal"),
-                    "steps": { "type": "array", "description": describe(name, "steps"),
+                    "goal": words.string(name, "goal"),
+                    "steps": { "type": "array", "description": words.describe(name, "steps"),
                                "items": { "type": "object", "properties": step.clone(), "required": ["id", "task", "check"] } },
                 }),
                 &["goal", "steps"],
             ),
-            "rework_agent" => {
-                function(name, json!({ "id": string(name, "id"), "feedback": string(name, "feedback") }), &["id", "feedback"])
-            }
-            "read_agent_log" => function(
+            "rework_agent" => words.function(
                 name,
-                json!({ "id": string(name, "id"), "offset": { "type": "integer", "description": describe(name, "offset") } }),
+                json!({ "id": words.string(name, "id"), "feedback": words.string(name, "feedback") }),
+                &["id", "feedback"],
+            ),
+            "read_agent_log" => words.function(
+                name,
+                json!({ "id": words.string(name, "id"), "offset": { "type": "integer", "description": words.describe(name, "offset") } }),
                 &["id"],
             ),
-            "message_agent" => function(name, json!({ "id": string(name, "id"), "message": string(name, "message") }), &["id", "message"]),
-            _ => function(name, json!({ "id": string(name, "id") }), &["id"]),
+            "message_agent" => words.function(
+                name,
+                json!({ "id": words.string(name, "id"), "message": words.string(name, "message") }),
+                &["id", "message"],
+            ),
+            _ => words.function(name, json!({ "id": words.string(name, "id") }), &["id"]),
         })
         .collect()
 }

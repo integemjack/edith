@@ -480,7 +480,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 同 Claude Code 的钩子（[Friday 的 HOOKS.md](https://github.com/integemjack/Friday/blob/main/qt/docs/HOOKS.md)）：在 `hooks` 里报了这个时机的全权能力一个个问，
 `params` 同 Claude Code 交给钩子命令的标准输入：
 
-| 时机 | 什么时候 | params（都带 `hook_event_name`、`session_id`、`cwd`） |
+| 时机 | 什么时候 | params（都带 `hook_event_name`、`session_id`、`turn`（哪一轮）、`cwd`；派出去的子智能体用工具时还有 `agent_id`） |
 |---|---|---|
 | `PreToolUse` | 用工具之前（批准之前） | `tool_name`、`tool_input`、`permission_mode`（Friday 选的：`full` / `auto` / `plan` / `default`） |
 | `PostToolUse` | 工具跑完 | 同上，加 `tool_response: {success, output}` |
