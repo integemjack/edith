@@ -1,4 +1,4 @@
-//! 从这台的 Friday 搬过来（`import.list` / `import.take` 里 `from` 是 Friday 的那些）：对话、模型、在线服务、密钥、记忆、MCP 服务、插件。
+//! 从这台的 Friday 搬过来（`import.list` / `import.take` 里 `from` 是 Friday 的那些）：对话、模型、在线服务、密钥、记忆、MCP 服务、插件、设置（friday_settings.rs）。
 //! 它的技能、命令、子智能体本来就直接读（skills.rs 的 friday_data_dir），数据搬过地方的才拷。Friday 那边只读，不改。
 //!
 //! 对话以外的打成和 `edith --pack` 一样的包，照 `edith --unpack` 放（pack.rs）。对话一段一个存档（sessions.rs）：
@@ -19,7 +19,7 @@ use sha2::Digest;
 use crate::import::guarded;
 use crate::pack::{self, Packing};
 use crate::sessions::{self, Session};
-use crate::{carry, desk, home, mind, skills, sqlite};
+use crate::{carry, desk, friday_settings, home, mind, skills, sqlite};
 
 /// 数据在哪：FRIDAY_DATA_DIR；设置里搬过的（默认位置的 storage.json 记着）；默认的
 fn data() -> Option<PathBuf> {
@@ -32,26 +32,20 @@ fn data() -> Option<PathBuf> {
     Some(moved.unwrap_or(usual)).filter(|dir| !guarded(dir) && dir.is_dir())
 }
 
-/// 归 edith-friday 管的那几样（定时任务、助手、聊天工具……）由它去搬（edith.tools 的 `bring.*`）：告诉它数据在哪。
+/// 归 edith-friday 管的那几样（定时任务、助手、聊天工具……）由它去搬（edith.tools 的 `bring.*`）：告诉它数据在哪、归它和桌面端管的设置是什么。
 /// 助手的在哪：Mac 版放在数据目录旁边单独一处；数据搬过地方的、Qt 版放在数据目录里
 pub fn places() -> Value {
     let Some(data) = data() else { return Value::Null };
     let beside = data.with_file_name("Friday-Assistant").join("Assistant");
     let assistant = if beside.is_dir() { beside } else { data.join("Assistant") };
-    json!({ "data": data, "assistant": assistant })
+    json!({ "data": data, "assistant": assistant, "prefs": friday_settings::others(friday_settings::read(&data)) })
 }
 
 // MARK: 对话以外的
 
-/// 新对话默认用哪个：Qt 版在 settings.ini，Mac 版在系统的偏好设置里
+/// 新对话默认用哪个
 fn usual_engine(dir: &Path) -> String {
-    let file = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
-    let mut said = file.lines().find_map(|line| line.strip_prefix("defaultEngineID=")).map(str::to_string);
-    if cfg!(target_os = "macos") && said.is_none() {
-        let output = std::process::Command::new("/usr/bin/defaults").args(["read", "com.example.Friday", "defaultEngineID"]).output();
-        said = output.ok().map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    said.unwrap_or_default().trim().trim_matches('"').to_string()
+    friday_settings::read(dir).get("defaultEngineID").and_then(Value::as_str).unwrap_or("").trim().to_string()
 }
 
 fn bundle(dir: &Path, list: bool, wanted: Option<&HashSet<String>>) -> Value {
@@ -414,12 +408,13 @@ fn bring(dir: &Path, talk: &Conversation, ours: Option<&PathBuf>, engines: &[eng
 
 // MARK: 列、搬
 
-/// 能搬的，写法同 import.list。quiet：自己找的那次——密钥不一样的不列，免得没人看着就换了
+/// 能搬的，写法同 import.list。quiet：自己找的那次——密钥不一样的、这边也改过的设置不列，免得没人看着就换了
 pub fn list(quiet: bool) -> Vec<Value> {
     let Some(dir) = data() else { return Vec::new() };
     let mut all = talks(&dir);
     all.extend(pack::items(&bundle(&dir, true, None)).unwrap_or_default());
-    all.retain(|item| !quiet || item["kind"] != "key");
+    all.extend(friday_settings::items(&dir));
+    all.retain(|item| !quiet || (item["kind"] != "key" && item["careful"] != true));
     for item in &mut all {
         item["from"] = json!("Friday");
         item["file"] = json!("");
@@ -451,5 +446,8 @@ pub fn take(wanted: &HashSet<String>) -> Value {
         }
     }
     done["session"] = json!(count);
+    let (count, failed) = friday_settings::take(&dir, wanted);
+    done["setting"] = json!(count);
+    done["failed"].as_array_mut().unwrap().extend(failed.into_iter().map(Value::from));
     done
 }

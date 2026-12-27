@@ -51,6 +51,7 @@ mod downloads;
 mod draft;
 mod folds;
 mod friday;
+mod friday_settings;
 mod gate;
 mod history;
 mod home;

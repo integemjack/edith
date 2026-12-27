@@ -72,7 +72,7 @@ fn key(item: &Value) -> String {
     }
 }
 
-fn model_key(url: &str, model: &str) -> String {
+pub fn model_key(url: &str, model: &str) -> String {
     format!("model|{}|{}", url.trim().trim_end_matches('/').to_lowercase(), model.trim().to_lowercase())
 }
 

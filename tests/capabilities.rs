@@ -2242,7 +2242,11 @@ fn friday_can_be_moved_in() {
         ])
         .to_string(),
     );
-    put("settings.ini", "[General]\ndefaultEngineID=E1\n");
+    put(
+        "settings.ini",
+        "[General]\ndefaultEngineID=E1\ndefaultPermissionMode=full\nuserStopsOff=money, handsOn, 没有的\nconfirmPaidCalls=true\nquotaFallback=switch\n\
+         disabledTools=run_shell\ndisallowedSubAgentEngines=E1, E3, E4\nsubAgentEngineID=E2\ncolorTheme=sage\nworkingDirectory=/w\n\n[voiceMode]\npatience=2\n",
+    );
     put("secrets.json", r#"{ "D_KEY": "k-d-1", "ARK_API_KEY": "k-ark-2", "DB_KEY": "k-db-3" }"#);
     put(
         "capabilities.json",
@@ -2336,7 +2340,10 @@ fn friday_can_be_moved_in() {
     };
     // 归 edith-friday 搬的（定时任务、助手……）在哪：助手的在旁边单独一处，没有就在数据目录里
     let mut places = || desk.ask("import.list", json!({ "quiet": true })).unwrap()["friday"].clone();
-    assert_eq!(places(), json!({ "data": friday, "assistant": friday.join("Assistant") }));
+    assert_eq!(
+        places(),
+        json!({ "data": friday, "assistant": friday.join("Assistant"), "prefs": { "colorTheme": "sage", "voiceMode.patience": 2 } })
+    );
     let beside = home.join("Friday-Assistant").join("Assistant");
     std::fs::create_dir_all(&beside).unwrap();
     assert_eq!(places()["assistant"], json!(beside));
@@ -2345,6 +2352,23 @@ fn friday_can_be_moved_in() {
     assert_eq!((of("session"), of("model")), (vec!["改配置", "新对话", "目录没了的"], vec!["深度", "本机的"]));
     assert_eq!((of("service"), of("mcp"), of("plugin"), of("memory").len()), (vec!["方舟"], vec!["docs"], vec!["p"], 82));
     assert_eq!(of("secret"), ["DB_KEY"]);
+    let set = |all: &[Value]| -> Vec<(String, String)> {
+        let text = |one: &Value, key: &str| one[key].as_str().unwrap().to_string();
+        all.iter().filter(|one| one["kind"] == "setting").map(|one| (text(one, "name"), text(one, "text"))).collect()
+    };
+    let want = [
+        ("哪些事停下来交给你", "不停：花钱（付费、充值）、只有你亲手才能验证的"),
+        ("用按量计费的生图、生视频前先问", "开"),
+        ("关掉的工具", "run_shell"),
+        ("子智能体不用哪些模型", "2 个"),
+        ("子智能体用哪个模型", "本机的"),
+    ];
+    assert_eq!(set(&found), want.map(|(name, text)| (name.to_string(), text.to_string())));
+    // 模型还没搬：说到模型的两样搬不成，说清楚
+    let engines: Vec<Value> =
+        found.iter().filter(|one| one["name"].as_str().unwrap().starts_with("子智能体")).map(|one| one["id"].clone()).collect();
+    let done = desk.ask("import.take", json!({ "ids": engines })).unwrap();
+    assert_eq!((&done["setting"], done["failed"].as_array().unwrap().len()), (&json!(0), 2), "{done}");
     assert!(found.iter().any(|item| item["project"] == "/w/站点" && item["text"] == "端口用 8080"));
     assert!(!json!(found).to_string().contains("k-") && found[0]["text"].as_str().unwrap().starts_with("2026-"), "{:?}", found[0]);
 
@@ -2353,7 +2377,7 @@ fn friday_can_be_moved_in() {
     let done = desk.ask("import.take", json!({ "ids": ids_of(&found) })).unwrap();
     assert_eq!(done["failed"], json!([]));
     for (kind, count) in
-        [("session", 3), ("model", 2), ("service", 1), ("mcp", 1), ("plugin", 1), ("memory", 81), ("secret", 1), ("key", 0)]
+        [("session", 3), ("model", 2), ("service", 1), ("mcp", 1), ("plugin", 1), ("memory", 81), ("secret", 1), ("key", 0), ("setting", 5)]
     {
         assert_eq!(done[kind], count, "{kind} {done}");
     }
@@ -2366,6 +2390,19 @@ fn friday_can_be_moved_in() {
     assert_eq!(models["default"], first["id"]);
     let config: Value = serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
     assert!(config["engines"].as_array().unwrap().iter().any(|one| one["id"] == first["id"] && one["supportsVision"] == false));
+    // 设置：说的模型换成这边的编号；「都不问」不带
+    let at = |title: &str| models["models"].as_array().unwrap().iter().find(|one| one["title"] == title).unwrap()["id"].clone();
+    assert_eq!(
+        json!([
+            config["userStopsOff"],
+            config["confirmPaidCalls"],
+            config["disabledTools"],
+            config["disallowedSubAgentEngines"],
+            config["subAgentEngineID"]
+        ]),
+        json!([["money", "handsOn"], true, ["run_shell"], [at("深度")], at("本机的")])
+    );
+    assert!(config["defaultPermissionMode"].is_null() && config["quotaFallback"].is_null(), "{config}");
     // 对话
     let id = ids[0].to_lowercase();
     let whole = desk.ask("sessions.get", json!({ "id": id })).unwrap();
@@ -2415,6 +2452,13 @@ fn friday_can_be_moved_in() {
     talks[0]["updatedAt"] = json!("2031-01-01T00:00:00Z");
     put("conversations.json", &talks.to_string());
     assert_eq!(list(&mut desk).len(), 1);
+    // 这边改过的设置又不一样了：自己找的那次不列，自己来看的标出来、先不勾
+    desk.ask("tools.switch", json!({ "name": "read_file", "on": false })).unwrap();
+    assert!(set(&list(&mut desk)).is_empty());
+    let all = desk.ask("import.list", json!({})).unwrap()["items"].as_array().unwrap().clone();
+    let off = all.iter().find(|one| one["name"] == "关掉的工具").unwrap();
+    assert_eq!((&off["careful"], &off["text"]), (&json!(true), &json!("run_shell")));
+    desk.ask("tools.switch", json!({ "names": ["read_file"], "on": true })).unwrap();
     // Friday 的一个字没动
     let after: Vec<_> = ["secrets.json", "engines.json"].map(|name| std::fs::read(friday.join(name)).unwrap()).to_vec();
     assert_eq!(after, before[1..]);
