@@ -2331,7 +2331,9 @@ fn what_waits_for_the_person_outlives_the_brain() {
     let done = desk.next("做完", done_in(&id));
     assert_eq!((&done["params"]["turn"], &done["params"]["data"]["error"]), (&first["params"]["turn"], &Value::Null), "{done}");
     assert!(!work.join("旧的.txt").exists());
-    assert_eq!(std::fs::read_to_string(work.join("做过.txt")).unwrap().lines().count(), 1, "做过的又做了一遍");
+    // Windows 的 PowerShell 写出来是 UTF-16：数字节
+    let wrote = std::fs::read(work.join("做过.txt")).unwrap();
+    assert_eq!(wrote.iter().filter(|byte| **byte == b'1').count(), 1, "做过的又做了一遍");
     desk.rest(&id);
     let history = desk.history(&id);
     let results: Vec<&Value> = history.iter().filter(|one| one["role"] == "tool").map(|one| &one["tool_call_id"]).collect();
