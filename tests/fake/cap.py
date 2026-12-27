@@ -12,6 +12,7 @@
 - CAP_ACTION_SESSIONS（逗号分开的会话 id）：remember 只给这几段会话用（动作的 sessions）
 - CAP_ACTION_ALWAYS=1：remember 声明 always（一直给那几段会话，不按需加载）
 - CAP_VISION=1：再报一个动作 analyze_image（像 Friday 网关的看图能力），回「一只橘猫，图上写着 42（<image>）」
+- CAP_LATE=秒：起来后过这么久才连进来
 - 收到的每一条都记进 CAP_LOG（一行一条）；大脑断开或发 shutdown 就退出"""
 import json
 import os
@@ -22,6 +23,7 @@ import time
 
 LOG = os.environ.get("CAP_LOG")
 lock = threading.Lock()
+time.sleep(float(os.environ.get("CAP_LATE", "0")))
 host, port = os.environ["EDITH_ACCESS"].rsplit(":", 1)
 connection = socket.create_connection((host, int(port)))
 reader = connection.makefile("r", encoding="utf-8")

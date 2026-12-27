@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -171,6 +171,10 @@ static CAPABILITIES: LazyLock<RwLock<BTreeMap<String, Arc<Capability>>>> = LazyL
 /// 大脑按配置起的程序（能力名 → 进程）：退出、去掉能力时结束它
 static LAUNCHED: LazyLock<Mutex<HashMap<String, Child>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// 大脑开着门、配置里的能力还没都连进来（expect 到 start_all 完）
+static ARRIVING: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// 头一句最多等它们这么久：有一个起不来的不能一直拖着
+const ARRIVAL: Duration = Duration::from_secs(10);
 /// 连接断了时请求的错误说法（批准时据此改问别人 / 等下一个连上来）
 const GONE: &str = "能力已经断开";
 
@@ -296,6 +300,20 @@ pub fn log_line(name: &str, text: &str) {
     }
 }
 
+/// 要开门了、能力随后才起：这期间说的话先等等（settle）
+pub fn expect() {
+    *ARRIVING.0.lock().unwrap() = true;
+}
+
+/// 等启动时要起的能力都有个结果。界面在它们之前就能连上来，头一句说得快，钩子、它们的动作还没登记：该拦的漏过去
+pub fn settle(cancel: &AtomicBool) {
+    let until = Instant::now() + ARRIVAL;
+    let mut arriving = ARRIVING.0.lock().unwrap();
+    while *arriving && Instant::now() < until && !cancel.load(Ordering::Relaxed) {
+        arriving = ARRIVING.1.wait_timeout(arriving, Duration::from_millis(100)).unwrap().0;
+    }
+}
+
 /// 启动时把配置里没关掉的都起来、等它们连进来（接不上的报原因、跳过；会自己重启的过一会儿再试）
 pub fn start_all(report: &mut dyn FnMut(String)) {
     STOPPING.store(false, Ordering::Relaxed);
@@ -319,6 +337,8 @@ pub fn start_all(report: &mut dyn FnMut(String)) {
             }
         }
     }
+    *ARRIVING.0.lock().unwrap() = false;
+    ARRIVING.1.notify_all();
 }
 
 /// 加一个能力：先起来试试，连得进来才记进那一层的配置（同名的换掉）。返回接上后的说明

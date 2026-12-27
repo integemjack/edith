@@ -494,6 +494,7 @@ fn read_approvals() {
 fn prepare() -> Result<(), String> {
     brain::setup_prompts();
     install_interrupt();
+    capabilities::expect();
     instance::serve()?;
     trust::ensure();
     capabilities::start_all(&mut |message| eprintln!("\x1b[33m{message}\x1b[0m"));

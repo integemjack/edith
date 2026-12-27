@@ -770,6 +770,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         Ok(cwd) => cwd,
         Err(message) => return failed(message),
     };
+    crate::capabilities::settle(cancel);
     // 打的是命令、技能：交给模型的是展开的，存档里另外记着原来打的
     let mut prefs = input.origin.prefs.clone();
     let expanded = if input.origin.commands && !input.interjected {

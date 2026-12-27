@@ -2070,10 +2070,13 @@ fn the_same_words_are_said_once() {
     );
     assert_eq!(said(&mut desk).len(), 6);
     // 没成、什么也没留下的不算说过
-    let away = work.with_file_name("挪走了");
-    std::fs::rename(&work, &away).unwrap();
-    assert!(desk.ask("sense", words("只聊天 6号", "six")).is_err());
-    std::fs::rename(&away, &work).unwrap();
+    if !cfg!(windows) {
+        // Windows 不让改正用着的目录的名字
+        let away = work.with_file_name("挪走了");
+        std::fs::rename(&work, &away).unwrap();
+        assert!(desk.ask("sense", words("只聊天 6号", "six")).is_err());
+        std::fs::rename(&away, &work).unwrap();
+    }
     assert_eq!(how(&mut desk, words("只聊天 6号", "six")), "started");
     assert_eq!(said(&mut desk).len(), 7);
     // 改了重发：分开、交话一次做；又来一遍不再分
@@ -2092,12 +2095,15 @@ fn the_same_words_are_said_once() {
     assert_eq!(said(&mut desk).len(), 7);
 }
 
-/// 钩子拦下的什么也没留下：不算说过，又来一遍照样去问钩子
+/// 钩子拦下的什么也没留下：不算说过，又来一遍照样去问钩子。大脑刚起来、管钩子的能力还没连进来时说的头一句也漏不过去
 #[test]
 fn blocked_words_can_come_again() {
     let (work, home) = scratch("once-blocked");
     let model = fake_model(&home.join("requests.jsonl"));
     configure_openings(&home, model.port, "change", "");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(home.join("capabilities.json")).unwrap()).unwrap();
+    config["capabilities"][0]["env"]["CAP_LATE"] = json!("1");
+    std::fs::write(home.join("capabilities.json"), config.to_string()).unwrap();
     let mut desk = Desk::attach(&home, model.port, &work);
     let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
     for _ in 0..2 {
