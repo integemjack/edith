@@ -222,7 +222,7 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
 fn wait(request: &Value, questions: &[Question], context: &Context, cancel: &AtomicBool) -> (String, String) {
     while !cancel.load(Ordering::Relaxed) {
         // 没点选项，在别的界面里另外说了话：先看那句（它马上塞进这一轮）
-        if crate::mind::has_more(&context.session) {
+        if crate::mind::spoke(&context.session) {
             return ("另外说了话".into(), "用户没答题，另外说了话（就在后面）。按那句理解，没说到的自己定。".into());
         }
         if let Some(reply) = take_answer(request).or_else(|| crate::capabilities::ask_question(request, cancel)) {

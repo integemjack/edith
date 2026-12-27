@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = sys.argv[2] if len(sys.argv) > 2 else "requests.jsonl"
@@ -229,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 时限是整个调用的，不在单个任务里
                 limit = [task.pop("deadline_seconds") for task in tasks if "deadline_seconds" in task]
                 events.append(call("delegate_task", {"tasks": tasks, **({"deadline_seconds": limit[0]} if limit else {})}))
-        elif "派活测试" in first_user or "打回测试" in first_user:
+        elif not called and ("派活测试" in first_user or "打回测试" in first_user):
             ids = re.findall(r"运行记录 id：(\w+)", last_user)
             if "交回结果" in last_user and "打回测试" in first_user and "已打回" not in everything:
                 events.append(call("rework_agent", {"id": ids[0], "feedback": "再改改"}))
@@ -304,7 +305,8 @@ class Handler(BaseHTTPRequestHandler):
         elif "老调一个" in last_user:
             events.append(call("read_file", {"path": "没有.txt"}))
         elif called and not tools_since:
-            # 「调用工具 X」：调 X（没参数），再把结果原样答出来
+            # 「调用工具 X」：调 X（没参数），再把结果原样答出来；「想一会儿」先想 3 秒
+            time.sleep(3 if "想一会儿" in last_user else 0)
             events.append(chunk({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_t", "type": "function", "function": {"name": called.group(1), "arguments": called.group(2) or "{}"}}]}, "tool_calls"))
         elif called:
             events.append(chunk({"role": "assistant", "content": "结果：" + tools_since[-1]["content"]}, "stop"))
@@ -332,7 +334,6 @@ class Handler(BaseHTTPRequestHandler):
         elif "四肢" in last_user:
             events.append(chunk({"role": "assistant", "content": "四肢说：" + tools[-1]["content"]}, "stop"))
         elif "慢" in last_user:
-            import time
             # 「慢很久」：半分钟，等人来停；机器再慢也不会自己先说完
             for i in range(150 if "慢很久" in last_user else 30):
                 events.append(chunk({"content": f"{i} "}))

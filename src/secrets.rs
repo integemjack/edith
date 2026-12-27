@@ -165,7 +165,7 @@ fn usage(name: &str) -> String {
 fn wait(name: &str, request: &Value, context: &Context, cancel: &AtomicBool, had: impl Fn() -> Outcome) -> Outcome {
     let done = |ok: bool, text: String| Outcome { ok, text };
     while !cancel.load(Ordering::Relaxed) {
-        if crate::mind::has_more(&context.session) {
+        if crate::mind::spoke(&context.session) {
             return done(true, "用户没填密钥，另外说了话（就在后面）。按那句理解。".into());
         }
         if let Some(reply) = crate::capabilities::ask_secret(request, cancel) {

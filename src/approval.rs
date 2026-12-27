@@ -65,10 +65,16 @@ pub fn asking(agent: &str) -> bool {
     ANSWERED.lock().unwrap().keys().any(|key| key.rsplit('/').next() == Some(agent))
 }
 
-/// 这件有没有被别处答了（拿走）
+/// 这件有没有被别处答了（拿走），或者用户没点、另外说了话。子智能体等着的不看：那句是跟主智能体说的
 pub fn take_answer(request: &Value) -> Option<Decision> {
-    ANSWERED.lock().unwrap().get_mut(&request_key(request)).and_then(Option::take)
+    let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.take();
+    answered.or_else(|| spoke(request).then_some(Decision::Instead))
 }
+
+fn spoke(request: &Value) -> bool {
+    request["agent"].is_null() && crate::mind::spoke(request["session"].as_str().unwrap_or(""))
+}
+
 /// 一直开着的大脑（edith run）：没人能批时不马上不做，等能批准的连上来（Friday 客户端断了又连上、换一台设备打开）
 static WAIT_FOR_APPROVER: AtomicBool = AtomicBool::new(false);
 
@@ -85,6 +91,8 @@ pub enum Decision {
     Always,
     /// 不行（原因交给模型）
     Deny(String),
+    /// 没点，另外说了话：先不做，那句马上塞进这一轮
+    Instead,
 }
 
 impl Decision {
@@ -94,6 +102,7 @@ impl Decision {
             Decision::Allow => json!({ "decision": "allow" }),
             Decision::Always => json!({ "decision": "always" }),
             Decision::Deny(reason) => json!({ "decision": "deny", "reason": reason }),
+            Decision::Instead => json!({ "decision": "deny" }),
         }
     }
 
@@ -511,16 +520,22 @@ pub fn check(
         "owner": crate::sessions::owner_of(&context.session),
     });
     // 等批准的这件事推给看事件的能力（Friday 助手的状态板标「等确认」）；答了、没人答再推一条结束
-    let approval = |waiting: bool, approved: Option<bool>| {
-        let mut data = json!({ "call": call, "tool": need.tool, "summary": need.summary, "agent": request["agent"], "waiting": waiting });
-        if let Some(approved) = approved {
-            data["approved"] = json!(approved);
-        }
+    let approval = |key: &str, value: Value| {
+        let mut data = json!({ "call": call, "tool": need.tool, "summary": need.summary, "agent": request["agent"], "waiting": false });
+        data[key] = value;
         crate::mind::emit(&context.session, &context.turn, "approval", data);
     };
-    approval(true, None);
-    let asked = ask(&request, &context.origin, guest, cancel);
-    approval(false, asked.as_ref().map(|decision| !matches!(decision, Decision::Deny(_))));
+    // 他说的话还没看到：先看那句，不拿可能已经过时的事去问
+    if !guest && spoke(&request) {
+        return Err(instead(&need.summary));
+    }
+    approval("waiting", json!(true));
+    let asked = ask(&request, &context.origin, guest, cancel).or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
+    match &asked {
+        None => approval("waiting", json!(false)),
+        Some(Decision::Instead) => approval("instead", json!(true)),
+        Some(decision) => approval("approved", json!(!matches!(decision, Decision::Deny(_)))),
+    }
     let decision = asked.ok_or_else(|| {
         format!(
             "没做：{}——要批准，可是没人能批（不在终端里，也没有能批准的能力）。让用户在终端里跑、用 edith --auto，或在 ~/.edith/config.json 的 permissions.allow 里放开",
@@ -537,7 +552,12 @@ pub fn check(
             let reason = if reason.is_empty() { String::new() } else { format!("，用户说：{reason}") };
             Err(format!("用户没批准：{}{reason}。别换个办法硬做，按用户的意思来（不清楚就问）", need.summary))
         }
+        Decision::Instead => Err(instead(&need.summary)),
     }
+}
+
+fn instead(summary: &str) -> String {
+    format!("用户没批准，先说了别的（就在后面），所以没做：{summary}。按那句来；看完还是该做这一步的，照样再做一次，会再问他")
 }
 
 /// 问谁（见 ask_once）；一直开着的大脑没人能批时等一个连上来（问着的断了也接着等），等到这一轮被停下；命令行里跑的只等 ALONE
@@ -657,6 +677,12 @@ fn terminal(request: &Value, cancel: &AtomicBool) -> Option<Decision> {
             PENDING.lock().unwrap().take();
             eprintln!();
             return Some(Decision::Deny("没等到回答".into()));
+        }
+        // 别的界面里答了、说了话
+        if let Some(decision) = take_answer(request) {
+            PENDING.lock().unwrap().take();
+            eprintln!();
+            return Some(decision);
         }
     }
 }

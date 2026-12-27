@@ -417,6 +417,8 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 不限时，人走开多久回来都还能点；这一轮被停下就不等了。没人能批的就不做——`edith run`（一直开着的大脑）例外：等能批准的连上来再问它，
 问着的那个断了也接着等下一个，Friday 客户端关了再打开、换一台设备连上来照样能批。命令行接上来跑的（`edith attach "…"`，多半是脚本在等它退出）
 没有能批准的界面连着时只等 10 分钟，开始等时推一条 `notice`。子智能体的时限（`deadline_seconds`）等批准时不走。
+等着时用户没点、另外说了话（`sense` 的「补充」或「打断」，`kind` 是 `user` / `speech` / `message`）：收掉卡片、这件先不做，那句马上塞进这一轮（打断的停下这一轮、带着它重来），模型看完还要做的会再问；
+子智能体要做的不受影响（那句是跟主智能体说的）。
 `--auto`、`~/.edith/config.json` 的 `permissions` 见 [EDITH.md](EDITH.md#信任与审批)。
 
 #### `approvals.resolve`（能力发来的请求）
@@ -448,7 +450,7 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 1–3 题，每题 2–4 个选项；`recommended` 从 0 起，没有是 `null`。回话 `{"answers": ["卡片式"], "reply"?: "…"}`：`answers` 每题一条（选项名，
 多选用「、」连起来；用户自己写的原样；空 = 没选），全空是跳过；`reply` 是没点选项、直接回的一句，有它时不看 `answers`。
 
-这一轮停在这里等，不限时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」）就收掉题，按那句接着做。
+这一轮停在这里等，不限时；停下这一轮就不等了；答题的界面断了，等下一个连上来再问。等着时用户另外说了话（`sense` 的「补充」；子智能体、别的会话交回来的不算）就收掉题，按那句接着做。
 没有能答题的界面交来的话，模型拿不到这个工具（Friday 的网关 2026-12-23 起也声明 `asks`、`secrets`）。
 
 #### `questions.answer`（能力发来的请求）
@@ -530,7 +532,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `usage` | `{observedKey, observed}` | 一段请求成功 / 额度用完了（同 Friday 的「顺手记」）：成功时间、响应头里的限流余量、额度用完的时间和恢复时间记在 `~/.edith/service-usage.json`（键 `observedKey` = 接口地址小写去掉末尾 `/` + `\|` + 密钥名）；`observed` 为真 = 额度刚用完、或用完后头一次成功。额度用完时这一轮不失败：能换就换一个模型接着做（见 [EDITH.md](EDITH.md) 的「额度用完」），推一条 `notice` 说换成了谁；换不了、设成等的就等它恢复（服务说了几点就到点后 30 秒，没说按 10、20、30 分钟、之后每小时试，余额不足每 30 分钟），到点接着做，等的时候推一条带 `quota` 的 `notice`；停下就不等了 |
 | `notice` | `{text, call?, agent?, quota?}` | 顺带说一句：重试、压了上下文、收到补充、动作进度（带 `call`）、在等额度恢复（带 `quota`：`{kind, resumeAt}`，后面再来别的事件就是不等了）、交付检查追了提醒、子智能体开始 / 交回 / 被打回（带 `agent`：子智能体的 id） |
 | `external` | `{id, name, input, status, output?}` | 别处执行的工具的活动，只显示（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，模型流里 chunk 顶层的 `x_friday.tool`）：同一个 `id` 先 `running`，再 `success` / `failed` / `waiting`（等用户确认：用户下一句回「允许」就放行）。这一轮的都记在回答那条消息的 `x_edith_tools`（`[{id, name, input, status, output, offset}]`，`offset` = 它出现时这一轮已写了几个字） |
-| `approval` | `{call, tool, summary, agent?, waiting, approved?}` | 要批准一件事：`waiting: true` 开始等（问能批准的能力、终端），`false` 答了或没人答（`approved` 批没批；没人答不带）。看状态的（Friday 助手的状态板）用它标「等确认」 |
+| `approval` | `{call, tool, summary, agent?, waiting, approved?}` | 要批准一件事：`waiting: true` 开始等（问能批准的能力、终端），`false` 答了或没人答（`approved` 批没批；没人答不带；用户没点、另外说了话的带 `instead: true`）。看状态的（Friday 助手的状态板）用它标「等确认」 |
 | `question` | `{call, waiting, questions?, answer?, secret?, reason?}` | 停下来问用户：`waiting: true` 开始等（`questions` 同 §6.5.1；要密钥的是 `secret`、`reason`），`false` 答了或不等了（`answer`：「已选：卡片式」「跳过了」「另外说了话」这样的一句） |
 | `done` | `{answer, stopped, error, fault?, start?, more?, next?, apart?}` | 这一轮结束。`fault`：出错的是问模型那一下的，问的是谁、服务回了什么：`{model, url, status?, body?}`（`body` 是原样的正文，最多 4000 字；没连上的没有后两样）。`next`：模型说还能接着做的一块（`offer_next`）；`apart: true`：跟这段会话无关，该另开一段做；和 `more: true` 一起出现的，是开着「自动继续」、已经自己接着做了。`more: true`：它自己停下来了，事还没完——派出去的（子智能体、工作流、别的会话）还没都回来，回来了接着还有一轮；要说「做完了」的等后面那个不带 `more` 的，或者 `rest`。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error, fault?}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |

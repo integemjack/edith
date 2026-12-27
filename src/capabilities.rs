@@ -2062,7 +2062,7 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
 pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let can = |capability: &Capability| capability.asks && capability.full();
     let session = request["session"].as_str().unwrap_or("");
-    let elsewhere = || crate::question::take_answer(request).map(Some).or_else(|| mind::has_more(session).then_some(None));
+    let elsewhere = || crate::question::take_answer(request).map(Some).or_else(|| mind::spoke(session).then_some(None));
     first_answer(can, "question", request, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 
@@ -2071,7 +2071,7 @@ pub fn ask_secret(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let can = |capability: &Capability| capability.fills && capability.full();
     let (session, name) = (request["session"].as_str().unwrap_or(""), request["name"].as_str().unwrap_or(""));
     // 另外说了话，或者别处已经给了这个密钥（别的会话也在要、设置里加的）：不等了
-    let elsewhere = || (mind::has_more(session) || crate::secrets::has(name)).then_some(None);
+    let elsewhere = || (mind::spoke(session) || crate::secrets::has(name)).then_some(None);
     first_answer(can, "secret", request, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 

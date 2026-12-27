@@ -92,6 +92,15 @@ impl Origin {
         self.capability.is_empty() || self.kind == "user"
     }
 
+    /// 真是人说的：子智能体交回的也不写是哪个能力，别的会话来的也走全权的连接
+    fn is_person(&self) -> bool {
+        match self.kind.as_str() {
+            "user" | "speech" | "message" => true,
+            "agent" | "session" | crate::next::KIND => false,
+            _ => self.capability.is_empty(),
+        }
+    }
+
     fn source(&self) -> String {
         match (self.is_user(), self.kind.is_empty()) {
             (true, _) => "用户".into(),
@@ -325,9 +334,13 @@ fn queued(session: &str) -> bool {
     SESSIONS.lock().unwrap().get(session).is_some_and(|state| !state.interjections.is_empty() || !state.queue.is_empty())
 }
 
-/// 这一轮有没有等着塞进去的补充
-pub fn has_more(session: &str) -> bool {
-    SESSIONS.lock().unwrap().get(session).is_some_and(|state| !state.interjections.is_empty())
+/// 停在那儿等用户（批准、回答、密钥）时，他另外说了话：这句等着塞进这一轮，或者打断了它、马上带着这句重来。
+/// 子智能体、别的会话交回的不算；点了停的，排着的话已经清掉了
+pub fn spoke(session: &str) -> bool {
+    let sessions = SESSIONS.lock().unwrap();
+    let Some(state) = sessions.get(session) else { return false };
+    let broke_in = state.queue.front().filter(|_| state.cancel.load(Ordering::Relaxed));
+    state.interjections.iter().chain(broke_in).any(|input| input.origin.is_person())
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));

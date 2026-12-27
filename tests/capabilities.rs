@@ -687,6 +687,110 @@ fn waits_for_an_approver_to_connect() {
     assert!(wait_until(30, || work.join("z.txt").exists()), "批准了没写");
 }
 
+/// 等批准时用户没点、另外说了话：这件先不做，马上看那句，还要做的再问。话还没看到就要批准的，先看话，不去问
+#[test]
+fn words_come_before_a_nod() {
+    let (work, home) = scratch("instead");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| _ = command.env_remove("EDITH_PERMISSION_MODE"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e94";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let write = |name: &str| format!(r#"调用工具 write_file 参数 {{"path":"{name}","content":"x"}}"#);
+    let say = |desk: &mut Desk, text: &str, how: &str| {
+        desk.ask("sense", json!({ "text": text, "kind": "user", "session": id, "urgency": how })).unwrap();
+    };
+    let next = |desk: &mut Desk, what: &str, wanted: &dyn Fn(&Value) -> bool| {
+        let early = desk.events.iter().position(wanted);
+        early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until(what, wanted))
+    };
+    let asks = |message: &Value| message["method"] == "approve";
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let about = |asked: &Value, name: &str| asked["params"]["summary"].as_str().unwrap_or("").contains(name);
+
+    say(&mut desk, &write("a.txt"), "queue");
+    let first = next(&mut desk, "问批准", &asks);
+    assert!(about(&first, "a.txt"), "{first}");
+    say(&mut desk, &write("b.txt"), "interject");
+    next(&mut desk, "收掉第一件", &|message| {
+        message["method"] == "approve.cancel" && message["params"]["call"] == first["params"]["call"]
+    });
+    let second = next(&mut desk, "问第二件", &asks);
+    assert!(about(&second, "b.txt"), "{second}");
+    next(&mut desk, "说这件先不做", &|message| {
+        let data = &message["params"]["data"];
+        message["params"]["type"] == "approval"
+            && data["instead"] == true
+            && data["waiting"] == false
+            && data["call"] == first["params"]["call"]
+    });
+    desk.write(json!({ "jsonrpc": "2.0", "id": second["id"], "result": { "decision": "allow" } }));
+    next(&mut desk, "做完", &done);
+    assert!(work.join("b.txt").exists() && !work.join("a.txt").exists());
+    let seen = requests(&home).last().unwrap()["messages"].to_string();
+    assert!(seen.contains("先说了别的（就在后面），所以没做"), "{seen}");
+
+    // 它还在想的时候说的：它要写 c 时那句还没看到，先看那句
+    say(&mut desk, &format!("想一会儿 {}", write("c.txt")), "queue");
+    std::thread::sleep(Duration::from_secs(1));
+    say(&mut desk, &write("d.txt"), "interject");
+    let third = next(&mut desk, "问批准", &asks);
+    assert!(about(&third, "d.txt"), "没看话就先问了：{third}");
+    desk.write(json!({ "jsonrpc": "2.0", "id": third["id"], "result": { "decision": "deny" } }));
+    next(&mut desk, "做完", &done);
+    assert!(!work.join("c.txt").exists() && !work.join("d.txt").exists());
+
+    // 打断（助手那边忙着时说的）：停下这一轮、带着那句重来，也是另外说了话；点了停的不是
+    for (name, how) in [("e.txt", "interrupt"), ("f.txt", "stop")] {
+        say(&mut desk, &write(name), "queue");
+        let asked = next(&mut desk, "问批准", &asks);
+        assert!(about(&asked, name), "{asked}");
+        match how {
+            "stop" => _ = desk.ask("sessions.stop", json!({ "id": id })).unwrap(),
+            how => say(&mut desk, "只聊天", how),
+        }
+        let over = next(&mut desk, "不等了", &|message| {
+            let data = &message["params"]["data"];
+            message["params"]["type"] == "approval" && data["waiting"] == false && data["call"] == asked["params"]["call"]
+        });
+        assert_eq!(over["params"]["data"]["instead"] == true, how == "interrupt", "{how}：{over}");
+        for _ in 0..if how == "stop" { 1 } else { 2 } {
+            next(&mut desk, "做完", &done);
+        }
+        assert!(!work.join(name).exists());
+    }
+}
+
+/// 摆着的问题只有用户自己说的话能收掉：派出去的子智能体这时交回来不算
+#[test]
+fn a_question_outlives_reports() {
+    let (work, home) = scratch("question-reports");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e95";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "派活测试，慢一点");
+    let text = r#"调用工具 ask_user 参数 {"question":"哪种样式","options":["卡片","列表"]}"#;
+    desk.ask("sense", json!({ "text": text, "kind": "user", "session": id })).unwrap();
+    let asks = |message: &Value| message["method"] == "question";
+    let early = desk.events.iter().position(asks);
+    let question = early.map(|at| desk.events.remove(at)).unwrap_or_else(|| desk.until("来问", asks));
+    let back = |message: &Value| {
+        let data = &message["params"]["data"];
+        message["params"]["type"] == "notice" && data["text"].as_str().is_some_and(|text| text.contains("交回了结果"))
+    };
+    if !desk.events.iter().any(back) {
+        desk.until("子智能体交回", back);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    desk.ask("sessions.list", json!({})).unwrap();
+    assert!(!desk.events.iter().any(|message| message["method"] == "question.cancel"), "交回来把题收掉了");
+    desk.write(json!({ "jsonrpc": "2.0", "id": question["id"], "result": { "answers": ["列表"] } }));
+    let done = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    desk.until("做完", done);
+    let seen = requests(&home).last().unwrap()["messages"].to_string();
+    assert!(seen.contains("哪种样式 → 列表") && seen.contains("交回结果"), "{seen}");
+}
+
 /// 子智能体的时限只算它干活的工夫：等人批准时不走
 #[test]
 fn a_helpers_deadline_stops_while_someone_decides() {
