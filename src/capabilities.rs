@@ -83,6 +83,8 @@ pub struct Capability {
     approves: bool,
     /// 它能替用户答题（initialize 回了 asks: true；只有全权的才问它）
     asks: bool,
+    /// 它会显示「接着做哪一块」（initialize 回了 offers: true）
+    offers: bool,
     /// 它能让用户填密钥（initialize 回了 secrets: true；只有全权的才问它）
     fills: bool,
     /// 只要焦点会话的事件（sessions: "focus"）
@@ -587,6 +589,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         grant: authority.grant.clone(),
         approves: false,
         asks: false,
+        offers: false,
         fills: false,
         focus_only: false,
         ready: false,
@@ -659,6 +662,7 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         grant: authority.grant,
         approves: reply.get("approves").and_then(Value::as_bool) == Some(true),
         asks: reply.get("asks").and_then(Value::as_bool) == Some(true),
+        offers: reply.get("offers").and_then(Value::as_bool) == Some(true),
         fills: reply.get("secrets").and_then(Value::as_bool) == Some(true),
         focus_only: reply.get("sessions").and_then(Value::as_str) == Some("focus"),
         ready: true,
@@ -1007,7 +1011,12 @@ impl Capability {
             // 子智能体用哪个模型：id 空的是和对话一样、auto 按活挑
             "models.agents" => crate::staff::set(params["id"].as_str().unwrap_or("")).map(|_| json!({})).map_err(invalid),
             "sessions.retry" => Ok(json!({ "retrying": crate::standin::nudge(params["id"].as_str().unwrap_or("")) })),
-            "modes.default" => crate::desk::default_mode(params["mode"].as_str()).map_err(invalid),
+            // 新会话默认的权限模式、做完一轮有下一块时自动继续：给了哪样改哪样
+            "modes.default" => {
+                let mut now = crate::desk::default_mode(params["mode"].as_str()).map_err(invalid)?;
+                now["autoContinue"] = json!(crate::next::auto(params["autoContinue"].as_bool()).map_err(invalid)?);
+                Ok(now)
+            }
             "prompt.stops" => crate::desk::stops(params["key"].as_str(), params["on"] == true).map_err(invalid),
             "prompt.own" => crate::desk::own_prompt(params["text"].as_str()).map_err(invalid),
             "tools.switch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.trust" | "mcp.remove" | "mcp.check" | "mcp.login"
@@ -1867,6 +1876,11 @@ pub fn can_approve(name: &str) -> bool {
 /// 这个能力能替用户答题（声明了 asks、是全权的）
 pub fn can_answer(name: &str) -> bool {
     native().iter().any(|capability| capability.name == name && capability.asks && capability.full())
+}
+
+/// 这个能力会显示「接着做哪一块」
+pub fn can_offer(name: &str) -> bool {
+    native().iter().any(|capability| capability.name == name && capability.offers && capability.full())
 }
 
 /// 这个能力能让用户填密钥

@@ -67,6 +67,7 @@ mod merge;
 mod migrate;
 mod mind;
 mod moved;
+mod next;
 mod pack;
 mod permissions;
 mod pictures;

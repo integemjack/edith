@@ -133,6 +133,7 @@ EDITH                                  能力
 | `approves` | 否 | `true`：它能替用户批准（[§6.5](#65-approve请求)）。只有全权的连接会被问 |
 | `asks` | 否 | `true`：它能替用户答题（[§6.5.1](#651-question请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `ask_user` |
 | `secrets` | 否 | `true`：它能让用户填密钥（[§6.5.2](#652-secret请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `request_secret` |
+| `offers` | 否 | `true`：它会显示「可以接着做」的卡片。只认全权的连接；它交来的话那几轮才给模型 `offer_next`（`{text, apart?}`：做完这一轮，还能接着做哪一块）。说了的写在 `done` 的 `next` 里（[§7](#7-事件event)），也照普通的工具调用存进历史。用户点了，把那句当普通的话交来就行；`apart` 的另建一段会话交过去 |
 | `endpoints` | 否 | 它对外开的入口：`[{kind, url}]`（比如 `{"kind": "websocket", "url": "ws://127.0.0.1:52731"}`），EDITH 登记进 `instances/`，`edith instances` 列得出来 |
 | `models` | 否 | 它能给出真地址的模型网址前缀（如 `["power://"]`）：`config.json` 里 `baseURL` 是这个开头的模型，每段请求前问它 `model.endpoint`（[§6.6](#66-modelendpoint请求)）。只认全权的连接 |
 | `hooks` | 否 | 要它管的钩子时机：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`，到时候问它 `hook`（[§6.7](#67-hook请求)）。只认全权的连接 |
@@ -259,7 +260,7 @@ EDITH                                  能力
 | `models.fallback` | `{mode?, id?, auto?}` | 额度用完时：`mode` 是 `switch`（换一个能用的接着做，默认）或 `wait`（等它恢复）；`id` + `auto` 定能不能自动换到那个模型。记在 `config.json` 的 `quotaFallback`、`disallowedSubAgentEngines`，和 Friday 是同一份 |
 | `models.agents` | `{id}` | 派出去的子智能体用哪个模型：空的 = 和对话一样（默认）、`auto` = 按活挑（查看用快的、动手用均衡的、难题用强的，主智能体也能点名）、其余是固定那个的 `id`。`models.list` 带 `details` 时在 `agents` 里。记在 `config.json` 的 `subAgentEngineID`，和 Friday 是同一份。想多深不看这个：一律按派活时说的 `work` / `thinking` 定，不超过这段对话选的 |
 | `sessions.retry` | `{id}` | 这段会话在等额度恢复：现在就再试一次。`{retrying}`，没在等的是 false |
-| `modes.default` | `{mode?}` | `{mode}`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
+| `modes.default` | `{mode?, autoContinue?}` | `{mode, autoContinue}`。`autoContinue`（`config.json` 的同名那项，默认关）：一轮做完、模型说了还能接着做哪一块的，不等用户点，自己接着开一轮（来源的 `kind` 是 `next`；用户没再说话最多连着 5 轮，到了就停下等点；`apart` 的、计划模式里的不自己做）。`mode`：会话上没选过权限的按哪个（`auto` / `plan` / `full`），给了就先改。和 Friday 设置里的「默认权限」是同一份（`config.json` 的 `defaultPermissionMode`） |
 | `prompt.own` | `{text?}` | `{text}`：用户自己写的那段系统提示，每段对话都带上、接在 EDITH 自己的后面；给了就先改，空的是不要了。和 Friday 设置里的「系统提示词」是同一份（`config.json` 的 `systemPrompt`） |
 | `prompt.stops` | `{key?, on?}` | `{items: [{key, title, on}]}`：哪些事停下来交给用户（`money`、`account`、`secret`、`authorization`、`decision`、`handsOn`、`system`），加一样 `paid`（用按量计费的能力前先问）；给了 `key` 就先改成 `on`。和 Friday 设置里的是同一份（`config.json` 的 `userStopsOff`、`confirmPaidCalls`） |
 | `models.offered` | `{baseURL, apiKey?, secret?}` | `{models: [名字]}`：这个接口自己报的（`GET /models`）。没给密钥就用 `secret` 那把，再没有用接口地址相同的那个存着的；向量、生图、语音这些不能对话的不列 |
@@ -524,7 +525,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `external` | `{id, name, input, status, output?}` | 别处执行的工具的活动，只显示（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，模型流里 chunk 顶层的 `x_friday.tool`）：同一个 `id` 先 `running`，再 `success` / `failed` / `waiting`（等用户确认：用户下一句回「允许」就放行）。这一轮的都记在回答那条消息的 `x_edith_tools`（`[{id, name, input, status, output, offset}]`，`offset` = 它出现时这一轮已写了几个字） |
 | `approval` | `{call, tool, summary, agent?, waiting, approved?}` | 要批准一件事：`waiting: true` 开始等（问能批准的能力、终端），`false` 答了或没人答（`approved` 批没批；没人答不带）。看状态的（Friday 助手的状态板）用它标「等确认」 |
 | `question` | `{call, waiting, questions?, answer?, secret?, reason?}` | 停下来问用户：`waiting: true` 开始等（`questions` 同 §6.5.1；要密钥的是 `secret`、`reason`），`false` 答了或不等了（`answer`：「已选：卡片式」「跳过了」「另外说了话」这样的一句） |
-| `done` | `{answer, stopped, error, start?, more?}` | 这一轮结束。`more: true`：它自己停下来了，事还没完——派出去的（子智能体、工作流、别的会话）还没都回来，回来了接着还有一轮；要说「做完了」的等后面那个不带 `more` 的，或者 `rest`。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
+| `done` | `{answer, stopped, error, start?, more?, next?, apart?}` | 这一轮结束。`next`：模型说还能接着做的一块（`offer_next`）；`apart: true`：跟这段会话无关，该另开一段做；和 `more: true` 一起出现的，是开着「自动继续」、已经自己接着做了。`more: true`：它自己停下来了，事还没完——派出去的（子智能体、工作流、别的会话）还没都回来，回来了接着还有一轮；要说「做完了」的等后面那个不带 `more` 的，或者 `rest`。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
 | `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）/ `models`（模型表变了，不属于哪段会话，`session` 是空的）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
 | `rest` | `{}` | 说过 `more`，可是不会再有一轮了：派出去的都被用户停了（不在哪一轮里，`turn` 是空的）。和 `changed` 一样不算在 `*` 里 |

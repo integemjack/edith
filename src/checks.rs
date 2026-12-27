@@ -85,6 +85,7 @@ pub fn permissions(blocks: &[MessageBlock]) -> Permissions {
         "read_agent_log",
         "load_tools",
         "use_skill",
+        crate::next::NAME,
     ] {
         map.insert(name.into(), "readOnly".into());
     }
@@ -160,9 +161,9 @@ pub fn main_followup(request: &str, blocks: &[MessageBlock], delegates: bool, do
             },
         });
     }
-    // 只说了一句下一步就停了（这一轮派了子智能体的不算：「交给子 Agent 去做，做完汇总」是正常的收尾）
-    let delegated =
-        blocks.iter().any(|block| matches!(&block.kind, BlockKind::Tool(call) if delivery::TEAM_TOOLS.contains(&call.name.as_str())));
+    // 只说了一句下一步就停了（这一轮派了子智能体的不算：「交给子 Agent 去做，做完汇总」是正常的收尾；下一块给用户出了卡片的也不算）
+    let handed = |name: &str| delivery::TEAM_TOOLS.contains(&name) || name == crate::next::NAME;
+    let delegated = blocks.iter().any(|block| matches!(&block.kind, BlockKind::Tool(call) if handed(&call.name)));
     if delivery::looks_like_announcement(&reply) && !delegated && !done.contains(&Kind::Announce) {
         return Some(Followup {
             kind: Kind::Announce,

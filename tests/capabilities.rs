@@ -1436,6 +1436,66 @@ fn questions_are_answered_on_the_desktop() {
     assert_eq!(desk.ask("sessions.search", json!({ "query": "发出时间" })).unwrap(), json!([]));
 }
 
+/// 做完一轮说还能接着做哪一块：界面会显示的才有这个工具；开着「自动继续」的自己开下一轮，用户没说话最多五轮
+#[test]
+fn the_next_piece_is_offered_or_just_done() {
+    let (work, home) = scratch("next");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e92";
+    let offers = |text: &str| format!("调用工具 offer_next 参数 {}", json!({ "text": text }));
+    let given = || requests(&home).last().unwrap()["tools"].to_string().contains("offer_next");
+    let mut plain = Desk::attach(&home, model.port, &work);
+    plain.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    plain.say(id, "只聊天");
+    assert!(!given(), "不会显示的界面不给");
+    drop(plain);
+    let mut desk = Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "offers": true }));
+    assert_eq!(desk.ask("modes.default", json!({})).unwrap()["autoContinue"], false);
+    // 没开：说完就停，等人点
+    let done = desk.say(id, &offers("只聊天：第二块"));
+    assert_eq!((&done["next"], &done["more"]), (&json!("只聊天：第二块"), &Value::Null), "{done}");
+    assert!(given() && desk.say(id, "只聊天")["next"].is_null());
+    // 计划模式里交的是计划：不给
+    desk.ask("sense", json!({ "text": "只聊天", "kind": "user", "session": id, "mode": "plan" })).unwrap();
+    let over = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    desk.until("做完", over);
+    assert!(!given());
+    assert_eq!(desk.ask("modes.default", json!({ "autoContinue": true })).unwrap()["autoContinue"], true);
+    // 开着：自己接着做，历史里写明不是用户说的；一直有下一块的，五轮以后停下来等人
+    let words = (0..7).fold("只聊天：都好了".to_string(), |next, _| offers(&next));
+    desk.events.clear();
+    let mut rounds = vec![desk.say(id, &words)];
+    while rounds.last().unwrap()["more"] == true {
+        rounds.push(desk.until("接着做完一轮", over)["params"]["data"].clone());
+    }
+    assert_eq!(rounds.len(), 1 + 5, "{rounds:?}");
+    assert!(rounds.last().unwrap()["next"].as_str().unwrap().starts_with("调用工具 offer_next"), "停下来时还说得出下一块");
+    let began: Vec<Value> = desk
+        .events
+        .iter()
+        .filter(|m| m["params"]["type"] == "turn.started")
+        .map(|m| m["params"]["data"]["origin"]["kind"].clone())
+        .collect();
+    assert_eq!(began.iter().filter(|kind| **kind == "next").count(), 5, "{began:?}");
+    let got = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    let own = got["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user" && m["content"].to_string().contains("开着「自动继续」"))
+        .count();
+    assert_eq!(own, 5);
+    // 跟这段会话无关的：开着也不自己做，等用户另开一段
+    let apart = format!("调用工具 offer_next 参数 {}", json!({ "text": "只聊天：另一件事", "apart": true }));
+    let done = desk.say(id, &apart);
+    assert_eq!((&done["next"], &done["apart"], &done["more"]), (&json!("只聊天：另一件事"), &json!(true), &Value::Null), "{done}");
+    // 用户又说了话：重新数；做不下去的（没有下一块）就到此为止
+    desk.events.clear();
+    assert_eq!(desk.say(id, &offers("只聊天：最后一块"))["more"], true);
+    let last = desk.until("接着做完", over)["params"]["data"].clone();
+    assert!(last["more"].is_null() && last["next"].is_null(), "{last}");
+}
+
 /// 仓库里的子目录：平时接的是整个仓库的；它自己名下有会话的接它自己的
 #[test]
 fn a_directory_with_its_own_sessions_is_attached_as_it_is() {

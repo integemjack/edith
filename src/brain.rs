@@ -77,6 +77,8 @@ pub struct Context {
     pub asks: bool,
     /// 也能让用户填密钥（secrets.rs）：给 request_secret
     pub keys: bool,
+    /// 也会显示「接着做哪一块」（next.rs）：给 offer_next
+    pub offers: bool,
     /// 这一轮的停下标记（派出去的子智能体跟着停）
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     /// 子智能体自己是谁（主智能体是 None）
@@ -363,6 +365,9 @@ pub fn tool_specs(context: &Context, history: &[Value]) -> Vec<Value> {
     if context.keys && context.me.is_none() && *allowed == crate::permissions::Tools::All {
         specs.push(crate::secrets::spec());
     }
+    if crate::next::available(context) {
+        specs.push(crate::next::spec());
+    }
     // v2.86 看这段会话较早的原文：同 Friday v2.92 折叠过才给（按需工具里不列，calls_with_folds 在第一处折叠补一次调用）
     specs.extend(crate::deferred::specs(context, history));
     usable(context, &mut specs);
@@ -507,6 +512,9 @@ fn dispatch(
     }
     if name == crate::secrets::NAME {
         return crate::secrets::run(call, arguments, context, cancel);
+    }
+    if name == crate::next::NAME {
+        return crate::next::run(arguments, context);
     }
     // 真要执行的这一刻才把 ${secret:名字} 换成值；派给子智能体的话、写给以后用的脚本（create_*）留着名字
     let named = arguments;

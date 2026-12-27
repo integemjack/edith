@@ -504,7 +504,7 @@ pub fn plain(text: &str) -> &str {
             Some((first, rest))
                 if first.starts_with('（')
                     && first.ends_with('）')
-                    && ["传来", "记下了下面这段", "补充了下面这段", "替用户转达的", "点了同意才发给你"]
+                    && ["传来", "记下了下面这段", "补充了下面这段", "替用户转达的", "点了同意才发给你", "开着「自动继续」"]
                         .iter()
                         .any(|mark| first.contains(mark)) =>
             {

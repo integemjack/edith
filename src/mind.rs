@@ -116,6 +116,9 @@ impl Origin {
         if self.capability.is_empty() && self.kind == "agent" || self.kind == "session" {
             return text.to_string();
         }
+        if self.kind == crate::next::KIND {
+            return crate::next::words(text);
+        }
         let relayed = self.relayed(text);
         if self.is_user() && key == "edith.input" {
             return relayed.unwrap_or_else(|| text.to_string());
@@ -176,6 +179,11 @@ impl State {
     /// 轮到这一段了；回叫停它用的
     fn begin(&mut self, input: &Input) -> Arc<AtomicBool> {
         self.over = false;
+        self.next = None;
+        if input.origin.kind == crate::next::KIND {
+            self.rounds += 1;
+            self.request = input.text.clone();
+        }
         self.turn = input.turn.clone();
         self.text = input.text.clone();
         self.tools = input.origin.tools.clone();
@@ -257,6 +265,11 @@ struct State {
     asks: bool,
     /// 也能填密钥
     keys: bool,
+    /// 也会显示「接着做哪一块」（next.rs）
+    offers: bool,
+    /// 这一轮说了接着做哪一块、该不该另开一段做；用户没再说话，已经自己接着做了几轮
+    next: Option<(String, bool)>,
+    rounds: u32,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
 }
@@ -264,6 +277,13 @@ struct State {
 /// 这个会话里最近交来的原话（子智能体交回的不算）
 pub fn request_of(session: &str) -> String {
     SESSIONS.lock().unwrap().get(session).map(|state| state.request.clone()).unwrap_or_default()
+}
+
+/// 这一轮做完还能接着做哪一块（offer_next）；apart：跟这段会话无关，该另开一段
+pub fn offer(session: &str, text: &str, apart: bool) {
+    if let Some(state) = SESSIONS.lock().unwrap().get_mut(session) {
+        state.next = Some((text.to_string(), apart));
+    }
 }
 
 /// 这一轮有没有等着塞进去的补充
@@ -393,6 +413,11 @@ pub fn awaits(session: &str) -> bool {
     crate::team::busy(session) || crate::between::asking(session) || returned(session)
 }
 
+/// 这一轮说了接着做哪一块（另开一段做的是 true）、已经自己接着做了几轮
+fn offered(session: &str) -> Option<((String, bool), u32)> {
+    SESSIONS.lock().unwrap().get(session).and_then(|state| state.next.clone().map(|next| (next, state.rounds)))
+}
+
 /// 派出去的有一件了结了：都了结了、也没有再开一轮（用户把它们停了），说一声这件事到此为止
 pub fn rested(session: &str) {
     if !awaits(session) && working(session).is_none() {
@@ -517,6 +542,7 @@ pub fn submit(
     }
     if origin.kind != "agent" && urgency != Urgency::Note {
         state.request = plain(&origin, text).to_string();
+        state.rounds = 0;
     }
     if urgency == Urgency::Note {
         let note = origin.wrap("edith.note", text);
@@ -588,7 +614,20 @@ fn work(session_id: String, first: Input) {
         // 派出去的还没回来、回来了还没看：接着还有一轮。用户停下的不算：派出去的也跟着停了
         let more = crate::team::busy(&session_id) || returned(&session_id);
         let waits = done["stopped"] != true && (more || crate::between::asking(&session_id));
-        if waits {
+        // 说了还能接着做哪一块：开着「自动继续」的不等人点，自己开下一轮
+        let mut goes_on = None;
+        if let Some(((next, apart), rounds)) = offered(&session_id).filter(|_| done["stopped"] != true && done["error"].is_null() && !waits)
+        {
+            done["next"] = json!(next);
+            if apart {
+                done["apart"] = json!(true);
+            }
+            let origin = input.origin.now(&session_id);
+            goes_on = (!apart && crate::next::goes_on(rounds, &origin.prefs)).then(|| {
+                Input::new(next, Origin { kind: crate::next::KIND.into(), between: Default::default(), ..origin }, new_turn_id(), false)
+            });
+        }
+        if waits || goes_on.is_some() {
             done["more"] = json!(true);
         }
         emit(&session_id, &turn, "done", done.clone());
@@ -622,6 +661,8 @@ fn work(session_id: String, first: Input) {
                 input = next;
             }
             Some(next) => input = next,
+            // 用户没排着别的话
+            None if goes_on.is_some() => input = goes_on.unwrap(),
             None => {
                 state.working = false;
                 state.turn.clear();
@@ -692,19 +733,20 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let turn_number = crate::folds::next_turn(&session.history);
     let pending = Arc::new(Mutex::new(Vec::<Value>::new()));
     let said = expanded.as_ref().map_or(&input.text, |command| &command.text);
-    let (asks, keys) = {
+    let (asks, keys, offers) = {
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.to_string()).or_default();
-        if input.origin.kind != "agent" {
+        if !["agent", crate::next::KIND].contains(&input.origin.kind.as_str()) {
             // 别的会话发来的：照发话那边的界面
             let between = &input.origin.between;
             state.asks = between.asks || crate::capabilities::can_answer(&input.origin.capability);
             state.keys = between.keys || crate::capabilities::can_fill(&input.origin.capability);
+            state.offers = input.origin.kind != "session" && crate::capabilities::can_offer(&input.origin.capability);
             if expanded.is_some() {
                 state.request = said.to_string();
             }
         }
-        (state.asks, state.keys)
+        (state.asks, state.keys, state.offers)
     };
     let mut prior = brain::calls_with_folds(&session.history, &session.folds);
     prior.extend(crate::between::wanted(&json!({ "role": "user", "content": said })));
@@ -723,6 +765,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         origin: input.origin.capability.clone(),
         asks,
         keys,
+        offers,
         cancel: Some(cancel.clone()),
         me: None,
         instructions: session.instructions.clone(),
@@ -737,7 +780,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let recorder = Mutex::new(crate::checks::Recorder::default());
     let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
-    if input.origin.kind != "agent" && crate::capabilities::has_hook("UserPromptSubmit") {
+    if !["agent", crate::next::KIND].contains(&input.origin.kind.as_str()) && crate::capabilities::has_hook("UserPromptSubmit") {
         let fields = json!({ "session_id": session_id, "turn": input.turn, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text),
             "memories": crate::memory::given() });
         let outcome = crate::capabilities::run_hook("UserPromptSubmit", fields);
