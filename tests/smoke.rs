@@ -518,7 +518,7 @@ fn carries_a_conversation_to_another_place() {
     };
     put(&here.join(".edith/config.json"), &config("e-here").to_string());
     put(&there.join(".edith/config.json"), &config("e-there").to_string());
-    let settings = serde_json::json!({ "settings": { id: { "permissionMode": "full", "thinking": "high", "engineID": "e-here", "teamMode": "ultra" } } });
+    let settings = serde_json::json!({ "settings": { id: { "permissionMode": "full", "thinking": "high", "engineID": "e-here", "teamMode": "ultra", "directories": ["/别处/图"] } } });
     put(&here.join(".edith/friday.json"), &settings.to_string());
     let files = serde_json::json!([{ "path": slash(&file), "existed": true, "blob": 1 }, { "path": slash(&root) + "/b.txt", "existed": false },
         { "path": slash(&root) + "/c.txt", "existed": true, "blob": 2 }, { "path": "/别处/d.txt", "existed": false }]);
@@ -542,8 +542,8 @@ fn carries_a_conversation_to_another_place() {
     // 挑了的才带
     let done = json(take(&[], &give(&["--pick"], r#"["project:src/a.rs", "uploads:u-1/图 1.png"]"#)));
     assert_eq!((&done["state"], &done["failed"]), (&"new".into(), &serde_json::json!([])));
-    // 模型按接口地址和名字对上那边的；「都不问」不带，说一声
-    assert_eq!(done["missed"], serde_json::json!({ "mode": "full" }));
+    // 模型按接口地址和名字对上那边的；「都不问」、另外加的目录不带，说一声
+    assert_eq!(done["missed"], serde_json::json!({ "mode": "full", "dirs": ["/别处/图"] }));
     let read = |path: std::path::PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
     let chosen = read(there.join(".edith/friday.json"))["settings"][id].clone();
     assert_eq!(chosen, serde_json::json!({ "engineID": "e-there", "teamMode": "ultra", "thinking": "high" }));

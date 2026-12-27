@@ -399,10 +399,22 @@ pub fn run(
             let command = text(arguments, "command").unwrap_or("");
             let home_dir = tool_files::slash(&home::user_home());
             crate::changes::before_shell(session);
+            let also: Vec<String> = match session {
+                "" => Vec::new(),
+                _ => crate::desk::chosen_prefs(session)
+                    .dirs
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|dir| tool_files::slash(Path::new(dir)))
+                    .collect(),
+            };
             let (snapshot, spare) = std::thread::scope(|scope| {
-                let spare = scope
-                    .spawn(|| if session.is_empty() { Default::default() } else { crate::changes::spare(command, &working, &home_dir) });
-                (friday_core::file_changes::before(command, &working, &home_dir, &working), spare.join().unwrap_or_default())
+                let spare = scope.spawn(|| match session {
+                    "" => Default::default(),
+                    _ => crate::changes::spare(command, &working, &also, &home_dir),
+                });
+                let snapshot = friday_core::file_changes::before_with(command, &working, &also, &home_dir, &working);
+                (snapshot, spare.join().unwrap_or_default())
             });
             let outcome = run_shell(command, int(arguments, "timeout_seconds"), cwd, cancel);
             let (counts, changed) = friday_core::file_changes::after(&snapshot);

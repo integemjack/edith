@@ -388,6 +388,7 @@ fn create(arguments: &Map<String, Value>, cwd: &std::path::Path, context: &Conte
     let prefs = Prefs { tool_rounds: None, mode: context.mode(), ..context.prefs.clone() };
     let chosen = json!({ "mode": prefs.mode, "thinking": prefs.thinking, "engine": prefs.engine, "team": prefs.team });
     let _ = crate::desk::set_prefs(&session.id, &chosen);
+    crate::desk::pass_dirs(&session.id, context.dirs());
     mind::changed(&session.id, "list");
     if let Err(error) = send(context, &session.id, message, prefs) {
         sessions::remove(&session.id);

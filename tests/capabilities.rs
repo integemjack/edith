@@ -1926,7 +1926,73 @@ fn a_session_takes_in_another_directory() {
     desk.say(&id, "只聊天");
     assert!(!requests(&home).last().unwrap()["messages"][0]["content"].to_string().contains("另一个 项目"));
     let saved = std::fs::read_to_string(home.join("friday.json")).unwrap();
-    assert!(!saved.contains("directories") && saved.contains("low"), "{saved}");
+    assert!(!saved.contains("另一个 项目") && saved.contains("low"), "{saved}");
+}
+
+/// 子会话照上级另外加的目录：还没建出来就看得到，自己去掉过的不再照；智能体开的也一样
+#[test]
+fn a_child_session_keeps_the_added_directories() {
+    let (work, home) = scratch("dirs-child");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let other = work.with_file_name("另一个 项目");
+    std::fs::create_dir_all(&other).unwrap();
+    let shown = json!([other]);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let top = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].clone();
+    desk.ask("sessions.prefs", json!({ "id": top, "dirs": shown })).unwrap();
+    let (kid, bare) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": kid, "parent": top })).unwrap()["dirs"], shown);
+    desk.ask("sessions.prefs", json!({ "id": bare, "dirs": [] })).unwrap();
+    for id in [&kid, &bare] {
+        desk.ask("sessions.create", json!({ "id": id, "cwd": work, "parent": top })).unwrap();
+    }
+    let mut dirs = |id: &str| desk.ask("sessions.prefs", json!({ "id": id, "parent": top })).unwrap()["dirs"].clone();
+    assert_eq!((dirs(&kid), dirs(&bare)), (shown.clone(), json!([])));
+    // 目录后来不在了：照样能建、能带着改别的
+    std::fs::remove_dir_all(&other).unwrap();
+    let call = json!({ "message": "只聊天", "title": "智能体开的" });
+    desk.say(top.as_str().unwrap(), &format!("调用工具 create_session 参数 {call}"));
+    let all = desk.ask("sessions.list", json!({})).unwrap();
+    let made = all.as_array().unwrap().iter().find(|session| session["title"] == "智能体开的").expect("开好了")["id"].clone();
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": made })).unwrap()["dirs"], shown);
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": made, "dirs": shown, "thinking": "low" })).unwrap()["thinking"], "low");
+}
+
+/// 命令改了另外加的目录里没提交的文件：算改动、看得到原文、能还原，命令里没写到它也一样
+#[test]
+fn a_command_changes_the_added_directory() {
+    let (work, home) = scratch("dirs-shell");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let other = work.with_file_name("另一个 项目");
+    std::fs::create_dir_all(&other).unwrap();
+    let git =
+        |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&other).args(args).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    std::fs::write(other.join("说明.txt"), "没提交的\n").unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    desk.ask("sessions.prefs", json!({ "id": id, "dirs": [other], "mode": "full" })).unwrap();
+    // 路径藏在变量里
+    let (script, run) = match cfg!(windows) {
+        true => ("改.ps1", "powershell -NoProfile -ExecutionPolicy Bypass -File 改.ps1"),
+        false => ("改.sh", "sh 改.sh"),
+    };
+    let at = other.join("说明.txt");
+    let body = if cfg!(windows) {
+        format!("\u{feff}Set-Content -LiteralPath '{}' -Value changed", at.display())
+    } else {
+        format!("echo changed > '{}'", at.display())
+    };
+    std::fs::write(work.join(script), body).unwrap();
+    desk.say(&id, &format!("调用工具 run_shell 参数 {}", json!({ "command": run })));
+    let list = desk.ask("changes.list", json!({ "session": id })).unwrap();
+    let path = list.to_string();
+    assert!(path.contains("说明.txt"), "{list}");
+    let at = at.to_string_lossy().replace('\\', "/");
+    let diff = desk.ask("changes.diff", json!({ "session": id, "path": at })).unwrap().to_string();
+    assert!(diff.contains("没提交的") && diff.contains("changed"), "{diff}");
+    desk.ask("changes.revert", json!({ "session": id, "path": at })).unwrap();
+    assert_eq!(std::fs::read_to_string(other.join("说明.txt")).unwrap(), "没提交的\n");
 }
 
 /// 工作目录在哪个分支；换了告诉界面

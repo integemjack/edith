@@ -128,10 +128,12 @@ impl Spare {
     }
 }
 
-/// run_shell 开跑之前。working、home 用 / 分隔
-pub fn spare(command: &str, working: &str, home: &str) -> Spare {
+/// run_shell 开跑之前。working、also（另外加的目录）、home 用 / 分隔
+pub fn spare(command: &str, working: &str, also: &[String], home: &str) -> Spare {
     let mut paths = friday_core::file_changes::mentioned_paths(command, working, home);
-    paths.extend(uncommitted(working));
+    for dir in [working].into_iter().chain(also.iter().map(String::as_str)) {
+        paths.extend(uncommitted(dir));
+    }
     let (mut kept, mut total) = (Spare::default(), 0);
     for path in paths {
         let size = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
@@ -661,7 +663,7 @@ mod tests {
             std::fs::write(work.join(name), format!("1\n没提交 {n}\n")).unwrap();
         }
         let was = names.map(|name| std::fs::read_to_string(work.join(name)).unwrap());
-        let kept = spare("sed -i s/1/2/ ../外面.txt", &slash(&work), &slash(&home));
+        let kept = spare("sed -i s/1/2/ ../外面.txt", &slash(&work), &[], &slash(&home));
         assert_eq!(kept.0.len(), 3);
         assert!(!work.join("ran").exists());
         // 留了以后又被别人写过的（指纹对不上）不用

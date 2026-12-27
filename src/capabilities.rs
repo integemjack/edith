@@ -840,7 +840,9 @@ impl Capability {
             // 停了，排着的也清掉了
             "sessions.stop" if reply["stopping"] == true => "list",
             "sense" if ["queued", "interjected"].iter().any(|how| reply["disposition"] == *how) => "list",
-            "sessions.prefs" if params.as_object().is_some_and(|params| params.len() > 1) => "prefs",
+            "sessions.prefs" if params.as_object().is_some_and(|params| params.keys().any(|key| !["id", "parent"].contains(&&**key))) => {
+                "prefs"
+            }
             "sessions.branch" | "sessions.select" | "sessions.truncate" | "sessions.copy" => "history",
             "sessions.remove" if reply["removed"] == true => "gone",
             "changes.revert" => "files",
@@ -1085,7 +1087,12 @@ impl Capability {
                 let id =
                     params["id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()).ok_or_else(|| invalid("id 要是会话的 UUID"))?;
                 crate::desk::set_prefs(id, params).map_err(invalid)?;
-                Ok(crate::desk::prefs(id))
+                let mut all = crate::desk::prefs(id);
+                // 还没建出来的子会话：建好了会照上级的
+                if let Some(parent) = params["parent"].as_str().filter(|_| crate::desk::chosen_prefs(id).dirs.is_none()) {
+                    all["dirs"] = crate::desk::prefs(parent)["dirs"].clone();
+                }
+                Ok(all)
             }
             "sessions.branches" | "sessions.branch" | "sessions.select" => {
                 let id = params["id"].as_str().ok_or_else(|| invalid("要给 id"))?;
@@ -1195,6 +1202,9 @@ impl Capability {
                     }
                 }
                 session.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                if !session.parent.is_empty() {
+                    crate::desk::pass_dirs(&session.id, crate::desk::chosen_prefs(&session.parent).dirs.unwrap_or_default());
+                }
                 if params.get("focus").and_then(Value::as_bool) == Some(true) && self.full() {
                     mind::set_focus(&session.id);
                 }

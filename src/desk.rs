@@ -1002,7 +1002,28 @@ pub fn settled_engine(id: &str) -> Option<String> {
     })
 }
 
-/// 另外加的目录：写全、没有重复、不是工作目录自己。新加的要真有这个目录，以前加的不在了照样留着
+/// 子会话没自己加过、去过目录的照上级的：建好时抄过来，以后各管各的
+pub fn pass_dirs(id: &str, dirs: Vec<String>) {
+    if dirs.is_empty() {
+        return;
+    }
+    // 有没有、写进去在一次里做：去掉目录的那句可能同时到
+    let _ = update(|value| {
+        let entry = object(value, "settings").entry(id.to_lowercase()).or_insert_with(|| json!({}));
+        if let Some(entry) = entry.as_object_mut().filter(|entry| !entry.contains_key(DIRS)) {
+            entry.insert(DIRS.into(), json!(dirs));
+        }
+    });
+}
+
+/// 哪段会话加过的都算
+fn known_dirs() -> Vec<String> {
+    let value = read();
+    let all = value["settings"].as_object().into_iter().flat_map(|all| all.values()).flat_map(|chosen| chosen[DIRS].as_array()).flatten();
+    all.filter_map(|dir| dir.as_str().map(str::to_string)).collect()
+}
+
+/// 另外加的目录：写全、没有重复、不是工作目录自己。新加的要真有这个目录，以前加的（had）不在了照样留着
 fn settle_dirs(given: Vec<String>, had: &[String]) -> Result<Vec<String>, String> {
     // Windows 上同一个目录有长短两种写法：比真正在哪；不在了的比字面
     let real = |dir: &str| crate::tools::slash_path(&std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()));
@@ -1030,7 +1051,7 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     let given = crate::brain::Prefs::from_params(params);
     let team = given.team.map(|team| if team == "workflow" { "ultra".to_string() } else { "delegatesHeavy".into() });
     let new = [("permissionMode", given.mode), ("thinking", given.thinking), ("engineID", given.engine), ("teamMode", team)];
-    let dirs = given.dirs.map(|dirs| settle_dirs(dirs, &chosen_prefs(id).dirs.unwrap_or_default())).transpose()?;
+    let dirs = given.dirs.map(|dirs| settle_dirs(dirs, &known_dirs())).transpose()?;
     if dirs.is_none() && new.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
     }
@@ -1044,20 +1065,22 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
                 entry[key] = json!(chosen);
             }
         }
-        match (dirs, entry.as_object_mut()) {
-            (Some(dirs), Some(entry)) if dirs.is_empty() => _ = entry.remove(DIRS),
-            (Some(dirs), Some(entry)) => _ = entry.insert(DIRS.into(), json!(dirs)),
-            _ => {}
+        // 都去掉了也记着：建子会话时不再照上级的
+        if let Some(dirs) = dirs {
+            entry[DIRS] = json!(dirs);
         }
     })
 }
 
-/// 带到别处的（carry.rs）：只有选过的；模型的 id 各台不一样，给接口地址和模型名
+/// 带到别处的（carry.rs）：只有选过的；模型的 id 各台不一样，给接口地址和模型名。另外加的目录只为了说一声没带
 pub fn chosen(id: &str) -> Value {
     let chosen = &read()["settings"][id.to_lowercase()];
     let mut out = json!({});
     for (name, key) in PREFS.iter().filter(|(_, key)| chosen[key].is_string()) {
         out[name] = chosen[key].clone();
+    }
+    if chosen[DIRS].as_array().is_some_and(|dirs| !dirs.is_empty()) {
+        out["dirs"] = chosen[DIRS].clone();
     }
     if let Some(engine) = out["engine"].as_str().map(str::to_string) {
         let known = models(true)["models"].as_array().into_iter().flatten().find(|model| model["id"] == engine.as_str()).cloned();
@@ -1067,7 +1090,7 @@ pub fn chosen(id: &str) -> Value {
     out
 }
 
-/// 别处带来的：这里没选过的才照它。「都不问」不带（换了一台，那台的东西没答应过）；这里没有的模型用默认的。返回没照做的
+/// 别处带来的：这里没选过的才照它。「都不问」、另外加的目录不带（换了一台，那台的东西没答应过）；这里没有的模型用默认的。返回没照做的
 pub fn adopt(id: &str, given: &Value) -> Result<Value, String> {
     let had = read()["settings"][id.to_lowercase()].clone();
     let (mut new, mut missed) = (json!({}), json!({}));
@@ -1085,6 +1108,11 @@ pub fn adopt(id: &str, given: &Value) -> Result<Value, String> {
             }
             _ => new[name] = value.clone(),
         }
+    }
+    let dirs: Vec<&Value> =
+        given["dirs"].as_array().into_iter().flatten().filter(|dir| had[DIRS].as_array().is_none_or(|had| !had.contains(dir))).collect();
+    if !dirs.is_empty() {
+        missed["dirs"] = json!(dirs);
     }
     set_prefs(id, &new)?;
     Ok(missed)
