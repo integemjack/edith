@@ -78,6 +78,17 @@ pub fn models(details: bool) -> Value {
                     "context": crate::limits::known(&engine.base_url, &engine.model),
                 });
                 entry["new"] = json!(engine.extra.get("fresh") == Some(&json!(true)));
+                // Claude Code 的（edith-friday 照它报的记的）：一句说明、是不是其他版本（菜单里收进「更多版本」）、更新它以后还能选哪几个
+                let extra = |key: &str| engine.extra.get(key).filter(|value| !value.is_null());
+                if let Some(summary) = extra("summary") {
+                    entry["summary"] = summary.clone();
+                }
+                if extra("group").is_some_and(|group| group == "overflow") {
+                    entry["older"] = json!(true);
+                }
+                if let Some(later) = extra("needsUpdate") {
+                    entry["needsUpdate"] = later.clone();
+                }
                 let own = engine.id == TOP;
                 // 只报叫什么名字（问额度用），密钥不出这台
                 entry["secret"] = json!(secret);
@@ -520,7 +531,7 @@ pub fn save_service(params: &Value) -> Result<(), String> {
 }
 
 /// 一个模型自己的、照着它配别的时不带的
-const OWN: [&str; 7] = ["visionChecked", "supportsVision", "tier", "contextTokens", "summary", "group", "fresh"];
+const OWN: [&str; 8] = ["visionChecked", "supportsVision", "tier", "contextTokens", "summary", "group", "fresh", "needsUpdate"];
 
 /// 整家打开、关掉（`{baseURL, secret, on}`）：关掉的不列、哪儿都不用，配置和密钥都留着（engines 里的 disabled，同 Friday）；
 /// 默认的在里面也不改选，再打开还是它
@@ -1299,6 +1310,35 @@ mod tests {
         assert!(got["items"][5]["modified"].as_u64().unwrap() > 1_600_000_000_000);
         assert!(list_dir(&root.join("没有").to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tells_what_a_model_is_and_which_are_older() {
+        let _home = home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        let engine = |id: &str, more: Value| {
+            let mut engine = json!({ "id": id, "title": id, "baseURL": "http://127.0.0.1:9/v1", "model": id, "apiKeySecret": "none" });
+            engine.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            engine
+        };
+        let engines = [
+            engine("default", json!({ "summary": "Opus 5 with 1M context", "needsUpdate": ["Opus 5.6"] })),
+            engine("opus-4-7", json!({ "group": "overflow" })),
+            engine("别家的", json!({ "group": "main", "summary": null })),
+        ];
+        std::fs::write(home.join("config.json"), json!({ "engines": engines }).to_string()).unwrap();
+        let all = models(true);
+        let said: Vec<_> =
+            all["models"].as_array().unwrap().iter().map(|m| (m["summary"].as_str(), m.get("older"), m.get("needsUpdate"))).collect();
+        assert_eq!(
+            said,
+            [(Some("Opus 5 with 1M context"), None, Some(&json!(["Opus 5.6"]))), (None, Some(&json!(true)), None), (None, None, None)]
+        );
+        assert!(models(false)["models"][0].get("summary").is_none(), "只有设置页、菜单要细的时候才带");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

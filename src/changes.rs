@@ -6,12 +6,15 @@
 //! 撤销时留着。两边改到同一处分不开的（mixed）不撤，要 force 才整份换回去。
 //! - write_file / edit_file 写之前记（tools.rs）；
 //! - run_shell 执行前后各看一遍（friday-core 的 file_changes）：新建的记「原来没有」，改的、删的拿执行前的行指纹到 git 里找
-//!   `HEAD:./<名>`、`:./<名>`（暂存区）对得上的那一版，找不到只知道改过（known = false，撤不了）。
+//!   `HEAD:./<名>`、`:./<名>`（暂存区）对得上的那一版；没提交的和命令里点名的，开跑之前先留一份（spare）。都没有的只知道改过
+//!   （known = false，撤不了）。
 //!
 //! 超过 1 MB 的不存原文；一段会话最多 1000 个文件；一次命令最多到 git 里查 20 个。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, mpsc};
+use std::time::Duration;
 
 use friday_core::file_changes::{Changed, Kind};
 use friday_core::line_diff;
@@ -22,6 +25,9 @@ use crate::home;
 const MAX_BLOB: u64 = 1 << 20;
 const MAX_FILES: usize = 1000;
 const MAX_GIT_LOOKUPS: usize = 20;
+/// 命令开跑前先留的原文最多留多少、等 git 说哪些没提交最多等多久
+const MAX_SPARE: usize = 16 << 20;
+const STATUS_WAIT: Duration = Duration::from_millis(800);
 
 /// 改基线的一次一个（几个子智能体同时写）
 static LOCK: Mutex<()> = Mutex::new(());
@@ -109,6 +115,72 @@ pub fn before_shell(session: &str) {
     }
 }
 
+/// 命令开跑之前先留的原文：没提交的（git 里没有这一版）、命令里点名的
+#[derive(Default)]
+pub struct Spare(Vec<(String, Vec<u8>)>);
+
+impl Spare {
+    /// before：执行前每行的指纹（二进制的没有），对不上的是留了以后别人又写过
+    fn of(&self, path: &str, before: &Option<Vec<u64>>) -> Option<Vec<u8>> {
+        let (_, bytes) = self.0.iter().find(|(known, _)| same_path(known, path))?;
+        let fits = before.as_ref().is_none_or(|before| text(bytes).is_some_and(|text| line_diff::line_hashes(&text) == *before));
+        fits.then(|| bytes.clone())
+    }
+}
+
+/// run_shell 开跑之前。working、home 用 / 分隔
+pub fn spare(command: &str, working: &str, home: &str) -> Spare {
+    let mut paths = friday_core::file_changes::mentioned_paths(command, working, home);
+    paths.extend(uncommitted(working));
+    let (mut kept, mut total) = (Spare::default(), 0);
+    for path in paths {
+        let size = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+        if kept.0.len() < MAX_FILES
+            && size.is_some_and(|size| size <= MAX_BLOB && total + size as usize <= MAX_SPARE)
+            && !kept.0.iter().any(|(known, _)| same_path(known, &path))
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            total += bytes.len();
+            kept.0.push((path, bytes));
+        }
+    }
+    kept
+}
+
+/// 这个目录里没提交的文件（不算忽略的）。仓库太大、git 半天说不出来的不等，以后也不再问
+fn uncommitted(working: &str) -> Vec<String> {
+    static SLOW: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    let Some(root) = Path::new(working).ancestors().find(|dir| dir.join(".git").exists()) else { return Vec::new() };
+    if SLOW.lock().unwrap().contains(working) {
+        return Vec::new();
+    }
+    let mut git = std::process::Command::new("git");
+    // fsmonitor 能配成一条命令：仓库里带来的配置不让它跑
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", working, "status", "--porcelain", "-z", "-uall", "--", "."]);
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || tell.send(git.output()));
+    let output = match told.recv_timeout(STATUS_WAIT) {
+        Ok(Ok(output)) => output.stdout,
+        Ok(Err(_)) => return Vec::new(),
+        Err(_) => {
+            SLOW.lock().unwrap().insert(working.into());
+            return Vec::new();
+        }
+    };
+    let root = root.to_string_lossy().replace('\\', "/");
+    let (listed, mut out) = (String::from_utf8_lossy(&output).into_owned(), Vec::new());
+    let mut items = listed.split('\0');
+    while let Some(item) = items.next() {
+        let (Some(state), Some(name)) = (item.get(..2), item.get(3..)) else { continue };
+        out.push(format!("{}/{name}", root.trim_end_matches('/')));
+        // 改名的后面跟着原来的名字
+        if state.contains(['R', 'C']) {
+            items.next();
+        }
+    }
+    out
+}
+
 fn note_write(store: &Store, path: &str) {
     let _guard = LOCK.lock().unwrap();
     settle(store, Some(path));
@@ -146,16 +218,16 @@ fn from_git(path: &str, before: &[u64]) -> Option<Vec<u8>> {
 }
 
 /// run_shell 跑完：命令动了的文件记基线
-pub fn note_shell(session: &str, changed: &[Changed]) {
+pub fn note_shell(session: &str, changed: &[Changed], spare: &Spare) {
     if !session.is_empty() {
         let store = Store::of(session);
-        note_changed(&store, changed);
+        note_changed(&store, changed, spare);
         let _guard = LOCK.lock().unwrap();
         left(&store, None);
     }
 }
 
-fn note_changed(store: &Store, changed: &[Changed]) {
+fn note_changed(store: &Store, changed: &[Changed], spare: &Spare) {
     let _guard = LOCK.lock().unwrap();
     let index = store.read();
     let mut lookups = 0;
@@ -166,14 +238,12 @@ fn note_changed(store: &Store, changed: &[Changed]) {
         let content = match file.kind {
             Kind::Created => None,
             Kind::Modified | Kind::Deleted => {
-                let found = match &file.before {
-                    Some(before) if lookups < MAX_GIT_LOOKUPS => {
-                        lookups += 1;
-                        from_git(&file.path, before)
-                    }
-                    _ => None,
-                };
-                Some(found)
+                let found = spare.of(&file.path, &file.before);
+                Some(found.or_else(|| {
+                    let before = file.before.as_ref().filter(|_| lookups < MAX_GIT_LOOKUPS)?;
+                    lookups += 1;
+                    from_git(&file.path, before)
+                }))
             }
         };
         note(store, &file.path, content);
@@ -546,7 +616,7 @@ mod tests {
         note_write(&store, &slash("b.txt"));
         std::fs::write(work.join("b.txt"), "x\n").unwrap();
         // 命令删了 c（不在 git 里：只知道删了）
-        note_changed(&store, &[Changed { path: slash("c.txt"), kind: Kind::Deleted, before: Some(vec![1]) }]);
+        note_changed(&store, &[Changed { path: slash("c.txt"), kind: Kind::Deleted, before: Some(vec![1]) }], &Spare::default());
         let files = list_in(&store)["files"].as_array().unwrap().clone();
         let find = |name: &str| files.iter().find(|file| file["path"].as_str().unwrap().ends_with(name)).cloned().unwrap();
         assert_eq!(
@@ -564,6 +634,51 @@ mod tests {
         assert_eq!(reverted["failed"].as_array().unwrap().len(), 1);
         // 改回去了：净改动里没有了（只剩撤不了的 c）
         assert_eq!(list_in(&store)["files"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 命令改了没提交的、git 不管的、不在 git 里但点了名的：改之前的样子都在
+    #[test]
+    fn keeps_what_git_does_not_have() {
+        let home = std::env::temp_dir().join(format!("edith-spare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let work = home.join("work");
+        std::fs::create_dir_all(work.join("子 目录")).unwrap();
+        let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let git = |arguments: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&work).args(arguments).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        git(&["init", "-q"]);
+        // 仓库的配置里带着命令：不能跑
+        git(&["config", "core.fsmonitor", "touch ran; false"]);
+        let names = ["改过.txt", "子 目录/新的.txt", "没动过.txt", "../外面.txt"];
+        std::fs::write(work.join(names[0]), "1\n").unwrap();
+        std::fs::write(work.join(names[2]), "1\n").unwrap();
+        git(&["-c", "core.fsmonitor=false", "add", "."]);
+        git(&["-c", "core.fsmonitor=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        for (n, name) in names.iter().enumerate().filter(|(n, _)| *n != 2) {
+            std::fs::write(work.join(name), format!("1\n没提交 {n}\n")).unwrap();
+        }
+        let was = names.map(|name| std::fs::read_to_string(work.join(name)).unwrap());
+        let kept = spare("sed -i s/1/2/ ../外面.txt", &slash(&work), &slash(&home));
+        assert_eq!(kept.0.len(), 3);
+        assert!(!work.join("ran").exists());
+        // 留了以后又被别人写过的（指纹对不上）不用
+        assert!(kept.of(&slash(&work.join(names[0])), &Some(vec![1])).is_none());
+        let changed = names.map(|name| {
+            let path = home.join("work").join(name);
+            let path = if let Some(name) = name.strip_prefix("../") { home.join(name) } else { path };
+            let before = line_diff::line_hashes(&std::fs::read_to_string(&path).unwrap());
+            std::fs::write(&path, "命令写的\n").unwrap();
+            Changed { path: slash(&path), kind: Kind::Modified, before: Some(before) }
+        });
+        let store = Store(home.join("changes").join("s1"));
+        note_changed(&store, &changed, &kept);
+        for (change, was) in changed.iter().zip(&was) {
+            let shown = diff_in(&store, &change.path).unwrap();
+            assert_eq!((shown["old"].as_str(), shown["new"].as_str()), (Some(was.as_str()), Some("命令写的\n")), "{shown}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -251,7 +251,7 @@ EDITH                                  能力
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
-| `models.list` | `{details?, look?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（细项现在是什么：`vision` auto / yes / no，`known` 能不能看图试过或定了没有，`thinking` auto / none / toggle / effort / thinkingType，`usual` 是 auto 时猜的哪种，`extraBody` 每次请求额外带的 JSON，`contextTokens` 填的上下文上限（0 是没填），`context` 没填时按多少算：服务报的、学来的，不知道是 null，`tier` 算哪一档 auto / fast / balanced / strong，`usualTier` 是 auto 时照名字猜的）、`new`（套餐、Claude Code 新出的，还没看过；`look` 为真是打开了模型菜单：看过了，以后不再标，顺便在后台问各家套餐又出了新的没有，有会报 `changed`）、`auto`（额度用完时能不能自动换到它，按活给子智能体挑时也看它）、`standin`（它的额度用完了，现在由谁顶着：`{id, until}`，没有就不带），外面多一个 `fallback`（额度用完时 `switch` 换一个 / `wait` 等恢复）——设置页用。关掉的、现在没有能力提供的不列 |
+| `models.list` | `{details?, look?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（细项现在是什么：`vision` auto / yes / no，`known` 能不能看图试过或定了没有，`thinking` auto / none / toggle / effort / thinkingType，`usual` 是 auto 时猜的哪种，`extraBody` 每次请求额外带的 JSON，`contextTokens` 填的上下文上限（0 是没填），`context` 没填时按多少算：服务报的、学来的，不知道是 null，`tier` 算哪一档 auto / fast / balanced / strong，`usualTier` 是 auto 时照名字猜的）、`new`（套餐、Claude Code 新出的，还没看过；`look` 为真是打开了模型菜单：看过了，以后不再标，顺便在后台问各家套餐又出了新的没有，有会报 `changed`）、`summary`（一句说明，Claude Code 的才有）、`older`（其他版本，菜单里收进「更多版本」；不是就不带）、`needsUpdate`（更新 Claude Code 以后还能选的几个叫什么，记在它的头一个模型上；没有就不带）、`auto`（额度用完时能不能自动换到它，按活给子智能体挑时也看它）、`standin`（它的额度用完了，现在由谁顶着：`{id, until}`，没有就不带），外面多一个 `fallback`（额度用完时 `switch` 换一个 / `wait` 等恢复）——设置页用。关掉的、现在没有能力提供的不列 |
 | `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?, vision?, thinking?, extraBody?, contextTokens?, tier?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。`vision`、`thinking`、`extraBody`、`contextTokens`、`tier` 是细项，取值同 `models.list` 的 `tune`，没给的不动；`contextTokens` 写数字、`"256K"`、`"1M"` 都行，空的是不填。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |
 | `models.remove` / `models.default` | `{id}` | 删一个（密钥留着）/ 新对话默认用它 |
 | `models.service` | `{from?: {baseURL, secret}, baseURL, apiKey?, secret?, models: [名字]}` | `{}`：一家服务（接口地址、密钥名都一样的几个模型）一起存。不带 `from` 是新接一家（同名的密钥已经有、值不一样时另起名字）；带着就是改那一家：`models` 里没有的去掉、多出来的加上（照这家的另一个配），地址、密钥换了几个一起换；`models` 空着是不要这家了，没别处用的密钥也删掉。默认的模型没了就换成头一个用得上的 |
@@ -309,7 +309,7 @@ Friday 的内置终端、浏览器、智能体的浏览器工具不在大脑里�
 
 会话改动的基线（同 Friday 的 SessionChanges，存的格式一样）在 `<项目数据目录>/changes/<会话>/`：write_file / edit_file 写之前记原文；
 run_shell 执行前后各看一遍工作目录和命令里写到的路径，新建的记「原来没有」，改的、删的拿执行前每行的指纹到 git 里找 HEAD / 暂存区对得上的那一版，
-找不到只知道改过（撤不了）。超过 1 MB 的不存原文，一段会话最多 1000 个文件。
+没提交的和命令里点名的开跑前先留一份（一次最多 16 MB），都没有的只知道改过（撤不了）。超过 1 MB 的不存原文，一段会话最多 1000 个文件。
 
 ### 4.5 `act.progress`：动作的进度（通知）
 

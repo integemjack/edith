@@ -173,7 +173,7 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
 
 同 Friday 的 SessionChanges（`src/changes.rs`，存的格式一样）：这段会话（含它派的子 Agent）第一次动一个文件之前的样子是基线，
 存在 `projects/<目录>/changes/<会话>/`。write_file / edit_file 写之前记；run_shell 执行前后各看一遍（friday-core 的 `file_changes`），
-命令改的、删的拿执行前的行指纹到 git 的 HEAD / 暂存区找原文，找不到只知道改过。`changes.list` / `changes.diff` / `changes.revert`
+命令改的、删的拿执行前的行指纹到 git 的 HEAD / 暂存区找原文；没提交的（问 `git status`，最多等 0.8 秒）和命令里点名的开跑前先留一份，都没有的只知道改过。`changes.list` / `changes.diff` / `changes.revert`
 列出净改动、看改动、撤销（协议 §4.4）；Friday 的文件卡片「本次会话改动」经 edith-friday 用的就是它们。
 - `edith "…"` 干完一件事等派出去的都交回、验收完再退出。
 

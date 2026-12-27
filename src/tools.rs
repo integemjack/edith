@@ -399,10 +399,14 @@ pub fn run(
             let command = text(arguments, "command").unwrap_or("");
             let home_dir = tool_files::slash(&home::user_home());
             crate::changes::before_shell(session);
-            let snapshot = friday_core::file_changes::before(command, &working, &home_dir, &working);
+            let (snapshot, spare) = std::thread::scope(|scope| {
+                let spare = scope
+                    .spawn(|| if session.is_empty() { Default::default() } else { crate::changes::spare(command, &working, &home_dir) });
+                (friday_core::file_changes::before(command, &working, &home_dir, &working), spare.join().unwrap_or_default())
+            });
             let outcome = run_shell(command, int(arguments, "timeout_seconds"), cwd, cancel);
             let (counts, changed) = friday_core::file_changes::after(&snapshot);
-            crate::changes::note_shell(session, &changed);
+            crate::changes::note_shell(session, &changed, &spare);
             if let Some(counts) = counts {
                 note_lines(counts.added, counts.removed);
             }
