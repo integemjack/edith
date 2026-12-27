@@ -124,7 +124,13 @@ fn names(dir: &Path) -> Vec<String> {
 fn merge(from: &Path, to: &Path) -> std::io::Result<()> {
     if !to.exists() {
         std::fs::create_dir_all(to.parent().unwrap())?;
-        return std::fs::rename(from, to);
+        let Err(error) = std::fs::rename(from, to) else { return Ok(()) };
+        // 这一下正好建出来了（自己的日志），或者里面有开着的（Windows 上挪不动整个目录）：一个一个合进去
+        if from.is_dir() {
+            std::fs::create_dir_all(to)?;
+        } else if !to.exists() {
+            return Err(error);
+        }
     }
     if from.is_dir() && to.is_dir() {
         for name in names(from) {
@@ -184,5 +190,26 @@ mod tests {
             assert_eq!(within(&at("别的/旧的"), &at("真的/旧的"), &at("真的/新的")), None);
             std::fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    /// 正挪着，自己的日志目录刚好建出来；里面还有开着的文件（Windows 上整个目录挪不动）
+    #[test]
+    fn moves_while_logs_are_being_written() {
+        let base = std::env::temp_dir().join(format!("edith-merge-{}", std::process::id()));
+        for round in 0..100 {
+            let (from, to) = (base.join(format!("{round}旧")), base.join(format!("{round}新")));
+            std::fs::create_dir_all(from.join("里")).unwrap();
+            std::fs::write(from.join("里/一.log"), "一").unwrap();
+            let open = std::fs::File::create(from.join("开着.log")).unwrap();
+            let own = to.clone();
+            let writer = std::thread::spawn(move || {
+                while std::fs::create_dir_all(&own).and_then(|_| std::fs::write(own.join("自己.log"), "二")).is_err() {}
+            });
+            merge(&from, &to).unwrap();
+            writer.join().unwrap();
+            assert!(to.join("里/一.log").exists() && to.join("开着.log").exists() && to.join("自己.log").exists());
+            drop(open);
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
