@@ -972,6 +972,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut steps = std::mem::take(&mut *steps.lock().unwrap());
     if turn.stopped || turn.error.is_some() {
         steps.push(json!({ "type": "end", "at": now_ms(), "stopped": turn.stopped, "error": turn.error }));
+        if let Some(fault) = turn.fault.as_ref().filter(|_| turn.error.is_some()) {
+            steps.last_mut().unwrap()["fault"] = fault.clone();
+        }
     }
     if let Some(stats) = stats.lock().unwrap().take()
         && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
@@ -1003,7 +1006,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         state.keep(session_id);
     }
     drop(sessions);
-    json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start })
+    let mut done = json!({ "answer": turn.answer, "stopped": turn.stopped, "error": turn.error.or(saved), "start": start });
+    if let Some(fault) = turn.fault.filter(|_| !done["error"].is_null()) {
+        done["fault"] = fault;
+    }
+    done
 }
 
 /// 每一步记在这一轮最后那条回答上；一个字都没回的（出错、中途没了）记在用户那条上

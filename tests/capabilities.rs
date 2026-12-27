@@ -1958,6 +1958,52 @@ fn a_child_session_keeps_the_added_directories() {
     assert_eq!(desk.ask("sessions.prefs", json!({ "id": made, "dirs": shown, "thinking": "low" })).unwrap()["thinking"], "low");
 }
 
+/// 建会话时带着第一句：一次做完；断开了再来一遍不说两遍；交不成的不留空的
+#[test]
+fn a_session_starts_with_its_first_words() {
+    let (work, home) = scratch("first");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = uuid::Uuid::new_v4().to_string();
+    let create = |id: &str, first: Value| json!({ "id": id, "cwd": work, "first": first });
+    let words = json!({ "text": "原样回答：图压好了", "kind": "user", "urgency": "queue" });
+    assert_eq!(desk.ask("sessions.create", create(&id, words.clone())).unwrap()["first"], true);
+    let get = |desk: &mut Desk| desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    // 正在说、说完了，再来都不算
+    assert_eq!(desk.ask("sessions.create", create(&id, words.clone())).unwrap()["first"], false);
+    while get(&mut desk)["history"].as_array().unwrap().len() < 2 || !get(&mut desk)["working"].is_null() {
+        assert!(std::time::Instant::now() < until, "{}", get(&mut desk));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(desk.ask("sessions.create", create(&id, words)).unwrap()["first"], false);
+    assert_eq!(get(&mut desk)["history"].as_array().unwrap().len(), 2);
+    // 空话交不成：这段也不留；只建不说的照旧
+    let (bad, bare) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+    assert!(desk.ask("sessions.create", create(&bad, json!({ "text": "" }))).is_err());
+    assert!(desk.ask("sessions.get", json!({ "id": bad })).is_err());
+    assert!(desk.ask("sessions.create", json!({ "id": bare, "cwd": work })).unwrap().get("first").is_none());
+}
+
+/// 问模型没成：那一轮带着问的是谁、服务回了什么，存档里也有；这之后照常
+#[test]
+fn a_failed_request_tells_what_came_back() {
+    let (work, home) = scratch("fault");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = uuid::Uuid::new_v4().to_string();
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let done = desk.say(&id, "出错测试");
+    let fault = &done["fault"];
+    assert_eq!((&fault["model"], &fault["status"]), (&json!("fake"), &json!(400)), "{done}");
+    assert_eq!(fault["url"], format!("http://127.0.0.1:{}/v1", model.port));
+    assert!(fault["body"].as_str().unwrap().contains("\"message\": \"假模型：这次故意出错\""), "{fault}");
+    let got = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+    let steps = got["history"].as_array().unwrap().last().unwrap()["x_edith_steps"].as_array().unwrap().clone();
+    assert_eq!(&steps.last().unwrap()["fault"], fault);
+    assert!(desk.say(&id, "只聊天").get("fault").is_none());
+}
+
 /// 命令改了另外加的目录里没提交的文件：算改动、看得到原文、能还原，命令里没写到它也一样
 #[test]
 fn a_command_changes_the_added_directory() {

@@ -1180,7 +1180,7 @@ impl Capability {
                             existing.instructions = instructions.to_string();
                             existing.save().map_err(|message| (protocol::INTERNAL_ERROR, message))?;
                         }
-                        return Ok(existing.summary());
+                        return self.first_words(&existing, params);
                     }
                     session.id = id;
                 }
@@ -1208,7 +1208,7 @@ impl Capability {
                 if params.get("focus").and_then(Value::as_bool) == Some(true) && self.full() {
                     mind::set_focus(&session.id);
                 }
-                Ok(session.summary())
+                self.first_words(&session, params).inspect_err(|_| _ = sessions::remove(&session.id))
             }
             "sessions.get" => {
                 let id = params.get("id").and_then(Value::as_str).ok_or_else(|| invalid("要给 id"))?;
@@ -1454,6 +1454,27 @@ impl Capability {
         }
         let (text, kept) = crate::secrets::take(text, crate::secrets::SAID);
         Ok((session, text, urgency, kept))
+    }
+
+    /// sessions.create 带着的第一句（first：同 sense；engine 也记成这段用的模型）：和建会话一次做完，断在哪都不会剩下一段空的。
+    /// 断开了又来一遍的：说过了就不再说。回话里的 first 是这回交没交
+    fn first_words(&self, session: &Session, params: &Value) -> Result<Value, Failure> {
+        let mut reply = session.summary();
+        if let Some(first) = params["first"].as_object() {
+            let id = &session.id;
+            let fresh = session.history.is_empty() && !mind::busy(id) && mind::waiting_words(id).iter().all(Vec::is_empty);
+            if fresh {
+                self.permitted("sense")?;
+                if let Some(engine) = first.get("engine").filter(|_| self.full()) {
+                    crate::desk::set_prefs(id, &json!({ "engine": engine })).map_err(invalid)?;
+                }
+                let mut first = first.clone();
+                first.insert("session".into(), json!(id));
+                self.sense(&Value::Object(first))?;
+            }
+            reply["first"] = json!(fresh);
+        }
+        Ok(reply)
     }
 
     fn sense(&self, params: &Value) -> Result<Value, Failure> {

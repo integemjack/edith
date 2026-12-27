@@ -205,6 +205,8 @@ pub struct Turn {
     /// 最终回答
     pub answer: String,
     pub error: Option<String>,
+    /// 出错的那次请求：{model, url, status?, body?}（界面上点开出错那行看）
+    pub fault: Option<Value>,
     pub stopped: bool,
 }
 
@@ -813,6 +815,16 @@ fn shorten(brain: &mut Loop, (asked, most): (i64, i64), attempt: i64, on: &mut d
     Request::Failed(format!("上下文超过了模型的上限{most}：开个新会话，或把要做的拆小"))
 }
 
+/// 服务回的整段：JSON 排好、网页不要（报错页，没有能看的）、太长的截掉
+fn raw(reply: &str) -> String {
+    let text = match serde_json::from_str::<Value>(reply) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_default(),
+        Err(_) if reply.trim_start().starts_with('<') => String::new(),
+        Err(_) => reply.trim().to_string(),
+    };
+    text.chars().take(4000).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn request(
     brain: &mut Loop,
@@ -821,9 +833,13 @@ fn request(
     include_tools: bool,
     show_reasoning: bool,
     attempt: i64,
+    fault: &mut Option<Value>,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Event),
 ) -> Request {
+    // 这次要是没成，问的是谁
+    let asked = model.base_url.split('?').next().unwrap_or("");
+    *fault = Some(json!({ "model": model.model, "url": asked }));
     let (base, api_key, extra) = match endpoint(model, context) {
         Ok(endpoint) => endpoint,
         Err(message) => return Request::Failed(message),
@@ -955,6 +971,7 @@ fn request(
         Err(failure @ Failure::Network(_)) => Request::Failed(failure.message()),
         Err(Failure::Status { status, body: reply, retry_after }) => {
             let status_code = status as i64;
+            *fault = Some(json!({ "model": model.model, "url": asked, "status": status, "body": raw(&reply) }));
             if let Some(found) = chat_request::context_overflow(status_code, &reply) {
                 return shorten(brain, found, attempt, on);
             }
@@ -1196,7 +1213,8 @@ pub fn aside(
     if brain.prepare(None, None)["probe"].as_bool() == Some(true) {
         brain.prepare(Some(None), None);
     }
-    let Request::Done { pass, started, finished, first, .. } = request(&mut brain, model, context, true, false, 1, cancel, &mut |_| {})
+    let Request::Done { pass, started, finished, first, .. } =
+        request(&mut brain, model, context, true, false, 1, &mut None, cancel, &mut |_| {})
     else {
         return None;
     };
@@ -1239,6 +1257,7 @@ pub fn run(
         appended: brain.appended().to_vec(),
         answer,
         error,
+        fault: None,
         stopped,
     };
     let before = context.pending.as_ref().map_or(0, |pending| pending.lock().unwrap().len());
@@ -1273,8 +1292,9 @@ pub fn run(
         // 这一段被限流了几次、累计等了多久（秒）
         let (mut rate_limits, mut throttled) = (0, 0.0);
         let mut empty = 0;
+        let mut fault = None;
         let (pass, started, finished, first) = loop {
-            match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, cancel, on) {
+            match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, &mut fault, cancel, on) {
                 Request::Done { pass, started, finished, first, images } => {
                     // 能不能看图还没确认、接口收了图：在后台发一张小图核对它是不是真看到了（不挡这一轮）
                     if images && vision::needs_probe(&model) {
@@ -1347,7 +1367,7 @@ pub fn run(
                         on(Event::Text(text.clone()));
                         return finish(&brain, &model, text, None, false);
                     }
-                    return finish(&brain, &model, answer, Some(message), false);
+                    return Turn { fault, ..finish(&brain, &model, answer, Some(message), false) };
                 }
             }
             if cancel.load(Ordering::Relaxed) {
