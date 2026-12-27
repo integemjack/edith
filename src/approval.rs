@@ -259,13 +259,14 @@ pub fn sensitive(path: &Path) -> bool {
     })
 }
 
-/// 读的时候不用问的地方：工作目录、这个会话的目录、临时目录、permissions.additionalDirectories
-fn inside_roots(path: &Path, cwd: &Path) -> bool {
+/// 读的时候不用问的地方：工作目录、这个会话的目录、用户给它另外加的（dirs）、临时目录、permissions.additionalDirectories
+fn inside_roots(path: &Path, cwd: &Path, dirs: &[String]) -> bool {
     let canonical = |path: &Path| crate::tools::slash_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     let target = canonical(path);
     // 技能的文件夹也算：use_skill 读了之后要用里面的脚本、参考资料
     let mut roots = vec![home::workspace(), cwd.to_path_buf(), std::env::temp_dir()];
     roots.extend(crate::skills::dirs());
+    roots.extend(dirs.iter().map(PathBuf::from));
     roots.extend(rules("additionalDirectories").iter().map(|dir| PathBuf::from(expand_home(dir))));
     roots.iter().any(|root| {
         let root = canonical(root);
@@ -330,7 +331,7 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// 这个工具调用要不要批准；要的话是什么事
-pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path) -> Option<Need> {
+pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path, dirs: &[String]) -> Option<Need> {
     let need = |target: String, summary: String, always: String| Need {
         tool: name.to_string(),
         target,
@@ -350,7 +351,7 @@ pub fn classify(name: &str, arguments: &Map<String, Value>, cwd: &Path) -> Optio
                 ..need(shown.clone(), format!("读敏感的文件 / 目录：{shown}"), format!("{name}({shown})"))
             });
         }
-        if !inside_roots(&target, cwd) {
+        if !inside_roots(&target, cwd, dirs) {
             let folder = if target.is_dir() { shown.clone() } else { target.parent().map(crate::tools::slash_path).unwrap_or_default() };
             return Some(need(shown.clone(), format!("读工作目录外的：{shown}"), format!("{name}({}/*)", folder.trim_end_matches('/'))));
         }
@@ -412,7 +413,7 @@ fn mode_allows(name: &str, arguments: &Map<String, Value>, mode: Option<&str>, s
 
 /// 不用问人就能做（命令正文里的 !`命令` 先跑不先跑）：没有 deny 规则拦着，而且模式放行、规则放开或者命令自己放开了
 pub fn free(name: &str, arguments: &Map<String, Value>, cwd: &Path, mode: Option<&str>, grants: &[crate::commands::Grant]) -> bool {
-    let Some(need) = classify(name, arguments, cwd) else { return true };
+    let Some(need) = classify(name, arguments, cwd, &[]) else { return true };
     !need.sensitive
         && !need.private_network
         && !rules("deny").iter().any(|rule| matches(rule, &need))
@@ -436,7 +437,7 @@ pub fn check(
     let forced = verdict.permission.as_deref() == Some("ask");
     let mut need = match &verdict.need {
         Some(given) => given.clone(),
-        None => classify(name, arguments, cwd),
+        None => classify(name, arguments, cwd, &context.dirs()),
     };
     // 钩子要确认、本来不用批准的：照样问一声
     if forced && need.is_none() {
@@ -660,6 +661,18 @@ mod tests {
         assert_eq!(take_answer(&request), Some(Decision::Deny("先别删".into())));
         assert_eq!(take_answer(&request), None);
         ANSWERED.lock().unwrap().remove(&request_key(&request));
+    }
+
+    #[test]
+    fn directories_added_to_the_session_need_no_asking() {
+        let (cwd, dirs) = (Path::new("/没有的/甲"), ["/没有的/乙".to_string()]);
+        let asks = |path: &str, dirs: &[String]| {
+            let arguments = json!({ "path": path });
+            classify("read_file", arguments.as_object().unwrap(), cwd, dirs).is_some()
+        };
+        assert_eq!((asks("/没有的/甲/a", &[]), asks("/没有的/乙/a", &[]), asks("/没有的/乙/a", &dirs)), (false, true, false));
+        // 名字开头一样的别的目录不算；里面敏感的照样问
+        assert_eq!((asks("/没有的/乙二/a", &dirs), asks("/没有的/乙/.env", &dirs)), (true, true));
     }
 
     #[test]

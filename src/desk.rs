@@ -957,7 +957,11 @@ pub fn list_models(url: &str, key: &str) -> Result<Vec<Value>, String> {
 /// 协议里的名字 → friday.json 里的
 const PREFS: [(&str, &str); 4] = [("mode", "permissionMode"), ("thinking", "thinking"), ("engine", "engineID"), ("team", "teamMode")];
 
-/// 这段会话上选的：`{mode, thinking, engine, team}`，没选过的是 null。mode、team 没选过时给新对话的默认
+/// friday.json 里这段会话另外加的目录
+const DIRS: &str = "directories";
+const MAX_DIRS: usize = 20;
+
+/// 这段会话上选的：`{mode, thinking, engine, team, dirs}`，没选过的是 null，dirs 没加过是空的。mode、team 没选过时给新对话的默认
 pub fn prefs(id: &str) -> Value {
     let value = read();
     let config = home::read_json(&home::dir().join("config.json")).unwrap_or_default();
@@ -971,6 +975,7 @@ pub fn prefs(id: &str) -> Value {
     }
     let team = out["team"].as_str().or(value["teamMode"].as_str()).unwrap_or("");
     out["team"] = json!(if ["ultra", "workflow"].contains(&team) { "workflow" } else { "default" });
+    out["dirs"] = json!(chosen[DIRS].as_array().cloned().unwrap_or_default());
     out
 }
 
@@ -984,6 +989,7 @@ pub fn chosen_prefs(id: &str) -> crate::brain::Prefs {
     if out["team"].as_str().is_some_and(|team| !["ultra", "workflow"].contains(&team)) {
         out["team"] = json!("default");
     }
+    out["dirs"] = chosen[DIRS].clone();
     crate::brain::Prefs::from_params(&out)
 }
 
@@ -996,12 +1002,35 @@ pub fn settled_engine(id: &str) -> Option<String> {
     })
 }
 
+/// 另外加的目录：写全、没有重复、不是工作目录自己。新加的要真有这个目录，以前加的不在了照样留着
+fn settle_dirs(given: Vec<String>, had: &[String]) -> Result<Vec<String>, String> {
+    let slash = |dir: &str| crate::tools::slash_path(Path::new(dir));
+    let same = |a: &str, b: &str| slash(a) == slash(b);
+    let mut out: Vec<String> = Vec::new();
+    for dir in given {
+        let dir = match dir.strip_prefix("~/") {
+            Some(rest) => home::user_home().join(rest).to_string_lossy().into_owned(),
+            None => dir,
+        };
+        let dir = if dir.len() > 1 { dir.trim_end_matches(['/', '\\']).to_string() } else { dir };
+        if out.iter().any(|one| same(one, &dir)) || same(&dir, &home::workspace().to_string_lossy()) {
+            continue;
+        }
+        if !had.iter().any(|one| same(one, &dir)) && !(Path::new(&dir).is_absolute() && Path::new(&dir).is_dir()) {
+            return Err(format!("没有这个目录：{dir}"));
+        }
+        out.push(dir);
+    }
+    if out.len() > MAX_DIRS { Err(format!("最多另外加 {MAX_DIRS} 个目录")) } else { Ok(out) }
+}
+
 /// 改选的（给了哪几样改哪几样）
 pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
     let given = crate::brain::Prefs::from_params(params);
     let team = given.team.map(|team| if team == "workflow" { "ultra".to_string() } else { "delegatesHeavy".into() });
     let new = [("permissionMode", given.mode), ("thinking", given.thinking), ("engineID", given.engine), ("teamMode", team)];
-    if new.iter().all(|(_, value)| value.is_none()) {
+    let dirs = given.dirs.map(|dirs| settle_dirs(dirs, &chosen_prefs(id).dirs.unwrap_or_default())).transpose()?;
+    if dirs.is_none() && new.iter().all(|(_, value)| value.is_none()) {
         return Ok(());
     }
     update(|value| {
@@ -1013,6 +1042,11 @@ pub fn set_prefs(id: &str, params: &Value) -> Result<(), String> {
             if let Some(chosen) = chosen {
                 entry[key] = json!(chosen);
             }
+        }
+        match (dirs, entry.as_object_mut()) {
+            (Some(dirs), Some(entry)) if dirs.is_empty() => _ = entry.remove(DIRS),
+            (Some(dirs), Some(entry)) => _ = entry.insert(DIRS.into(), json!(dirs)),
+            _ => {}
         }
     })
 }
@@ -1623,7 +1657,7 @@ mod tests {
 
         // 选的：和网关同一份、同一种写法
         set_prefs(&session.id, &json!({ "mode": "plan", "team": "workflow", "thinking": "乱写" })).unwrap();
-        assert_eq!(prefs(&session.id), json!({ "mode": "plan", "thinking": null, "engine": null, "team": "workflow" }));
+        assert_eq!(prefs(&session.id), json!({ "mode": "plan", "thinking": null, "engine": null, "team": "workflow", "dirs": [] }));
         let saved = read();
         assert_eq!(saved["settings"][&session.id], json!({ "permissionMode": "plan", "teamMode": "ultra" }));
         assert_eq!((&saved["pinned"], &saved["settings"]["other"]["thinking"]), (&json!(["x"]), &json!("low")));

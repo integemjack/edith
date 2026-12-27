@@ -248,7 +248,7 @@ EDITH                                  能力
 | `sessions.fork` | `{id, keep?, newID?, hidden?}` | 新会话的摘要：复制一段（`keep`：只要历史的前这么多条），`newID` 用这个 UUID；`hidden: true` 记在 `#branch` 名下（列表里不出现、`-c` 不接它），存放分出去的另一支（Friday 改一条重发、切分支） |
 | `sessions.truncate` | `{id, keep}` | 摘要：历史截到前 `keep` 条（重试、改一条重发） |
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
-| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?}` | 这段会话上选的 `{mode, thinking, engine, team}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
+| `sessions.prefs` | `{id, mode?, thinking?, engine?, team?, dirs?}` | 这段会话上选的 `{mode, thinking, engine, team, dirs}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。`dirs` 是工作目录以外另外加的目录（全路径，最多 20 个，新加的要真有；整份换，空的是都去掉）：下一句起系统提示里告诉它，读里面的不用再批准，`files.find` 也找得到；`sense` 不用带。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
 | `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
@@ -293,7 +293,8 @@ EDITH                                  能力
 | `memory.add` / `memory.set` / `memory.remove` | `{text}` / `{id, text?, pinned?, archived?}` / `{id}` | 记一条、改字 / 设常驻 / 归档和恢复、删掉 |
 | `import.list` | `{quiet?}` | 这台上 Friday、Claude Code、Codex、Xcode、Hermes 里有、这里还没有的：`{items: [{id, from, kind, name, text, project, file}]}`，kind 是 `memory` / `mcp` / `skill`；Friday 的还有 `session`（对话）、`model`、`service`（在线服务）、`secret`（单独的密钥）、`plugin`、`key`（这里有、密钥不一样的：挑了就换成它的，`quiet` 时不列）、`setting`（归大脑管的设置，它改过、和这里不一样的；这里也改过的带 `careful: true`，界面先不勾，`quiet` 时不列）。只看不动；MCP 服务的环境变量、请求头不给出来。`quiet` 为真是自己找的那次（不是人点的）：Mac 上不碰桌面、文稿、下载、iCloud 里的，免得弹出系统的权限询问。还带 `friday: {data, assistant, prefs}`（没装 Friday 是 null）：它的数据、助手各在哪个目录，不归大脑管的设置（配色、助手说话、内置钩子这些，键名照它的）——定时任务、助手、聊天工具、脚本工具、钩子、声纹归 edith-friday 管，客户端拿这一整份去问它的 `bring.list` / `bring.take` |
 | `import.take` | `{ids}` | 拷进来（原来的不动，同名的不盖）：`{memory, mcp, skill, failed}`，前三个是各拷了几个，Friday 的那几类也各有一个数。对话照原来的目录、编号、时间放，再搬一次只接上后来又聊的（src/friday.rs）。MCP 服务不在这里连。把配置带到另一台机器不走协议：`edith --pack \| ssh 主机 edith --unpack`（src/pack.rs；两边密钥不一样的要点名才换；插件整个文件夹带过去，它的 MCP 服务等那台的 edith-friday 接上） |
-| `files.find` | `{query}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。隐藏的、依赖、构建目录不进去。只给全权的连接 |
+| `workspace.branch` | `{}` | `{branch}`：工作目录现在在 git 的哪个分支；没在分支上的是提交号前七位，不是仓库的是 null。问过以后每两秒看一眼，换了推 `changed`（`what` 是 `branch`）。只给全权的连接 |
+| `files.find` | `{query, session?}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。给了 `session`，它另外加的目录（`sessions.prefs` 的 `dirs`）里的也找，给全路径。隐藏的、依赖、构建目录不进去。只给全权的连接 |
 | `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md，和装着的插件带的，名字是「插件:命令」，光写命令名、只有一个对得上时也认）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
 | `agents.list` | `{session?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `stopped`。Agent 见 §7 的 `agent` 事件 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent）。工作流里还没轮到的那步也停得了，马上算停了，靠它的后面几步跳过 |
@@ -527,7 +528,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `question` | `{call, waiting, questions?, answer?, secret?, reason?}` | 停下来问用户：`waiting: true` 开始等（`questions` 同 §6.5.1；要密钥的是 `secret`、`reason`），`false` 答了或不等了（`answer`：「已选：卡片式」「跳过了」「另外说了话」这样的一句） |
 | `done` | `{answer, stopped, error, start?, more?, next?, apart?}` | 这一轮结束。`next`：模型说还能接着做的一块（`offer_next`）；`apart: true`：跟这段会话无关，该另开一段做；和 `more: true` 一起出现的，是开着「自动继续」、已经自己接着做了。`more: true`：它自己停下来了，事还没完——派出去的（子智能体、工作流、别的会话）还没都回来，回来了接着还有一轮；要说「做完了」的等后面那个不带 `more` 的，或者 `rest`。`start`：这一轮从历史第几条开始（`sessions.branch` 的 `at` 用它）。存档里（`sessions.get` 的 `history`）这一轮第一条用户消息记着 `x_edith_at`（开始，Unix 毫秒），最后那条回答记着 `x_edith_steps`：每一步 `{type: text / thinking / tool, at, ms, call?, ok?, lines?}`，停下、出错的末尾多一条 `{type: end, at, stopped, error}`。给界面画时间线用，发给模型前去掉 |
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
-| `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）/ `models`（模型表变了，不属于哪段会话，`session` 是空的）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
+| `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）/ `models`（模型表变了，不属于哪段会话，`session` 是空的）/ `branch`（工作目录换了 git 分支，新的在 `branch` 里，`session` 也是空的）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
 | `rest` | `{}` | 说过 `more`，可是不会再有一轮了：派出去的都被用户停了（不在哪一轮里，`turn` 是空的）。和 `changed` 一样不算在 `*` 里 |
 | `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件 |
 

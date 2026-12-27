@@ -16,6 +16,12 @@
 - 系统：{{os}}，命令行：{{shell}}
 {{capabilities}}
 
+@@ edith.dirs
+@// 用户给这段会话另外加了目录（界面上「添加新目录」）；list：一行一个
+## 另外的目录
+用户给这段会话加的，和工作目录一样归你看、归你改。路径要写全，跑命令先 cd 过去：
+{{list}}
+
 @@ edith.plan-mode
 @// Friday 里这段会话选了「计划」模式（sense 带 mode: plan）
 ## 计划模式

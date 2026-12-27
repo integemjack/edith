@@ -15,7 +15,7 @@ fn plain(path: &Path) -> PathBuf {
     }
 }
 
-fn git(directory: &Path, arguments: &[&str]) -> Result<String, String> {
+pub fn git(directory: &Path, arguments: &[&str]) -> Result<String, String> {
     let output =
         Command::new("git").arg("-C").arg(plain(directory)).args(arguments).output().map_err(|error| format!("跑不了 git：{error}"))?;
     if !output.status.success() {

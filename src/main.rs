@@ -53,6 +53,7 @@ mod folds;
 mod friday;
 mod friday_settings;
 mod gate;
+mod git;
 mod history;
 mod home;
 mod http;

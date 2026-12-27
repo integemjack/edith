@@ -105,6 +105,11 @@ impl Context {
     pub fn mode(&self) -> Option<String> {
         self.prefs.now(&self.session).mode
     }
+
+    /// 用户给这段会话另外加的目录（派出去的子智能体也算在里面）
+    pub fn dirs(&self) -> Vec<String> {
+        crate::desk::chosen_prefs(&self.session).dirs.or_else(|| self.prefs.dirs.clone()).unwrap_or_default()
+    }
 }
 
 /// 这一轮按什么来（sense 带来的，只认全权的连接；没给的照 EDITH 自己的规则和 config.json）
@@ -122,6 +127,8 @@ pub struct Prefs {
     /// 2026-11-25 每次最多连着调几轮工具（1–10；Friday 助手设置的 toolRounds，助手会话用）：到了就不带工具再请求一次、交付已有的结果。
     /// 只管主智能体（派的子智能体照 EDITH 自己的上限）；没给照 MAX_TOOL_ROUNDS
     pub tool_rounds: Option<i64>,
+    /// 工作目录以外，用户给这段会话加的目录（全路径）：系统提示里告诉它，读里面的不用问，打「@」也找得到
+    pub dirs: Option<Vec<String>>,
     /// 交来时会话上选着的（now：之后又改选了没有）
     pub chosen: Option<std::sync::Arc<Prefs>>,
 }
@@ -148,6 +155,10 @@ impl Prefs {
             // Friday 的任务模式「工作流」原始值是 ultra
             team: text("team", &["workflow", "ultra", "default"]).map(|team| if team == "ultra" { "workflow".into() } else { team }),
             tool_rounds: params.get("toolRounds").and_then(Value::as_i64).filter(|rounds| (1..=10).contains(rounds)),
+            dirs: params
+                .get("dirs")
+                .and_then(Value::as_array)
+                .map(|dirs| dirs.iter().filter_map(Value::as_str).filter(|dir| !dir.trim().is_empty()).map(str::to_string).collect()),
             chosen: None,
         }
     }
@@ -165,6 +176,7 @@ impl Prefs {
             engine: pick(&self.engine, &was.engine, &now.engine),
             team: pick(&self.team, &was.team, &now.team),
             tool_rounds: self.tool_rounds,
+            dirs: now.dirs.clone().or_else(|| self.dirs.clone()),
             chosen: Some(std::sync::Arc::new(now)),
         }
     }
@@ -272,7 +284,15 @@ pub fn instructions(cwd: &Path) -> String {
 fn on_demand(context: &Context) -> String {
     // 能派子智能体的才列现成的子智能体
     let agents = if crate::team::available(context).contains(&"delegate_task") { crate::subagents::prompt() } else { String::new() };
+    let dirs = context.dirs();
+    let dirs = if dirs.is_empty() {
+        String::new()
+    } else {
+        let list = dirs.iter().map(|dir| format!("- {dir}")).collect::<Vec<_>>().join("\n");
+        prompts::text("edith.dirs", &args(&[("list", list)]), None)
+    };
     [
+        dirs,
         crate::deferred::prompt(context),
         agents,
         crate::skills::prompt(),

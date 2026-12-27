@@ -331,29 +331,31 @@ fn rank(path: &str, query: &str) -> Option<usize> {
     query.chars().all(|c| rest.any(|other| other == c)).then_some(3)
 }
 
-/// 打「@」找的：最多 limit 个相对路径。边打边找，几秒里用同一份清单
-pub fn files(query: &str, limit: usize) -> Vec<String> {
-    static LISTED: Mutex<Option<(Instant, PathBuf, Vec<String>)>> = Mutex::new(None);
-    let root = home::workspace();
-    if !root.is_dir() {
-        return Vec::new();
-    }
+/// 打「@」找的：最多 limit 个相对路径；dirs 是这段会话另外加的目录，里面的给全路径。边打边找，几秒里用同一份清单
+pub fn files(query: &str, dirs: &[String], limit: usize) -> Vec<String> {
+    static LISTED: Mutex<Vec<(Instant, PathBuf, Vec<String>)>> = Mutex::new(Vec::new());
+    let roots: Vec<PathBuf> = [home::workspace()].into_iter().chain(dirs.iter().map(PathBuf::from)).collect();
     let mut listed = LISTED.lock().unwrap();
-    if listed.as_ref().is_none_or(|(at, of, _)| at.elapsed() > Duration::from_secs(10) || *of != root) {
-        let all = walk(&root);
-        *listed = Some((Instant::now(), root, all));
+    listed.retain(|(at, ..)| at.elapsed() < Duration::from_secs(10));
+    for root in roots.iter().filter(|root| root.is_dir()) {
+        if !listed.iter().any(|one| one.1 == *root) {
+            let all = walk(root);
+            listed.push((Instant::now(), root.clone(), all));
+        }
     }
     let query = query.to_lowercase().replace('\\', "/");
-    let mut found: Vec<(usize, usize, &String)> = listed
-        .as_ref()
-        .unwrap()
-        .2
-        .iter()
-        .filter_map(|path| Some((rank(path, &query)?, path.trim_end_matches('/').matches('/').count(), path)))
-        .collect();
-    // 同样对得上的：浅的、短的在前（没打字时就是最上面一层）
-    found.sort_by_key(|(rank, depth, path)| (*rank, *depth, path.len()));
-    found.into_iter().take(limit).map(|hit| hit.2.clone()).collect()
+    let mut found: Vec<(usize, usize, usize, &String)> = Vec::new();
+    for (nth, root) in roots.iter().enumerate() {
+        let all = listed.iter().find(|one| one.1 == *root).map_or(&[][..], |one| &one.2);
+        found.extend(all.iter().filter_map(|path| Some((rank(path, &query)?, path.trim_end_matches('/').matches('/').count(), nth, path))));
+    }
+    // 同样对得上的：浅的、短的、工作目录里的在前（没打字时就是最上面一层）
+    found.sort_by_key(|(rank, depth, nth, path)| (*rank, *depth, *nth, path.len()));
+    let whole = |nth: usize, path: &str| match nth {
+        0 => path.to_string(),
+        _ => format!("{}/{path}", crate::tools::slash_path(&roots[nth]).trim_end_matches('/')),
+    };
+    found.into_iter().take(limit).map(|(_, _, nth, path)| whole(nth, path)).collect()
 }
 
 #[cfg(test)]

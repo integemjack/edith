@@ -978,11 +978,11 @@ impl Capability {
             | "models.service" | "models.switch" | "sessions.retry" | "modes.default" | "prompt.own" | "prompt.stops"
             | "sessions.prefs" | "sessions.branches" | "sessions.branch" | "sessions.select" | "sessions.rename" | "sessions.search"
             | "sessions.elsewhere" | "files.put" | "files.get" | "files.find" | "files.list" | "commands.list" | "tools.switch"
-            | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.trust" | "mcp.remove" | "mcp.check" | "mcp.login" | "mcp.login.finish"
-            | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take" | "defs.list" | "defs.get"
-            | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list" | "secrets.set" | "secrets.remove"
-            | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear" | "sessions.strays"
-            | "sessions.adopt"
+            | "workspace.branch" | "mcp.add" | "mcp.edit" | "mcp.switch" | "mcp.trust" | "mcp.remove" | "mcp.check" | "mcp.login"
+            | "mcp.login.finish" | "memory.list" | "memory.add" | "memory.set" | "memory.remove" | "import.list" | "import.take"
+            | "defs.list" | "defs.get" | "defs.save" | "defs.remove" | "sessions.pin" | "sessions.touch" | "secrets.list"
+            | "secrets.set" | "secrets.remove" | "secrets.release" | "secrets.scan" | "secrets.sweep" | "space.list" | "space.clear"
+            | "sessions.strays" | "sessions.adopt"
                 if !self.full() =>
             {
                 Err((protocol::NOT_PERMITTED, format!("没有权限：只有全权的连接能 {method}")))
@@ -1040,7 +1040,11 @@ impl Capability {
                 Ok(json!({ "count": crate::moved::adopt(dir).map_err(|message| (protocol::INTERNAL_ERROR, message))? }))
             }
             "commands.list" => Ok(crate::commands::list()),
-            "files.find" => Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), 50))),
+            "workspace.branch" => Ok(json!({ "branch": crate::git::current() })),
+            "files.find" => {
+                let dirs = params["session"].as_str().and_then(|id| crate::desk::chosen_prefs(id).dirs).unwrap_or_default();
+                Ok(json!(crate::commands::files(params["query"].as_str().unwrap_or(""), &dirs, 50)))
+            }
             "models.offered" => Ok(json!({ "models": crate::desk::offered_models(params).map_err(invalid)? })),
             "sessions.touch" => Ok(json!({})),
             "sessions.pin" => {
@@ -1080,7 +1084,7 @@ impl Capability {
             "sessions.prefs" => {
                 let id =
                     params["id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()).ok_or_else(|| invalid("id 要是会话的 UUID"))?;
-                crate::desk::set_prefs(id, params).map_err(|message| (protocol::INTERNAL_ERROR, message))?;
+                crate::desk::set_prefs(id, params).map_err(invalid)?;
                 Ok(crate::desk::prefs(id))
             }
             "sessions.branches" | "sessions.branch" | "sessions.select" => {

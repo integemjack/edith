@@ -1845,6 +1845,55 @@ fn slash_commands_and_files_from_the_desktop() {
     assert_eq!((join("/pdf"), join("/没有的")), ("queued".into(), "interjected".into()));
 }
 
+/// 给一段会话另外加一个目录：提示词里告诉它，打「@」找得到（给全路径）；只管这一段
+#[test]
+fn a_session_takes_in_another_directory() {
+    let (work, home) = scratch("dirs");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let other = work.with_file_name("另一个 项目");
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    std::fs::write(other.join("src/logo.svg"), "").unwrap();
+    let shown = other.to_string_lossy().into_owned();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let mut open = || desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let (id, plain) = (open(), open());
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": id })).unwrap()["dirs"], json!([]));
+    assert!(desk.ask("sessions.prefs", json!({ "id": id, "dirs": [other.join("没有")] })).is_err());
+    // 重复的、工作目录自己不算
+    let given = json!([shown, format!("{shown}/"), work]);
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": id, "dirs": given })).unwrap()["dirs"], json!([shown]));
+    // 改别的不动它
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": id, "thinking": "low" })).unwrap()["dirs"], json!([shown]));
+    let find = |desk: &mut Desk, id: &str| desk.ask("files.find", json!({ "query": "logo", "session": id })).unwrap();
+    assert_eq!(find(&mut desk, &id), json!([format!("{}/src/logo.svg", shown.replace('\\', "/"))]));
+    assert_eq!(find(&mut desk, &plain), json!([]));
+    let mut told = |id: &str| {
+        desk.say(id, "只聊天");
+        requests(&home).last().unwrap()["messages"][0]["content"].to_string().contains("另一个 项目")
+    };
+    assert_eq!((told(&id), told(&plain)), (true, false));
+    desk.ask("sessions.prefs", json!({ "id": id, "dirs": [] })).unwrap();
+    desk.say(&id, "只聊天");
+    assert!(!requests(&home).last().unwrap()["messages"][0]["content"].to_string().contains("另一个 项目"));
+    let saved = std::fs::read_to_string(home.join("friday.json")).unwrap();
+    assert!(!saved.contains("directories") && saved.contains("low"), "{saved}");
+}
+
+/// 工作目录在哪个分支；换了告诉界面
+#[test]
+fn tells_when_the_branch_changes() {
+    let (work, home) = scratch("branch");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    assert_eq!(desk.ask("workspace.branch", json!({})).unwrap()["branch"], Value::Null);
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    for name in ["main", "功能/登录"] {
+        std::fs::write(work.join(".git/HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+        desk.until("说换了分支", |message| message["params"]["type"] == "changed" && message["params"]["data"]["branch"] == name);
+        assert_eq!(desk.ask("workspace.branch", json!({})).unwrap()["branch"], name);
+    }
+}
+
 /// 一轮做到一半改选权限模式：下一步就照新的（同 Friday），不等下一轮
 #[test]
 fn changing_the_mode_counts_at_once() {
