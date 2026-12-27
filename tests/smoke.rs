@@ -409,7 +409,9 @@ fn settings_can_be_carried_over() {
     assert_eq!(services["entries"][2]["options"]["apiKeySecret"], config["engines"][1]["apiKeySecret"]);
     assert_ne!(services["entries"][2]["id"], "openaicompatible");
     assert_eq!(secrets["DASHSCOPE_API_KEY"], "key-d");
-    assert_eq!(read("memory.json")["items"][0]["pinned"], true);
+    // 用户说过的，搬过去还是他说的
+    let kept = &read("memory.json")["items"][0];
+    assert_eq!((&kept["pinned"], &kept["source"]), (&true.into(), &"said".into()));
     assert_eq!(read("mcp.json")["mcpServers"]["docs"]["env"]["T"], "tok-1");
     assert_eq!(std::fs::read_to_string(there.join("skills/draw/scripts/a.sh")).unwrap(), "echo a");
     assert_eq!(std::fs::read_to_string(there.join("commands/git/ship.md")).unwrap(), "那台自己的");

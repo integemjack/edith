@@ -173,7 +173,8 @@ fn model_endpoint_and_hooks() {
     let after = hooks(&messages, "PostToolUse");
     assert_eq!(after[0]["tool_input"]["text"], "改过", "PostToolUse 交的是改过的参数");
     assert_eq!(after[0]["tool_response"]["success"], true);
-    assert_eq!(hooks(&messages, "UserPromptSubmit")[0]["prompt"], "用能力记一下");
+    let submit = &hooks(&messages, "UserPromptSubmit")[0];
+    assert_eq!((&submit["prompt"], &submit["memories"]), (&json!("用能力记一下"), &json!([])));
     let stops = hooks(&messages, "Stop");
     assert_eq!(stops.len(), 2, "{stops:?}");
     assert_eq!((stops[0]["stop_hook_active"].as_bool(), stops[1]["stop_hook_active"].as_bool()), (Some(false), Some(true)));
@@ -2134,6 +2135,9 @@ fn tools_and_memories_are_managed_from_the_desktop() {
     desk.ask("memory.set", json!({ "id": kept["id"], "pinned": true })).unwrap();
     let list = desk.ask("memory.list", json!({ "query": "署名" })).unwrap();
     assert_eq!((list["total"].as_u64(), &list["items"][0]["pinned"], &list["items"][0]["source"]), (Some(1), &json!(true), &json!("user")));
+    assert!(list["items"][0]["rule"].is_null());
+    desk.ask("memory.set", json!({ "id": kept["id"], "text": "提交不要加署名" })).unwrap();
+    assert_eq!(desk.ask("memory.list", json!({})).unwrap()["items"][0]["rule"], true);
     desk.ask("memory.remove", json!({ "id": kept["id"] })).unwrap();
     // 子智能体、命令：存好了打「/」就有
     desk.ask("defs.save", json!({ "kind": "command", "name": "看看", "body": "看 $1" })).unwrap();

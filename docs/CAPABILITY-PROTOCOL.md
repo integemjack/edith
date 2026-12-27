@@ -281,7 +281,7 @@ EDITH                                  能力
 | `mcp.check` | `{name}` | `{tools: 个数}`：连上看看，连不上报原因；要登录的报「要登录」 |
 | `mcp.login` | `{name, redirect}` | `{url}`：开始登录（OAuth 2.1 + PKCE）。界面在自己那台打开 `url`，在 `redirect`（只许 `http://127.0.0.1:端口/…`）上等浏览器跳回来 |
 | `mcp.login.finish` | `{state, code}` | `{names}`：拿跳回来的两样换令牌，回能用上的服务。令牌记在 `~/.edith/mcp-auth.json`，快到期、被拒时大脑自己续 |
-| `memory.list` | `{query?, archived?}` | `{items, total, archived}`：记忆库里在用的（`archived: true` 是归档了的），新的在前，最多 200 条；query 的每个词都要有。回的 `archived` 是一共归档了几条 |
+| `memory.list` | `{query?, archived?}` | `{items, total, archived}`：记忆库里在用的（`archived: true` 是归档了的），新的在前，最多 200 条；query 的每个词都要有。用户定的规矩（[EDITH.md](EDITH.md) 记忆库一节）多一个 `rule: true`。回的 `archived` 是一共归档了几条 |
 | `defs.list` / `defs.get` | `{}` / `{kind, name}` | 现成的子智能体和命令：`{agents, commands}`，每个 `{name, description, source, file, fixed}`（fixed：插件带的，只能看）；get 另有 `tools`、`hint`、`body` |
 | `defs.save` / `defs.remove` | `{kind, old?, name, description?, tools?, hint?, body}` / `{kind, name}` | kind 是 `agent`、`command` 或 `skill`（技能列在 `tools.list` 里；一个文件夹一个，改的是 SKILL.md，只动 `~/.edith/skills` 里自己的，插件、Claude Code、Friday 带的不让动，删是挪走整个文件夹）；没给 `old` 是新加（放在 `~/.edith` 下）。只改给了的几项，头里别的原样留着；删掉是挪进 `~/.edith/trash` |
 | `secrets.list` | `{}` | `{secrets: [{name, users, from?, at?}]}`：密钥库里有哪些，值从不回出来；`users` 是谁在用（按名字引用它的模型、能力提供方，配置里写着它的 MCP 服务）；自动收进来的带 `from`（从哪来）、`at`（Unix 毫秒） |
@@ -484,7 +484,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 |---|---|---|
 | `PreToolUse` | 用工具之前（批准之前） | `tool_name`、`tool_input`、`permission_mode`（Friday 选的：`full` / `auto` / `plan` / `default`） |
 | `PostToolUse` | 工具跑完 | 同上，加 `tool_response: {success, output}` |
-| `UserPromptSubmit` | 交来的话交给模型之前（子 Agent 的不算） | `prompt`：原话 |
+| `UserPromptSubmit` | 交来的话交给模型之前（子 Agent 的不算） | `prompt`：原话；`memories`：系统提示里已经带着的记忆的编号（常驻的、用户定的规矩），要附记忆的不用再附这几条 |
 | `Stop` | 一轮做完（没出错、没被停下） | `stop_hook_active`（已经因为它接着做过）、`last_assistant_message` |
 
 回话（都可以不写）：

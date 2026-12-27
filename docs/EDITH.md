@@ -203,8 +203,10 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
   还没恢复时，下一轮、子智能体一上来就用顶着的那个；恢复了自己用回来。等着的时候每秒看一眼：有人叫现在再试（`sessions.retry`）、
   `service-usage.json` 里写着恢复了（网关查余额查到的，或者别的会话用成功了）、这段会话改选了别的模型、有别的能换了，就马上接着做。
 - **记忆库**（`src/memory.rs`，同 Friday 的 MEMORY.md 精简）：`memory.json`，一条是 `{id（m + 4 位）, kind, text, project, pinned, source, state, uses, …}`。
-  模型用 `save_memory` 把用户明说要记住的当场记下（`replaces` 改掉记过的那条），`search_memory` 按关键词查（这个项目的和通用的，没有再找全部项目）；
-  常驻的（pinned）每轮放进系统提示。Friday 的 设置 › 记忆 经 edith-friday 直接改这份文件。
+  模型用 `save_memory` 把用户明说要记住的当场记下（`replaces` 改掉记过的那条），`search_memory` 按关键词查（这个项目的和通用的，没有再找全部项目；连着写的中文按两个字两个字对）；
+  常驻的（pinned）和用户定的规矩每轮放进系统提示，主智能体、子智能体都有。规矩（`is_rule`，同 Friday v2.97）：用户自己说的（source 是 `said` / `user` / 空，
+  从 Friday、别的机器搬来的照原来的算）偏好、纠正，200 字以内、带「不许」「不要」「别再」这类词，最新的 12 条，前面标【必须遵守】，搜索时分数翻倍。
+  带了哪几条写在 `UserPromptSubmit` 的 `memories` 里，edith-friday 附目录时就不重复给。Friday 的 设置 › 记忆 经 edith-friday 直接改这份文件。
 - **设置**：`config.json` 的 `systemPrompt` 接在 EDITH 自己的系统提示后面；`disabledTools` 里的工具不给模型、硬调也拒绝；`defaultPermissionMode`
   是 Friday 新对话的默认权限模式（edith-friday 用）。`tools.list`（协议 §4.4）给设置页看有哪些工具、技能、MCP 服务。
 

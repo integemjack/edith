@@ -866,7 +866,10 @@ pub fn settings(method: &str, params: &Value) -> Result<Value, String> {
         "mcp.login" => crate::mcp::sign_in(need("name")?, need("redirect")?).map(|url| json!({ "url": url })),
         "mcp.login.finish" => crate::mcp::signed_in(need("state")?, need("code")?).map(|names| json!({ "names": names })),
         "memory.list" => {
-            let (items, total, archived) = book.list(text("query"), params["archived"] == true, MEMORIES);
+            let (mut items, total, archived) = book.list(text("query"), params["archived"] == true, MEMORIES);
+            for item in items.iter_mut().filter(|item| crate::memory::is_rule(item)) {
+                item["rule"] = json!(true);
+            }
             Ok(json!({ "items": items, "total": total, "archived": archived }))
         }
         "memory.add" => book.save(need("text")?, "preference", "", None, "user"),

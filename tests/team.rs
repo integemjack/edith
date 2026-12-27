@@ -77,6 +77,9 @@ fn unverified_writes_get_checked() {
 fn delegated_work_comes_back_for_review() {
     let (work, home) = scratch("delegate");
     let model = fake_model(&home.join("requests.jsonl"));
+    let ban =
+        r#"{"items": [{"id": "m1", "kind": "preference", "text": "不许碰生产库", "project": "", "source": "said", "state": "active"}]}"#;
+    std::fs::write(home.join("memory.json"), ban).unwrap();
     // 主智能体派到后台、这一轮先结束；子智能体做完交回，主智能体再干一轮验收（命令行等它们都交回再退出）
     let output = edith(&home, model.port, &work, &["派活测试"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -87,6 +90,8 @@ fn delegated_work_comes_back_for_review() {
     // 子智能体看到的：它自己的系统提示、任务、用户的原话
     let log = requests(&home);
     assert!(log.contains("临时子 Agent「小助手」") && log.contains("用户的原话：派活测试"), "{log}");
+    // 用户定的规矩：派出去的也带着
+    assert!(log.lines().all(|request| request.contains("- [偏好] 【必须遵守】不许碰生产库 [m1]")), "{log}");
     // 给界面看的：存了运行记录，记着是哪个调用派的
     let (_, records) = agent_records(&home, &work);
     assert_eq!(records.len(), 1);

@@ -724,7 +724,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut text = stamped(&input.origin, input.origin.wrap(if input.interjected { "edith.interjection" } else { "edith.input" }, said));
     // 用户发消息时的钩子（能力管的 UserPromptSubmit，Friday 的 hooks.json）：拦下就不交给模型；补的上下文接在这段后面
     if input.origin.kind != "agent" && crate::capabilities::has_hook("UserPromptSubmit") {
-        let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text) });
+        let fields = json!({ "session_id": session_id, "cwd": cwd.to_string_lossy(), "prompt": plain(&input.origin, &input.text),
+            "memories": crate::memory::given() });
         let outcome = crate::capabilities::run_hook("UserPromptSubmit", fields);
         if outcome.block || outcome.permission.as_deref() == Some("deny") {
             if let Some(draft) = &draft {

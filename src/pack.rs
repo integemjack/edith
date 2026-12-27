@@ -266,7 +266,7 @@ impl<'a> Packing<'a> {
 
     pub fn memory(&mut self, item: &Value) {
         let one = json!({ "kind": "memory", "name": "", "text": item["text"], "project": item["project"] });
-        self.add(one, || Ok(json!({ "kind": item["kind"], "pinned": item["pinned"] == true })));
+        self.add(one, || Ok(json!({ "kind": item["kind"], "pinned": item["pinned"] == true, "said": memory::said_by_user(item) })));
     }
 
     /// 单独的一个密钥：MCP 服务、脚本、对话里按名字用的
@@ -553,6 +553,8 @@ pub fn unpack(bundle: &Value, source: &str) -> Result<Value, String> {
         if item["kind"] == "memory" {
             let kind = text(&item["data"], "kind");
             let project = text(item, "project").to_string();
+            // 用户说过的搬过来还是他说的：定过的规矩照样管用
+            let source = if item["data"]["said"] == true { "said" } else { source };
             memories.push((text(item, "text").to_string(), kind, project, source.to_string(), item["data"]["pinned"] == true));
             continue;
         }

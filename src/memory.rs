@@ -1,5 +1,5 @@
 //! 记忆库（同 Friday 的 MEMORY.md，精简）：`~/.edith/memory.json`，用户说过要记住的偏好、事实、决定、纠正。
-//! 模型用 save_memory 当场记、search_memory 按关键词查；常驻的每轮放进系统提示。Friday 客户端的 设置 › 记忆 经网关直接改这份文件。
+//! 模型用 save_memory 当场记、search_memory 按关键词查；常驻的、用户定的规矩（is_rule）每轮放进系统提示，子智能体也有。Friday 客户端的 设置 › 记忆 经网关直接改这份文件。
 //! 一条：`{id（m + 4 位十六进制）, kind, text, project（空 = 到哪都适用，不然是工作目录）, pinned, source（said = 模型照用户的话记的；
 //! user = 用户在设置里写的；import:<哪个工具> = 从那里拷来的）, state（active / archived）, uses, created_at, updated_at, last_used_at?, archived_at?, archive_reason?}`。
 //! 几个大脑、网关都写它：每次改先读回最新的再改，写临时文件再换名。
@@ -52,6 +52,76 @@ fn active(item: &Value) -> bool {
     text(item, "state") != "archived"
 }
 
+/// 带几条规矩（新的留下）、一条最长几个字：长篇的踩坑记录也带下面这些词，但不是规矩
+const RULE_LIMIT: usize = 12;
+const RULE_LENGTH: usize = 200;
+const RULE_WORDS: [&str; 19] = [
+    "不许",
+    "不准",
+    "不得",
+    "禁止",
+    "严禁",
+    "永远不",
+    "绝不",
+    "绝对不",
+    "一律不",
+    "不要",
+    "不能",
+    "别再",
+    "别用",
+    "别碰",
+    "别动",
+    "never",
+    "must not",
+    "do not",
+    "don't",
+];
+
+/// 用户自己说的（模型照他的话记的、设置里写的）；自动学的、从别的工具拷来的不算
+pub fn said_by_user(item: &Value) -> bool {
+    matches!(text(item, "source"), "" | "said" | "user")
+}
+
+/// 规矩（同 Friday v2.97 的 MemoryItem::isRule，Friday 仓库 qt/docs/MEMORY.md §2）：用户自己定的一句话禁令——他说的偏好、纠正，
+/// 带「不许」「别再」这类词。得先知道才不会踩，不能等搜到
+pub fn is_rule(item: &Value) -> bool {
+    let words = text(item, "text").to_lowercase();
+    said_by_user(item)
+        && matches!(text(item, "kind"), "preference" | "correction")
+        && words.chars().count() <= RULE_LENGTH
+        && RULE_WORDS.iter().any(|word| words.contains(word))
+}
+
+fn pinned(item: &Value) -> bool {
+    item["pinned"] == true
+}
+
+/// 这个项目和通用的里，每轮都带的：常驻的、规矩（常驻的不重复；先记的在前，新记一条只往后接）
+fn always(items: &[Value], here: &str) -> [Vec<Value>; 2] {
+    let near = |item: &&Value| active(item) && (text(item, "project").is_empty() || text(item, "project") == here);
+    let mut rules: Vec<Value> = items.iter().filter(near).filter(|item| !pinned(item) && is_rule(item)).cloned().collect();
+    rules.sort_by(|a, b| text(a, "updated_at").cmp(text(b, "updated_at")));
+    rules.drain(..rules.len().saturating_sub(RULE_LIMIT));
+    [items.iter().filter(near).filter(|item| pinned(item)).cloned().collect(), rules]
+}
+
+/// 系统提示里已经带着的那几条的编号：能力管的 UserPromptSubmit 钩子要附记忆时不用再给
+pub fn given() -> Vec<String> {
+    always(&book().load(), &project_key()).iter().flatten().map(|item| text(item, "id").to_string()).collect()
+}
+
+/// 一个关键词对上多少：整个在里面是 1；中文连着写的（「提交署名」）看两个字两个字的有多少在里面，不到三分之一不算
+fn hit(word: &str, haystack: &str) -> f64 {
+    if haystack.contains(word) {
+        return 1.0;
+    }
+    let letters: Vec<char> = word.chars().collect();
+    let pairs: Vec<String> =
+        letters.windows(2).filter(|pair| pair.iter().all(|c| !c.is_ascii())).map(|pair| pair.iter().collect()).collect();
+    let found = pairs.iter().filter(|pair| haystack.contains(pair.as_str())).count();
+    if found * 3 < pairs.len() || found == 0 { 0.0 } else { found as f64 / pairs.len() as f64 }
+}
+
 fn project_key() -> String {
     crate::tools::slash_path(&home::workspace())
 }
@@ -79,18 +149,19 @@ pub fn rebase(from: &str, to: &str) -> Result<(), String> {
     if moved { book().store(&items) } else { Ok(()) }
 }
 
-/// 一行给模型看的：「- [偏好] 正文 [m1a2b]（2026-10-24，常驻）」
+/// 一行给模型看的：「- [偏好] 正文 [m1a2b]（2026-10-24，常驻）」，规矩的正文前面标出来
 fn line(item: &Value, here: &str) -> String {
     let mut notes = vec![text(item, "updated_at").get(..10).unwrap_or("").to_string()];
     let project = text(item, "project");
     if !project.is_empty() && project != here {
         notes.push(format!("项目 {project}"));
     }
-    if item.get("pinned").and_then(Value::as_bool) == Some(true) {
+    if pinned(item) {
         notes.push("常驻".into());
     }
     notes.retain(|note| !note.is_empty());
-    format!("- [{}] {} [{}]（{}）", kind_label(text(item, "kind")), text(item, "text"), text(item, "id"), notes.join("，"))
+    let mark = if is_rule(item) { "【必须遵守】" } else { "" };
+    format!("- [{}] {mark}{} [{}]（{}）", kind_label(text(item, "kind")), text(item, "text"), text(item, "id"), notes.join("，"))
 }
 
 impl Book {
@@ -163,22 +234,24 @@ impl Book {
         self.store(&items)
     }
 
-    /// 按关键词找（search_memory）：每个关键词对上一次算一分，分高的、新的在前；scope 不是 all 时只看这个项目的和通用的，一条没有再找全部项目
+    /// 按关键词找（search_memory）：每个关键词对上一次算一分，规矩翻倍（只搜一个词时大家一样多，规矩不能排在踩坑记录后面），
+    /// 分高的、新的在前；scope 不是 all 时只看这个项目的和通用的，一条没有再找全部项目
     pub fn search(&self, query: &str, kind: Option<&str>, all_projects: bool, count: usize, project: &str) -> (Vec<Value>, bool) {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let items: Vec<Value> =
             self.load().into_iter().filter(active).filter(|item| kind.is_none_or(|kind| text(item, "kind") == kind)).collect();
         let rank = |scoped: bool| -> Vec<Value> {
-            let mut scored: Vec<(usize, Value)> = items
+            let mut scored: Vec<(f64, Value)> = items
                 .iter()
                 .filter(|item| !scoped || text(item, "project").is_empty() || text(item, "project") == project)
                 .filter_map(|item| {
                     let haystack = text(item, "text").to_lowercase();
-                    let score = if words.is_empty() { 1 } else { words.iter().filter(|word| haystack.contains(word.as_str())).count() };
-                    (score > 0).then(|| (score, item.clone()))
+                    let score = if words.is_empty() { 1.0 } else { words.iter().map(|word| hit(word, &haystack)).sum() };
+                    let score = if is_rule(item) { score * 2.0 } else { score };
+                    (score > 0.0).then(|| (score, item.clone()))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| text(&b.1, "updated_at").cmp(text(&a.1, "updated_at"))));
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| text(&b.1, "updated_at").cmp(text(&a.1, "updated_at"))));
             scored.into_iter().take(count).map(|(_, item)| item).collect()
         };
         let found = rank(!all_projects);
@@ -268,17 +341,14 @@ fn prompt_text(key: &str, pairs: &[(&str, String)]) -> String {
     friday_core::prompts::text(key, &args, None)
 }
 
-/// 系统提示里的那段：怎么用记忆库，和常驻的那几条（记忆库是空的就只说怎么记）
+/// 系统提示里的那段：怎么用记忆库，常驻的那几条，用户定的规矩（记忆库是空的就只说怎么记）
 pub fn prompt() -> String {
     let here = project_key();
-    let items = book().load();
-    let pinned: Vec<String> = items
-        .iter()
-        .filter(|item| active(item) && item.get("pinned").and_then(Value::as_bool) == Some(true))
-        .filter(|item| text(item, "project").is_empty() || text(item, "project") == here)
-        .map(|item| line(item, &here))
-        .collect();
-    prompt_text("edith.memory", &[("pinned", pinned.join("\n"))])
+    let [pinned, rules] =
+        always(&book().load(), &here).map(|items| items.iter().map(|item| line(item, &here)).collect::<Vec<_>>().join("\n"));
+    let rules = if rules.is_empty() { rules } else { prompt_text("edith.memory.rules", &[("rules", rules)]) };
+    let list = [pinned, rules].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+    prompt_text("edith.memory", &[("pinned", list)])
 }
 
 pub fn specs() -> Vec<Value> {
@@ -345,6 +415,72 @@ pub fn run(name: &str, arguments: &Map<String, Value>) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(id: &str, text: &str, kind: &str, source: &str, project: &str) -> Value {
+        json!({ "id": id, "text": text, "kind": kind, "source": source, "project": project, "state": "active", "updated_at": id })
+    }
+
+    #[test]
+    fn rules_are_short_bans_the_user_set() {
+        let rule = |text: &str, kind: &str, source: &str| is_rule(&item("m1", text, kind, source, ""));
+        assert!(rule("不许使用我的 iMac", "preference", "said") && rule("ctest 永远不加 -j", "correction", "user"));
+        assert!(rule("Never push to main", "preference", ""));
+        // 没有禁止的词、事实、自动学的、拷来的、长篇的都不算
+        assert!(!rule("回复用中文", "preference", "said") && !rule("测试机不能关机", "fact", "said"));
+        assert!(!rule("提交不要带署名", "preference", "auto:turn") && !rule("提交不要带署名", "preference", "import:Claude Code"));
+        assert!(!rule(&format!("{}不要", "长".repeat(RULE_LENGTH)), "preference", "said"));
+    }
+
+    #[test]
+    fn rules_are_always_there() {
+        let ids = |all: &[Value], here: &str| {
+            always(all, here).map(|items| items.iter().map(|item| text(item, "id").to_string()).collect::<Vec<_>>())
+        };
+        let mut kept = item("m3", "不要改回全局身份", "preference", "said", "");
+        kept["pinned"] = json!(true);
+        let mut gone = item("m4", "别再用 npm", "preference", "said", "");
+        gone["state"] = json!("archived");
+        let mut all = vec![
+            item("m2", "不要用 npm", "preference", "said", "/w"),
+            item("m1", "不许使用我的 iMac", "preference", "said", ""),
+            kept,
+            gone,
+            item("m5", "回复用中文", "preference", "said", ""),
+        ];
+        assert_eq!(
+            (ids(&all, "/w"), ids(&all, "/other")),
+            ([vec!["m3".into()], vec!["m1".into(), "m2".into()]], [vec!["m3".into()], vec!["m1".into()]])
+        );
+        // 太多了留新的，新的接在后面
+        all.extend((0..RULE_LIMIT).map(|n| item(&format!("m9{n:02}"), "这台机器不要碰", "preference", "said", "")));
+        let [_, rules] = ids(&all, "/w");
+        assert_eq!((rules.len(), rules.first().unwrap().as_str(), rules.last().unwrap().as_str()), (RULE_LIMIT, "m900", "m911"));
+        assert!(line(&all[1], "").starts_with("- [偏好] 【必须遵守】不许使用我的 iMac [m1]"));
+    }
+
+    #[test]
+    fn search_puts_rules_first() {
+        let home = std::env::temp_dir().join(format!("edith-memory-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let book = Book(home.join("memory.json"));
+        let mut all =
+            vec![item("m00", "不许使用用户的 iMac（MLX 构建机）：不 ssh、不在上面跑构建、测试、下载、排障", "preference", "said", "")];
+        all.extend((10..22).map(|n| item(&format!("m{n}"), &format!("iMac 上的第 {n} 个坑"), "experience", "auto:turn", "")));
+        all.push(item("m30", "提交说明用中文，不加署名", "decision", "auto:turn", ""));
+        all.push(item("m31", "周报每周五发", "fact", "auto:turn", ""));
+        book.store(&all).unwrap();
+        let first = |query: &str| book.search(query, None, false, 8, "").0.first().map(|item| text(item, "id").to_string());
+        for query in ["iMac", "iMac ssh 地址", "imac 连接 排障"] {
+            assert_eq!(first(query).as_deref(), Some("m00"), "{query}");
+        }
+        // 连着写的中文也找得到；只沾一点边的不算
+        assert_eq!(
+            (first("提交署名").as_deref(), first("署名规则").as_deref(), first("发周报").as_deref()),
+            (Some("m30"), Some("m30"), Some("m31"))
+        );
+        assert_eq!((first("说明书目录结构图"), first("回复语言")), (None, None));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn save_search_and_replace() {
