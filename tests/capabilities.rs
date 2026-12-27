@@ -1166,6 +1166,8 @@ fn sessions_follow_a_renamed_directory() {
     let changed = desk.ask("changes.list", json!({ "session": id })).unwrap();
     assert!(changed["files"][0]["path"].as_str().unwrap().ends_with("新的/a.txt"), "{changed}");
     assert!(std::fs::read_to_string(home.join("memory.json")).unwrap().contains("新的"));
+    let left = walk(&data);
+    assert!(left.is_empty(), "没挪干净：{left:?}");
     assert!(!data.exists() && desk.ask("sessions.strays", json!({})).unwrap() == json!([]));
     desk.say(id, "只聊天");
     drop(desk);
@@ -1201,6 +1203,11 @@ fn sessions_follow_a_renamed_directory() {
     assert_eq!(desk.ask("sessions.adopt", json!({ "dir": strays[0]["dir"] })).unwrap()["count"], 1);
     assert_eq!(desk.ask("sessions.list", json!({})).unwrap()[0]["id"], id);
     desk.say(id, "只聊天");
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+    all.flat_map(|path| if path.is_dir() { [vec![path.clone()], walk(&path)].concat() } else { vec![path] }).collect()
 }
 
 /// 工作目录、放数据的地方没了（改名、拔盘）：不换到别处干活，不在原处另建一份；放回来接着干
@@ -1987,6 +1994,120 @@ fn a_session_starts_with_its_first_words() {
     assert!(desk.ask("sessions.create", create(&bad, json!({ "text": "" }))).is_err());
     assert!(desk.ask("sessions.get", json!({ "id": bad })).is_err());
     assert!(desk.ask("sessions.create", json!({ "id": bare, "cwd": work })).unwrap().get("first").is_none());
+}
+
+/// 每句带着编号：断开了又来一遍的不再说，大脑中途被杀、换了一个也认得；改了重发和分开是一次做的
+#[test]
+fn the_same_words_are_said_once() {
+    let (work, home) = scratch("once");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let words = |text: &str, once: &str| json!({ "session": id, "text": text, "kind": "user", "urgency": "interject", "once": once });
+    let how = |desk: &mut Desk, params: Value| desk.ask("sense", params).unwrap()["disposition"].as_str().unwrap().to_string();
+    let said = |desk: &mut Desk| -> Vec<String> {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+            if got["working"].is_null() {
+                let user = got["history"].as_array().unwrap().iter().filter(|one| one["role"] == "user").cloned().collect::<Vec<_>>();
+                return user
+                    .iter()
+                    .map(|one| one["content"].as_str().unwrap().lines().find(|line| line.contains('号')).unwrap_or("").into())
+                    .collect();
+            }
+            assert!(std::time::Instant::now() < until, "{got}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // 在做：再来、再补充一遍、再来那句补充，都只算一遍
+    let slow = format!(
+        "调用工具 run_shell 参数 {}",
+        json!({ "command": if cfg!(windows) { "ping -n 3 127.0.0.1 >nul & rem 1号" } else { "sleep 1.5 # 1号" } })
+    );
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    let first = {
+        let mut one = words(&slow, "one");
+        one["mode"] = json!("full");
+        one
+    };
+    assert_eq!(how(&mut desk, first.clone()), "started");
+    assert_eq!(how(&mut desk, first.clone()), "repeated");
+    assert_eq!(
+        (how(&mut desk, words("只聊天 2号", "two")), how(&mut desk, words("只聊天 2号", "two"))),
+        ("interjected".into(), "repeated".into())
+    );
+    assert_eq!(said(&mut desk).len(), 2);
+    assert_eq!((how(&mut desk, first), how(&mut desk, words("只聊天 2号", "two"))), ("repeated".into(), "repeated".into()));
+    // 没给编号的照旧：一样的话说几遍都行
+    assert_eq!((desk.say(&id, "只聊天 3号")["error"].clone(), desk.say(&id, "只聊天 3号")["error"].clone()), (Value::Null, Value::Null));
+    assert_eq!(said(&mut desk).len(), 4);
+    // 正说着被杀：换一个大脑来，那句、补充的、排着的都认得
+    assert_eq!(
+        how(&mut desk, {
+            let mut one = words(&slow, "four");
+            one["mode"] = json!("full");
+            one
+        }),
+        "started"
+    );
+    let mut later = words("只聊天 5号", "five");
+    later["urgency"] = json!("queue");
+    assert_eq!(how(&mut desk, later.clone()), "queued");
+    std::thread::sleep(Duration::from_millis(400));
+    for entry in
+        std::fs::read_dir(home.join("instances")).unwrap().flatten().filter(|one| one.path().extension().is_some_and(|ext| ext == "json"))
+    {
+        let entry: Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        let pid = entry["pid"].to_string();
+        let kill = if cfg!(windows) { ("taskkill", ["/F", "/PID", &pid].to_vec()) } else { ("kill", ["-9", &pid].to_vec()) };
+        assert!(std::process::Command::new(kill.0).args(kill.1).status().unwrap().success());
+    }
+    let mut desk = Desk::attach(&home, model.port, &work);
+    assert_eq!(
+        (how(&mut desk, words(&slow, "four")), how(&mut desk, later), how(&mut desk, words("只聊天 2号", "two"))),
+        ("repeated".into(), "repeated".into(), "repeated".into())
+    );
+    assert_eq!(said(&mut desk).len(), 6);
+    // 没成、什么也没留下的不算说过
+    let away = work.with_file_name("挪走了");
+    std::fs::rename(&work, &away).unwrap();
+    assert!(desk.ask("sense", words("只聊天 6号", "six")).is_err());
+    std::fs::rename(&away, &work).unwrap();
+    assert_eq!(how(&mut desk, words("只聊天 6号", "six")), "started");
+    assert_eq!(said(&mut desk).len(), 7);
+    // 改了重发：分开、交话一次做；又来一遍不再分
+    let at = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().len() - 2;
+    let mut again = words("只聊天 7号", "seven");
+    again["at"] = json!(at);
+    let reply = desk.ask("sense", again.clone()).unwrap();
+    assert!(reply["disposition"] == "started" && reply["branches"].as_array().unwrap().len() == 1, "{reply}");
+    assert!(said(&mut desk).last().unwrap().contains("7号"));
+    let reply = desk.ask("sense", again.clone()).unwrap();
+    assert!(reply["disposition"] == "repeated" && reply["branches"][0]["choices"].as_array().unwrap().len() == 2, "{reply}");
+    assert_eq!(said(&mut desk).len(), 7);
+    // 没有那一条：不分也不说
+    (again["at"], again["once"]) = (json!(999), json!("nine"));
+    assert!(desk.ask("sense", again).is_err());
+    assert_eq!(said(&mut desk).len(), 7);
+}
+
+/// 钩子拦下的什么也没留下：不算说过，又来一遍照样去问钩子
+#[test]
+fn blocked_words_can_come_again() {
+    let (work, home) = scratch("once-blocked");
+    let model = fake_model(&home.join("requests.jsonl"));
+    configure_openings(&home, model.port, "change", "");
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        let words = json!({ "session": id, "text": "不许说这句", "kind": "user", "once": "one" });
+        assert_eq!(desk.ask("sense", words).unwrap()["disposition"], "started");
+        let done = desk.until("被拦下", |message| message["params"]["type"] == "done");
+        assert!(done["params"]["data"]["error"].as_str().is_some_and(|error| error.contains("拦下了")), "{done}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().len(), 0);
 }
 
 /// 问模型没成：那一轮带着问的是谁、服务回了什么，存档里也有；这之后照常

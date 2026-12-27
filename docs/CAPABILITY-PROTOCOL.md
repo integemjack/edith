@@ -104,6 +104,7 @@ EDITH                                  能力
 - `grant`：这条连接的权限（[§8.1](#81-权限permissions)）。越权的请求回 `-32006`。
 - `focus`：现在的焦点会话（[§5](#5-会话与焦点)）。
 - `early: true`（2026-12-27）：回了话不用等 `initialized`，紧接着就能发请求，EDITH 登记好了再办（远程少等一趟来回）。没有这一项的是旧版，要等 `initialized`，等不及的回 `-32001`。
+- `once: true`（2026-12-27）：`sense` 认 `once`（同一句不说两遍）和 `at`（改了重发），见 [§4.1](#41-sense主动推内容请求或通知)。
 
 能力回话（30 秒内，否则 EDITH 当它没起来）：
 
@@ -181,6 +182,8 @@ EDITH                                  能力
 | `engine` | 否 | 用哪个模型：`config.json` 的 `engines` 里的 id（[EDITH.md](EDITH.md#模型)）；不写用会话上选过的，没选过用默认的（`kind` 是 `user`、没给 `toolRounds` 时这段会话就定在它上面） |
 | `team` | 否 | 工作方式：`workflow`（工作流；Friday 的 `ultra` 也认）或 `default`（原来的，需要时派子智能体）；不写照 `edith --workflow`，没有就是原来的（[EDITH.md](EDITH.md#子智能体与工作流)） |
 | `toolRounds` | 否 | 这一轮主智能体最多连着调几轮工具（1–10，别的值不认）：到了就不带工具再请求一次、交付已有的结果（同 Friday 助手设置「每次最多调用工具几轮」，edith-friday 的助手会话用）；派的子智能体不受它管。不写照 EDITH 自己的上限 |
+| `once` | 否 | 这一句的编号，自己定（最长 64 个字节，用 UUID 就行）。断开了不知道到没到：连上再拿同一个来，说过了的不再说，回 `disposition: "repeated"`（中间大脑被杀、换了一个也认得，编号跟着话存在档里）。没做成、什么也没留下的（钩子拦下、没有模型）不算说过。`note` 只在同一个大脑里认得。握手的 `once: true` 说明这个大脑会，没报的是旧的 |
+| `at` | 否 | 改了重发：先从历史第几条分开（同 `sessions.branch`，原来的存成另一支），再交这句，一次做完；回话多一个 `branches`（同 `sessions.branches`）。会话在干活时不行。只认全权的连接，同样要大脑报了 `once` |
 | `images` | 否 | 附的图片（这台上的路径）：模型能看图时随这段话一起给它（历史里只记路径，发请求时才读成 base64），看不了图的换成一句话 |
 
 `mode`、`thinking`、`engine`、`team`、`toolRounds`、`images` 只认全权的连接（客人不能替自己放开审批，也不能拿这台的文件给模型看）；这一轮派的子 Agent 照着来，
@@ -192,8 +195,8 @@ EDITH                                  能力
 {"session": "5d0c…", "disposition": "started", "turn": "a1b2c3d4e5f6"}
 ```
 
-- `disposition`：`started`（会话闲着，马上开始一轮）、`interrupted`、`interjected`、`queued`、`noted`（见 [§4.3](#43-急缓urgency)）。
-- `turn`：这段话算在哪一轮（`noted` 没有，是 `null`）。拿它对上之后的事件。
+- `disposition`：`started`（会话闲着，马上开始一轮）、`interrupted`、`interjected`、`queued`、`noted`（见 [§4.3](#43-急缓urgency)）、`repeated`（`once` 说过了，什么也没做）。
+- `turn`：这段话算在哪一轮（`noted`、`repeated` 没有，是 `null`）。拿它对上之后的事件。
 
 模型看到的不是原话，而是标了来源的一段（能力能借此区分「谁在说」）：
 
@@ -250,7 +253,7 @@ EDITH                                  能力
 | `sessions.copy` | `{id, from}` | 摘要：这段的历史换成 `from` 那段的（切分支）。截短、换历史都不动在干活的会话 |
 | `sessions.prefs` | `{id, mode?, thinking?, engine?, team?, dirs?, parent?}` | 这段会话上选的 `{mode, thinking, engine, team, dirs}`（没选过的 `thinking`、`engine` 是 null），给了哪几样先改哪几样。`dirs` 是工作目录以外另外加的目录（全路径，最多 20 个，新加的要真有；整份换，空的是都去掉）：下一句起系统提示里告诉它，读里面的不用再批准，`files.find` 也找得到，命令改了里面的也算进 `changes.*`；`sense` 不用带。子会话建好时照上级的抄一份（自己先设过的不动，设成空的也算），以后各管各的；还没建出来的给 `parent`，回的 `dirs` 就是建好以后会有的。和 Friday 客户端选的是同一份（`friday.json`）；只是记着，`sense` 时照样要自己带上。`mode` 例外：正在干的一轮（连派出去的子智能体）从下一步起就照新的，别的几样下一轮才换。只给全权的连接（下面几个 `sessions.*`、`models.*`、`files.*` 也是） |
 | `sessions.branches` | `{id}` | 改一条重发分出去的几支：`[{at, index, choices}]`——历史第 `at` 条（从 0 数）那里分开，`choices` 按先后是各支的 id，正在用的是第 `index` 个（写成 null）。和 Friday 客户端是同一份 |
-| `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句 |
+| `sessions.branch` | `{id, at}` | 改一条重发之前：整段存成另一支，历史截到第 `at` 条之前；回 `sessions.branches` 的结果。接着 `sense` 发改好的那句（`sense` 带 `at` 是一次做完） |
 | `sessions.select` | `{id, branch}` | 切到另一支：正在用的存起来，那支换上来；回 `sessions.branches` 的结果。在干活的会话不能分、不能切 |
 | `models.list` | `{details?, look?}` | 能选的模型 `{default, models: [{id, title, model, vision, levels}]}`：`id` 给 `sense` 的 `engine`，`levels` 是能选的思考档位（空的 = 不能选）；不带地址、密钥；`details` 为真时多带 `baseURL`、`key`（有没有密钥）、`secret`（密钥叫什么名字，不是密钥本身）、`fixed`（环境变量定的、能力提供的，这里改不了）、`tune`（细项现在是什么：`vision` auto / yes / no，`known` 能不能看图试过或定了没有，`thinking` auto / none / toggle / effort / thinkingType，`usual` 是 auto 时猜的哪种，`extraBody` 每次请求额外带的 JSON，`contextTokens` 填的上下文上限（0 是没填），`context` 没填时按多少算：服务报的、学来的，不知道是 null，`tier` 算哪一档 auto / fast / balanced / strong，`usualTier` 是 auto 时照名字猜的）、`new`（套餐、Claude Code 新出的，还没看过；`look` 为真是打开了模型菜单：看过了，以后不再标，顺便在后台问各家套餐又出了新的没有，有会报 `changed`）、`summary`（一句说明，Claude Code 的才有）、`older`（其他版本，菜单里收进「更多版本」；不是就不带）、`needsUpdate`（更新 Claude Code 以后还能选的几个叫什么，记在它的头一个模型上；没有就不带）、`auto`（额度用完时能不能自动换到它，按活给子智能体挑时也看它）、`standin`（它的额度用完了，现在由谁顶着：`{id, until}`，没有就不带），外面多一个 `fallback`（额度用完时 `switch` 换一个 / `wait` 等恢复）——设置页用。关掉的、现在没有能力提供的不列 |
 | `models.save` | `{id?, title?, baseURL, model, apiKey?, secret?, vision?, thinking?, extraBody?, contextTokens?, tier?}` | `{id}`：加一个（不带 `id`）或改一个模型，下一轮起生效。`vision`、`thinking`、`extraBody`、`contextTokens`、`tier` 是细项，取值同 `models.list` 的 `tune`，没给的不动；`contextTokens` 写数字、`"256K"`、`"1M"` 都行，空的是不填。没给 `apiKey` 就用存着的；`secret` 是密钥在 `secrets.json` 里的名字（和 Friday 同名就共用一把，不给按主机起），值只进密钥库、从不回出来。`edith` 是 `config.json` 顶层那个 |

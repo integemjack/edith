@@ -284,7 +284,8 @@ pub fn log_file(name: &str) -> PathBuf {
 
 pub fn log_line(name: &str, text: &str) {
     let path = log_file(name);
-    if let Some(dir) = path.parent() {
+    // 工作目录没了（改了名，数据已经跟着新的走了）：不在原处再建一份
+    if let Some(dir) = path.parent().filter(|_| home::data_workspace().exists()) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -627,6 +628,8 @@ fn handshake(writer: Box<dyn Write + Send>, reader: Box<dyn Read + Send>, author
         "focus": mind::focus(),
         "grant": authority.grant.to_json(),
         "early": true,
+        // sense 认 once（同一句不说两遍）和 at（改了重发）
+        "once": true,
     });
     let reply = match shell.request("initialize", params, HANDSHAKE_TIMEOUT, None) {
         Ok(reply) => reply,
@@ -905,6 +908,7 @@ impl Capability {
             images,
             commands: full && params["commands"] == true,
             between: Default::default(),
+            once: params["once"].as_str().filter(|once| once.len() <= 64).unwrap_or("").to_string(),
         }
     }
 
@@ -1481,13 +1485,40 @@ impl Capability {
 
     fn sense(&self, params: &Value) -> Result<Value, Failure> {
         let (session, text, urgency, kept) = self.prepare(params)?;
-        let (disposition, turn) = mind::submit(&session, &text, self.origin(params), urgency, None).map_err(submit_failure)?;
+        let origin = self.origin(params);
+        let at = params["at"].as_u64().map(|at| at as usize);
+        // 分开和交话是一段：断开前的那遍还在做、又来一遍的，等它做完再看说没说过
+        static PARTING: Mutex<()> = Mutex::new(());
+        let _parting = at.map(|_| PARTING.lock().unwrap_or_else(|broken| broken.into_inner()));
+        if let Some(at) = at.filter(|_| !mind::said(&session, &origin.once)) {
+            if !self.full() {
+                return Err((protocol::NOT_PERMITTED, "没有权限：只有全权的连接能改了重发".into()));
+            }
+            self.part(&session, at)?;
+        }
+        let (disposition, turn) = mind::submit(&session, &text, origin, urgency, None).map_err(submit_failure)?;
         let mut reply = json!({ "session": session, "disposition": disposition.name(), "turn": turn });
+        if at.is_some() {
+            reply["branches"] = Session::load(&session).map(|session| crate::desk::branches(&session)).unwrap_or_default();
+        }
         // 话里贴着密钥：收进密钥库了，告诉界面叫什么
         if !kept.is_empty() {
             reply["secrets"] = json!(kept);
         }
         Ok(reply)
+    }
+
+    /// 改一条重发之前：从第 at 条分开，原来的存成另一支。分开了、话没来得及交就断了的又来一遍：已经截到那儿了，不再分
+    fn part(&self, id: &str, at: usize) -> Result<(), Failure> {
+        if mind::busy(id) {
+            return Err((protocol::INVALID_REQUEST, "这段会话在干活：先停下".into()));
+        }
+        let mut session = Session::load(id).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
+        if session.history.len() != at {
+            crate::desk::branch(&mut session, at).map_err(invalid)?;
+            self.tell("sessions.branch", &json!({ "id": id }), &Value::Null);
+        }
+        Ok(())
     }
 
     fn ask(&self, params: &Value) -> Result<Value, Failure> {

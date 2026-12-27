@@ -1,7 +1,7 @@
 //! 正在做的这一轮：一轮做完才写进会话存档，大脑中途没了（被杀、断电、机器重启）整轮都丢，用户说的那句也没了——所以边做边记一份
 //! `sessions/<id>.going`，做完删掉。留下来的就是没做完的：谁先读这段会话谁把它接进存档（[`adopt`]）。
 //!
-//! 一行一条：开头 `{"start":…,"first":{…}}`（存档里已经有几条、第一条用户消息上要记的 x_ 键），`{"message":{…}}` 是接上的一条，`{"step":{…}}` 是做完的一步，
+//! 一行一条：开头 `{"start":…,"first":{…}}`（存档里已经有几条、第一条用户消息上要记的 x_ 键），`{"message":{…}}` 是接上的一条，`{"step":{…}}` 是做完的一步，`{"said":[…]}` 是塞进来的几句的编号，
 //! `{"text":"…"}` 是还没成一条的回答（后面来了 message 就作废）。做的那个大脑一直锁着它，拿得到锁就是没人在做了；
 //! 锁不了的盘（有的网络盘）不记，还是原来那样。
 
@@ -31,6 +31,8 @@ struct State {
     kept: usize,
     text: String,
     wrote: Instant,
+    /// 塞进来的几句的编号：等话写下来时一起写，不会编号在、话没了
+    said: Vec<String>,
 }
 
 impl Draft {
@@ -39,7 +41,8 @@ impl Draft {
         let file = File::options().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
         file.try_lock().ok()?;
         file.set_len(0).ok()?;
-        let draft = Draft { path, state: Mutex::new(State { file, kept: 0, text: String::new(), wrote: Instant::now() }) };
+        let draft =
+            Draft { path, state: Mutex::new(State { file, kept: 0, text: String::new(), wrote: Instant::now(), said: Vec::new() }) };
         draft.state.lock().unwrap().put(&[json!({ "start": start, "first": first })]);
         Some(draft)
     }
@@ -47,13 +50,21 @@ impl Draft {
     /// 这一轮到现在接上的：before 是前面几段的条数，appended 是这一段的（只多不少），没写过的写下来
     pub fn keep(&self, before: usize, appended: &[Value]) {
         let mut state = self.state.lock().unwrap();
-        let fresh: Vec<Value> =
+        let mut fresh: Vec<Value> =
             appended.iter().skip(state.kept.saturating_sub(before)).map(|message| json!({ "message": message })).collect();
         if !fresh.is_empty() {
             state.text.clear();
             state.kept = before + appended.len();
+            if !state.said.is_empty() {
+                fresh.push(json!({ "said": std::mem::take(&mut state.said) }));
+            }
             state.put(&fresh);
         }
+    }
+
+    /// 塞进了这几句（mind::SAID）
+    pub fn said(&self, said: &[String]) {
+        self.state.lock().unwrap().said.extend_from_slice(said);
     }
 
     /// 做完的一步（工具的成败、用了多久）
@@ -125,13 +136,14 @@ impl Left {
 fn replay(text: &str, history: &[Value]) -> Vec<Value> {
     let mut lines = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
     let Some(head) = lines.next() else { return Vec::new() };
-    let (mut messages, mut answer, mut steps) = (Vec::new(), String::new(), Vec::new());
+    let (mut messages, mut answer, mut steps, mut said) = (Vec::new(), String::new(), Vec::new(), Vec::new());
     for line in lines {
         if line["message"].is_object() {
             answer.clear();
             messages.push(line["message"].clone());
         }
         steps.extend(line.get("step").cloned());
+        said.extend(line["said"].as_array().into_iter().flatten().cloned());
         answer.push_str(line["text"].as_str().unwrap_or(""));
     }
     let Some(first) = messages.first_mut() else { return Vec::new() };
@@ -142,6 +154,10 @@ fn replay(text: &str, history: &[Value]) -> Vec<Value> {
     }
     for (key, value) in head["first"].as_object().into_iter().flatten() {
         first[key] = value.clone();
+    }
+    if !said.is_empty() {
+        said.splice(0..0, first[mind::SAID].as_array().cloned().unwrap_or_default());
+        first[mind::SAID] = json!(said);
     }
     // 叫了、没等到结果的工具：补上，不然接口不收
     let answered: Vec<Value> =

@@ -63,6 +63,8 @@ pub struct Origin {
     pub commands: bool,
     /// 会话之间发的、会话交回的（between.rs）
     pub between: crate::between::Tag,
+    /// 交话那边给这一句定的编号：断开了不知道到没到，拿同一个再来，说过了的不再说（空的是没给）
+    pub once: String,
 }
 
 impl Origin {
@@ -147,12 +149,15 @@ struct Input {
     interjected: bool,
     /// 撤回时认的（补充的几句轮是同一个）
     item: String,
+    /// 是哪几句（Origin.once；没赶上那一轮的几句补充并成一段）
+    said: Vec<String>,
 }
 
 impl Input {
     fn new(text: String, origin: Origin, turn: String, interjected: bool) -> Input {
         let item = if interjected { new_turn_id() } else { turn.clone() };
-        Input { text, origin, turn, interjected, item }
+        let said = Some(origin.once.clone()).filter(|once| !once.is_empty()).into_iter().collect();
+        Input { text, origin, turn, interjected, item, said }
     }
 }
 
@@ -169,6 +174,9 @@ impl State {
             let mut message = json!({ "role": "user", "content": stamped(&input.origin, input.origin.wrap(key, &input.text)) });
             if input.origin.kind != "agent" {
                 message[AT] = json!(now_ms());
+            }
+            if !input.said.is_empty() {
+                message[SAID] = json!(input.said);
             }
             message
         };
@@ -205,6 +213,8 @@ pub enum Disposition {
     Queued,
     /// 记进了会话
     Noted,
+    /// 说过了（同一个 once 又来一遍）：什么也没做
+    Repeated,
 }
 
 impl Disposition {
@@ -215,6 +225,7 @@ impl Disposition {
             Disposition::Interjected => "interjected",
             Disposition::Queued => "queued",
             Disposition::Noted => "noted",
+            Disposition::Repeated => "repeated",
         }
     }
 }
@@ -272,6 +283,29 @@ struct State {
     rounds: u32,
     /// 正在干的这一轮交来的原话（sessions.list 报给后连上来的客户端）
     text: String,
+    /// 说过的每一句的编号（Origin.once）；还没人问过是 None
+    said: Option<Vec<String>>,
+}
+
+/// 这一句说过了吗。头一回问到这段会话时从存档里读（上一个大脑收下的也认得）；读存档慢，不占着大家的锁
+pub fn said(session: &str, once: &str) -> bool {
+    if once.is_empty() {
+        return false;
+    }
+    if SESSIONS.lock().unwrap().get(session).is_none_or(|state| state.said.is_none()) {
+        let history = Session::load(session).map(|stored| stored.history).unwrap_or_default();
+        let kept = history.iter().flat_map(|entry| entry[SAID].as_array().into_iter().flatten()).filter_map(Value::as_str);
+        let kept = kept.map(str::to_string).collect();
+        SESSIONS.lock().unwrap().entry(session.to_string()).or_default().said.get_or_insert(kept);
+    }
+    SESSIONS.lock().unwrap().get(session).and_then(|state| state.said.as_ref()).is_some_and(|said| said.iter().any(|one| one == once))
+}
+
+/// 没留下来就完了的（没有模型、目录没了、钩子拦下）：不算说过
+fn unsay(session: &str, input: &Input) {
+    if let Some(said) = SESSIONS.lock().unwrap().get_mut(session).and_then(|state| state.said.as_mut()) {
+        said.retain(|once| !input.said.contains(once));
+    }
 }
 
 /// 这个会话里最近交来的原话（子智能体交回的不算）
@@ -534,6 +568,11 @@ pub fn submit(
     if origin.kind != "agent" {
         origin.prefs.chosen = Some(Arc::new(crate::desk::chosen_prefs(session)));
     }
+    // 说过没说过、记成说过了，中间不能放开锁：同一句两边一起来只收一遍
+    let repeated = || Ok((Disposition::Repeated, None));
+    if said(session, &origin.once) {
+        return repeated();
+    }
     let mut sessions = SESSIONS.lock().unwrap();
     let state = sessions.entry(session.to_string()).or_default();
     // 手上正是那段会话交的事：补充进去；在忙别的：排着
@@ -544,6 +583,13 @@ pub fn submit(
     };
     if !state.working && !crate::sessions::exists(session) {
         return Err(format!("没有会话 {session}"));
+    }
+    if !origin.once.is_empty() {
+        let said = state.said.get_or_insert_default();
+        if said.contains(&origin.once) {
+            return repeated();
+        }
+        said.push(origin.once.clone());
     }
     if origin.kind != "agent" && urgency != Urgency::Note {
         state.request = plain(&origin, text).to_string();
@@ -629,7 +675,12 @@ fn work(session_id: String, first: Input) {
             }
             let origin = input.origin.now(&session_id);
             goes_on = (!apart && crate::next::goes_on(rounds, &origin.prefs)).then(|| {
-                Input::new(next, Origin { kind: crate::next::KIND.into(), between: Default::default(), ..origin }, new_turn_id(), false)
+                Input::new(
+                    next,
+                    Origin { kind: crate::next::KIND.into(), between: Default::default(), once: String::new(), ..origin },
+                    new_turn_id(),
+                    false,
+                )
             });
         }
         if waits || goes_on.is_some() {
@@ -647,6 +698,7 @@ fn work(session_id: String, first: Input) {
             leftovers[1..].iter().for_each(|item| crate::between::joined(item.origin.between.ask));
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input::new(text, origin, new_turn_id(), true);
+            input.said = leftovers.into_iter().flat_map(|item| item.said).collect();
             state.keep(&session_id);
             cancel = state.begin(&input);
             continue;
@@ -703,7 +755,10 @@ pub fn place(cwd: &str) -> Result<PathBuf, String> {
 }
 
 fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value {
-    let failed = |message: String| json!({ "answer": "", "stopped": false, "error": message });
+    let failed = |message: String| {
+        unsay(session_id, input);
+        json!({ "answer": "", "stopped": false, "error": message })
+    };
     let Some(mut session) = Session::load(session_id) else { return failed(format!("没有会话 {session_id}")) };
     // 标题用原话（交给模型的那段带着来源说明）
     if session.title.is_empty() {
@@ -760,6 +815,9 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
     let mut first = json!({ crate::folds::TURN: turn_number, AT: began });
     if expanded.is_some() {
         first[TYPED] = json!(input.text);
+    }
+    if !input.said.is_empty() {
+        first[SAID] = json!(input.said);
     }
     let draft = crate::draft::Draft::begin(crate::sessions::going(session_id), session.history.len(), first.clone()).map(Arc::new);
     let context = brain::Context {
@@ -845,6 +903,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         let (kind, data) = event_json(&event);
         emit(session_id, &input.turn, kind, data);
     };
+    // 塞进这一轮的几句是哪几句：和开头那句的一起记在第一条上
+    let joined: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // 工具跑完、下一段请求之前：把等着的补充塞进去
     let mut interject = || {
         let taken: Vec<Input> = {
@@ -865,6 +925,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
             crate::between::joined(item.origin.between.ask);
             emit(session_id, &input.turn, "input", json!({ "text": item.text, "origin": item.origin.to_json() }));
         }
+        let said: Vec<String> = taken.iter().flat_map(|item| item.said.clone()).collect();
+        if let Some(draft) = &draft {
+            draft.said(&said);
+        }
+        joined.lock().unwrap().extend(said);
         taken.iter().map(|item| stamped(&item.origin, item.origin.wrap("edith.interjection", &item.text))).collect::<Vec<_>>()
     };
     if !change.is_empty() {
@@ -960,6 +1025,10 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         for (key, value) in first.as_object().into_iter().flatten() {
             message[key] = value.clone();
         }
+        let said: Vec<String> = input.said.iter().chain(joined.lock().unwrap().iter()).cloned().collect();
+        if !said.is_empty() {
+            message[SAID] = json!(said);
+        }
     }
     // Claude Code 的工具活动记在这一轮最后那条回答上（x_ 开头的键存着、发给模型前去掉）
     let externals = std::mem::take(&mut *externals.lock().unwrap());
@@ -1049,6 +1118,9 @@ pub fn whole_turn(before: &Value, last: &Value) -> Value {
         "waits": before["waits"].as_i64().unwrap_or(0) + i64::from(last["promptTime"].as_f64().unwrap_or(0.0) > 0.0),
     })
 }
+
+/// 一轮的第一条用户消息上记的：这一轮听到的几句的编号（Origin.once），断开了又来一遍的靠它认
+pub const SAID: &str = "x_edith_said";
 
 /// 打的是「/命令」时用户那条上记的原话（content 是展开的）
 pub const TYPED: &str = "x_edith_typed";

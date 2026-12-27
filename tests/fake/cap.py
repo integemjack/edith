@@ -137,7 +137,8 @@ for line in reader:
         elif event == "PostToolUse":
             result = {"additionalContext": "钩子看过了"}
         elif event == "UserPromptSubmit":
-            result = {"additionalContext": "钩子补的"}
+            blocked = "不许说" in params.get("prompt", "")
+            result = {"decision": "block", "reason": "不许说"} if blocked else {"additionalContext": "钩子补的"}
         elif event == "Stop" and not params.get("stop_hook_active"):
             result = {"decision": "block", "reason": "只聊天：再看一遍"}
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})
