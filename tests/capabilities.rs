@@ -216,7 +216,9 @@ fn agent_power_turn(base: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("带不带工具：没带"), "{}", text(&output));
     assert!(text(&output).contains("Read") && text(&output).contains("内容 42"), "终端没显示工具活动：{}", text(&output));
-    assert_eq!(requests(&home).len(), 1, "只该请求一次（不追问、不续写）");
+    // 只数问它的：几套测试同时跑时，别的那套的大脑可能还连着这个端口
+    let asked: Vec<Value> = requests(&home).into_iter().filter(|body| body["messages"].to_string().contains("外部智能体测试")).collect();
+    assert_eq!(asked.len(), 1, "只该请求一次（不追问、不续写）：{asked:?}");
     let messages = received(&home);
     assert!(hooks(&messages, "Stop").is_empty(), "{base} 的模型不该跑一轮结束的钩子");
     let sessions = common::read_sessions(&home, &work);
@@ -285,7 +287,7 @@ fn sense_starts_a_turn_and_notes() {
         &home,
         json!([
             { "delay": 0.3, "send": sense("只聊天", "queue") },
-            { "delay": 1.5, "send": request(7, "sense", json!({ "text": "明天下雨", "urgency": "note" })) },
+            { "after": ["done"], "delay": 0.1, "send": request(7, "sense", json!({ "text": "明天下雨", "urgency": "note" })) },
             // 全权的连接说是用户自己打的：交给模型时不标来源
             { "delay": 0.3, "send": request(9, "sense", json!({ "text": "亲手打的：只聊天", "kind": "user" })) },
             // 助手替用户转达的（说是 user、又带了落款）：前面加一行转达说明；用户点了头才发的、直达的原话各是各的说法
@@ -297,7 +299,8 @@ fn sense_starts_a_turn_and_notes() {
         "done,turn.started",
     );
     let _edith = run(&home, model.port, &work);
-    assert!(wait_until(30, || response(&received(&home), 8).is_some()), "等不到能力的消息：{:?}", received(&home));
+    let over = |messages: &[Value]| response(messages, 8).is_some() && events(messages, "done").len() >= 5;
+    assert!(wait_until(30, || over(&received(&home))), "等不到能力的消息：{:?}", received(&home));
     let messages = received(&home);
     let started = events(&messages, "turn.started");
     assert_eq!(started[0]["data"]["origin"]["capability"], "cap");
@@ -343,9 +346,9 @@ fn interrupt_restarts_with_new_words() {
         &home,
         json!([
             { "delay": 0.3, "send": request(1, "ask", json!({ "text": "慢慢数" })) },
-            { "delay": 1.5, "send": request(2, "sense", json!({ "text": "只聊天", "urgency": "interrupt" })) },
+            { "after": ["turn.started"], "delay": 0.5, "send": request(2, "sense", json!({ "text": "只聊天", "urgency": "interrupt" })) },
         ]),
-        "done",
+        "done,turn.started",
     );
     let _edith = run(&home, model.port, &work);
     assert!(wait_until(30, || events(&received(&home), "done").len() >= 2), "{:?}", received(&home));
@@ -366,9 +369,9 @@ fn interject_joins_the_running_turn() {
         &home,
         json!([
             { "delay": 0.3, "send": request(1, "ask", json!({ "text": "慢慢数" })) },
-            { "delay": 1.5, "send": request(2, "sense", json!({ "text": "只聊天", "urgency": "interject" })) },
+            { "after": ["turn.started"], "delay": 0.5, "send": request(2, "sense", json!({ "text": "只聊天", "urgency": "interject" })) },
         ]),
-        "done",
+        "done,turn.started",
     );
     let _edith = run(&home, model.port, &work);
     assert!(wait_until(30, || events(&received(&home), "done").len() >= 2), "{:?}", received(&home));
@@ -393,7 +396,7 @@ fn interject_between_steps() {
         &home,
         json!([
             { "delay": 0.3, "send": request(1, "ask", json!({ "text": "用能力记一下" })) },
-            { "delay": 0.8, "send": request(2, "sense", json!({ "text": "顺便记得带伞", "urgency": "interject" })) },
+            { "after": ["act"], "delay": 0.1, "send": request(2, "sense", json!({ "text": "顺便记得带伞", "urgency": "interject" })) },
         ]),
         "done,notice",
         2.0,
@@ -442,7 +445,8 @@ fn permissions_limit_what_a_connection_can_do() {
     assert!(
         wait_until(30, || {
             let messages = received(&home);
-            response(&messages, 4).is_some() && relayed(&messages, 901).is_some()
+            // 一句一个线程回，先后不一定
+            (1..=4).all(|id| response(&messages, id).is_some()) && [900, 901].iter().all(|id| relayed(&messages, *id).is_some())
         }),
         "{:?}",
         received(&home)
@@ -551,7 +555,7 @@ fn session_instructions_and_session_only_actions() {
         { "delay": 0.1, "send": request(3, "ask", json!({ "session": mine, "text": "只聊天" })) },
         { "delay": 0.1, "send": request(4, "ask", json!({ "session": other, "text": "只聊天" })) },
         // 已经有这段会话：给了不一样的专用系统提示（助手的人设改了）就换成新的，下一轮起用它
-        { "delay": 1.0, "send": request(5, "sessions.create", json!({ "id": mine, "cwd": work, "instructions": "你是测试助手：新的人设。", "owner": "#assistant" })) },
+        { "after": [3, 4], "send": request(5, "sessions.create", json!({ "id": mine, "cwd": work, "instructions": "你是测试助手：新的人设。", "owner": "#assistant" })) },
         { "delay": 0.1, "send": request(6, "ask", json!({ "session": mine, "text": "只聊天" })) },
     ]);
     configure_cap(&home, script, "done");
@@ -611,11 +615,13 @@ fn always_actions_are_given_to_their_sessions() {
 /// 像 Friday 的网关那样连进来：主令牌、说自己能批准；返回读到的消息的通道和写的一头
 fn connect_as_approver(home: &Path) -> (std::net::TcpStream, std::sync::mpsc::Receiver<Value>) {
     use std::io::{BufRead, BufReader, Write};
-    let entry = std::fs::read_dir(home.join("instances"))
-        .unwrap()
-        .flatten()
-        .find_map(|entry| serde_json::from_slice::<Value>(&std::fs::read(entry.path()).ok()?).ok())
-        .expect("没有登记");
+    // 正写着的读不全，再看一眼
+    let find = || {
+        let entries = std::fs::read_dir(home.join("instances")).ok()?;
+        entries.flatten().find_map(|entry| serde_json::from_slice::<Value>(&std::fs::read(entry.path()).ok()?).ok())
+    };
+    assert!(wait_until(30, || find().is_some()), "没有登记");
+    let entry = find().unwrap();
     let mut stream = std::net::TcpStream::connect(entry["address"].as_str().unwrap()).unwrap();
     writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "method": "auth", "params": { "token": entry["token"] } })).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1901,10 +1907,14 @@ fn helpers_get_the_model_that_fits_the_work() {
                 && message["params"]["type"] == "done"
                 && message["params"]["data"]["answer"].as_str().is_some_and(|answer| answer.contains(text))
         };
-        // 派完停下的那一轮说后面还有，收回来的那一轮不说：事情到这才完
-        let more = |message: Value| message["params"]["data"]["more"].clone();
-        assert_eq!(more(desk.until("派完", |message| answer(message, "已在后台派出"))), true);
-        assert!(more(desk.until("收回来验收", |message| answer(message, "验收通过"))).is_null());
+        // 派完停下的那一轮说后面还有，收回来的那一轮不说：事情到这才完。机器慢时这一轮还没停就都交回来了，当场验收
+        let more = |message: &Value| message["params"]["data"]["more"].clone();
+        let mut over = desk.until("派完", |message| answer(message, "已在后台派出") || answer(message, "验收通过"));
+        if answer(&over, "已在后台派出") {
+            assert_eq!(more(&over), true);
+            over = desk.until("收回来验收", |message| answer(message, "验收通过"));
+        }
+        assert!(more(&over).is_null());
         desk.events.clear();
         let how =
             |request: &Value| format!("{} {}", request["model"].as_str().unwrap(), request["reasoning_effort"].as_str().unwrap_or("-"));

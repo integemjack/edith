@@ -54,6 +54,10 @@ struct Ask {
     done: bool,
     /// 那时候说的
     said: String,
+    /// 做它的那一轮收过尾了（finished）：这以后停下的，不会再有谁替它送回去
+    settled: bool,
+    /// 那一轮收尾之前用户停下了那边：收尾时送回去，不接着等
+    cut: bool,
     /// 发的那边被用户停下了：回来了只记下，不接着做
     quiet: bool,
     /// 正在送回去（送到了才拿掉：那边这时候做完一轮，知道还有话在路上）
@@ -124,6 +128,8 @@ fn send(context: &Context, to: &str, message: &str, prefs: Prefs) -> Result<Disp
         cause: context.cause.clone(),
         done: false,
         said: String::new(),
+        settled: false,
+        cut: false,
         quiet: false,
         leaving: false,
     };
@@ -191,37 +197,46 @@ pub fn asking(session: &str) -> bool {
 pub fn finished(session: &str, ask: u64, turn: &Value, more: bool) {
     let stopped = turn["stopped"] == true;
     let answer = turn["answer"].as_str().unwrap_or("").trim();
-    let ready = {
-        let mut asks = ASKS.lock().unwrap();
-        asks.iter_mut().filter(|one| one.n == ask).for_each(|one| one.done = true);
-        asks.iter_mut().filter(|one| one.to == session && one.done).for_each(|one| one.said = answer.into());
-        let waiting: HashSet<u64> = asks.iter().filter(|one| one.from == session).flat_map(|one| one.cause.clone()).collect();
-        leave(&mut asks, |one| one.to == session && one.done && (stopped || !more && !waiting.contains(&one.n)))
-    };
-    let (how, said) = match turn["error"].as_str() {
-        Some(error) => ("没做成", error),
-        None if stopped => ("被停下了，没做完", answer),
-        None => ("回话了", answer),
-    };
-    reply(session, ready, how, if said.is_empty() { "（没有回答）" } else { said });
+    let (over, cut) = settle(&mut ASKS.lock().unwrap(), session, ask, answer, stopped, more);
+    let said = turn["error"].as_str().unwrap_or(answer);
+    let how = |how| if turn["error"].is_string() { "没做成" } else { how };
+    let said = if said.is_empty() { "（没有回答）" } else { said };
+    reply(session, over, how("回话了"), said);
+    reply(session, cut, how("被停下了，没做完"), said);
+}
+
+/// 一轮收尾：这一轮答完了的、被停下了没答完的
+fn settle(asks: &mut [Ask], session: &str, ask: u64, answer: &str, stopped: bool, more: bool) -> (Vec<Ask>, Vec<Ask>) {
+    asks.iter_mut().filter(|one| one.n == ask).for_each(|one| one.done = true);
+    for one in asks.iter_mut().filter(|one| one.to == session && one.done) {
+        one.said = answer.into();
+        one.settled = true;
+    }
+    let waiting: HashSet<u64> = asks.iter().filter(|one| one.from == session).flat_map(|one| one.cause.clone()).collect();
+    let over = leave(asks, |one| one.to == session && one.done && !stopped && !more && !waiting.contains(&one.n));
+    (over, leave(asks, |one| one.to == session && one.done && (stopped || one.cut)))
 }
 
 /// 用户停下了这段会话：它发出去的回来了只记下；发给它、还没轮到的不做了。running：正在干的那一轮答的是哪句（它自己收尾）
 pub fn stopped(session: &str, running: u64) {
-    let dropped = {
-        let mut asks = ASKS.lock().unwrap();
-        let now = asks.iter().find(|ask| ask.n == running).map(|ask| ask.from.clone());
-        for ask in asks.iter_mut() {
-            ask.quiet |= ask.from == session;
-            ask.done |= ask.to == session && now.as_ref() == Some(&ask.from);
-        }
-        leave(&mut asks, |ask| ask.to == session && now.as_ref() != Some(&ask.from))
-    };
-    // 做过、在等派出去的：说过的带回去
-    let (waited, dropped): (Vec<Ask>, Vec<Ask>) = dropped.into_iter().partition(|ask| ask.done && !ask.said.is_empty());
+    let (waited, dropped) = cut_off(&mut ASKS.lock().unwrap(), session, running);
     let said = waited.first().map(|ask| ask.said.clone()).unwrap_or_default();
     reply(session, waited, "被停下了，没做完", &said);
     reply(session, dropped, "被停下了，没做", "（用户停下了它）");
+}
+
+/// 停下时就要送回去的：做过、在等派出去的（说过的带回去），还没轮到的。正在干的那一轮在答的留给它收尾——
+/// 它收过尾了（说了做完，还没来得及算停）就也在这里送
+fn cut_off(asks: &mut [Ask], session: &str, running: u64) -> (Vec<Ask>, Vec<Ask>) {
+    let now = asks.iter().find(|ask| ask.n == running && !ask.settled).map(|ask| ask.from.clone());
+    for ask in asks.iter_mut() {
+        ask.quiet |= ask.from == session;
+        if ask.to == session && now.as_ref() == Some(&ask.from) {
+            (ask.done, ask.cut) = (true, true);
+        }
+    }
+    let left = leave(asks, |ask| ask.to == session && now.as_ref() != Some(&ask.from));
+    left.into_iter().partition(|ask| ask.done && !ask.said.is_empty())
 }
 
 /// 排着的一句被用户拿掉了
@@ -523,6 +538,45 @@ mod tests {
         assert_eq!(pick(Some("auto"), Some("full")).as_deref(), Some("auto"));
         assert_eq!(pick(None, Some("full")), None);
         assert_eq!(pick(Some("auto"), None), None);
+    }
+
+    /// 刚说了做完、还在收尾的那一下停下：等它的那边也要知道
+    #[test]
+    fn stopping_while_it_wraps_up_still_answers() {
+        let ask = |n: u64| Ask {
+            n,
+            from: "甲".into(),
+            to: "乙".into(),
+            tools: Tools::All,
+            prefs: Prefs::default(),
+            hops: 1,
+            cause: Vec::new(),
+            done: false,
+            said: String::new(),
+            settled: false,
+            cut: false,
+            quiet: false,
+            leaving: false,
+        };
+        let count = |(one, other): (Vec<Ask>, Vec<Ask>)| (one.len(), other.len());
+        // 收完了尾、在等派出去的：停的时候送，说过的带着
+        let mut asks = [ask(7)];
+        assert_eq!(count(settle(&mut asks, "乙", 7, "开好了", false, true)), (0, 0));
+        assert_eq!(count(cut_off(&mut asks, "乙", 7)), (1, 0));
+        // 停在收尾前面：收尾时送
+        let mut asks = [ask(7)];
+        assert_eq!(count(cut_off(&mut asks, "乙", 7)), (0, 0));
+        assert_eq!(count(settle(&mut asks, "乙", 7, "开好了", false, true)), (0, 1));
+        // 本来就答完了的，停晚了也算答完；只送一次
+        let mut asks = [ask(7), ask(8)];
+        assert_eq!(count(cut_off(&mut asks, "乙", 7)), (0, 0));
+        assert_eq!(count(settle(&mut asks, "乙", 7, "数完了", false, false)), (2, 0));
+        assert_eq!(count(cut_off(&mut asks, "乙", 0)), (0, 0));
+        // 按了两下
+        let mut asks = [ask(7)];
+        cut_off(&mut asks, "乙", 7);
+        assert_eq!(count(cut_off(&mut asks, "乙", 7)), (0, 0));
+        assert_eq!(count(settle(&mut asks, "乙", 7, "", true, false)), (0, 1));
     }
 
     #[test]

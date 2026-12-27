@@ -1,7 +1,8 @@
 """测试用的能力（讲 EDITH 能力协议，只用标准库）：大脑起它，它连进大脑的套接字（EDITH_ACCESS，先报令牌）；
 - 回 initialize：一个动作 remember、一种感知 speech；订哪些事件看环境变量 CAP_RECEIVES（逗号分开，默认 done,turn.started）
 - 回 act：remember → 「记住了：<text>」（先等 CAP_ACT_DELAY 秒）
-- 握手后按 CAP_SCRIPT（JSON 数组：[{"delay": 秒, "send": 一条消息}]）按时发消息给 EDITH
+- 握手后按 CAP_SCRIPT（JSON 数组：[{"delay": 秒, "send": 一条消息}]）按时发消息给 EDITH；要排在什么后面的写上 "after"：
+  [收到过的请求名、事件、已经回了话的编号]，都有了才开始数 delay（机器慢时光靠隔几秒，先后会乱）
 - CAP_APPROVE=allow|always|deny：声明能批准（approves），大脑问 approve 时这样答（deny 带原因「先别动」）
 - CAP_RELAY=<名字>：握手后再开一条中转连接（auth 带 as），它收到的记进 CAP_LOG 时包在 {"relay": …} 里
 - CAP_MODEL_URL：报 models ["power://"]，model.endpoint 回这个地址、body 带 {"x_friday": {"test": 1}}
@@ -42,12 +43,15 @@ def log(message):
             f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
+# 收到过的：请求名、事件，回了话的编号
 replies = set()
 answered = threading.Condition()
 
 
 def script():
     for step in json.loads(os.environ.get("CAP_SCRIPT", "[]")):
+        with answered:
+            answered.wait_for(lambda: replies.issuperset(step.get("after", [])), timeout=20)
         time.sleep(step.get("delay", 0))
         message = step["send"]
         send(message)
@@ -81,10 +85,9 @@ for line in reader:
     message = json.loads(line)
     log(message)
     method = message.get("method")
-    if method is None:
-        with answered:
-            replies.add(message.get("id"))
-            answered.notify_all()
+    with answered:
+        replies.add(message["params"]["type"] if method == "event" else method or message.get("id"))
+        answered.notify_all()
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": message["id"], "result": {
             "protocolVersion": "1",

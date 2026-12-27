@@ -142,6 +142,8 @@ impl Listed {
 /// 一段会话这会儿在干什么（闲着的是空的）
 fn live(id: &str) -> Map<String, Value> {
     let mut live = Map::new();
+    // 先看排着的再看在干的：轮到的那句从排着的里拿出来就在干了，倒过来看会两头都没有
+    let words = mind::waiting_words(id);
     // 在干的那一轮：哪一轮、交来的原话（后连上来的客户端据此接着显示）
     if let Some((turn, text)) = mind::current(id) {
         live.insert("turn".into(), json!({ "id": turn, "text": text }));
@@ -155,7 +157,7 @@ fn live(id: &str) -> Map<String, Value> {
     if mind::awaits(id) {
         live.insert("more".into(), json!(true));
     }
-    for (key, words) in ["adding", "queue"].into_iter().zip(mind::waiting_words(id)) {
+    for (key, words) in ["adding", "queue"].into_iter().zip(words) {
         if !words.is_empty() {
             live.insert(key.into(), json!(words));
         }

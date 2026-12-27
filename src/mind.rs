@@ -172,6 +172,16 @@ impl State {
         let notes = self.notes.iter().map(|note| json!({ "role": "user", "content": note }));
         crate::ledger::waiting(session, notes.chain(self.interjections.iter().map(one)).chain(self.queue.iter().map(one)).collect());
     }
+
+    /// 轮到这一段了；回叫停它用的
+    fn begin(&mut self, input: &Input) -> Arc<AtomicBool> {
+        self.over = false;
+        self.turn = input.turn.clone();
+        self.text = input.text.clone();
+        self.tools = input.origin.tools.clone();
+        self.ask = input.origin.between.ask;
+        self.cancel.clone()
+    }
 }
 
 /// 收到的话怎么处理了
@@ -565,17 +575,8 @@ pub fn submit(
 /// 一个会话的活：一轮接一轮，直到没有排着的
 fn work(session_id: String, first: Input) {
     let mut input = first;
+    let mut cancel = SESSIONS.lock().unwrap().entry(session_id.clone()).or_default().begin(&input);
     loop {
-        let cancel = {
-            let mut sessions = SESSIONS.lock().unwrap();
-            let state = sessions.entry(session_id.clone()).or_default();
-            state.over = false;
-            state.turn = input.turn.clone();
-            state.text = input.text.clone();
-            state.tools = input.origin.tools.clone();
-            state.ask = input.origin.between.ask;
-            state.cancel.clone()
-        };
         let turn = input.turn.clone();
         emit(&session_id, &turn, "turn.started", json!({ "text": input.text, "origin": input.origin.to_json() }));
         let mut done = crate::home::guarded(|| run_turn(&session_id, &input, &cancel))
@@ -592,7 +593,7 @@ fn work(session_id: String, first: Input) {
         }
         emit(&session_id, &turn, "done", done.clone());
         crate::between::finished(&session_id, input.origin.between.ask, &done, more);
-        // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的
+        // 下一轮：没塞进去的补充（这一轮直接答完了）先，再是排着的。取出来就算在干它了（begin），中间不能像是闲着
         let mut sessions = SESSIONS.lock().unwrap();
         let state = sessions.entry(session_id.clone()).or_default();
         state.cancel = Arc::new(AtomicBool::new(false));
@@ -603,6 +604,7 @@ fn work(session_id: String, first: Input) {
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input::new(text, origin, new_turn_id(), true);
             state.keep(&session_id);
+            cancel = state.begin(&input);
             continue;
         }
         match state.queue.pop_front() {
@@ -634,6 +636,7 @@ fn work(session_id: String, first: Input) {
         // 排着时用户改选了模型、思考、工作方式：照现在选着的（同 Friday）
         input.origin = input.origin.now(&session_id);
         state.keep(&session_id);
+        cancel = state.begin(&input);
     }
 }
 
@@ -1052,8 +1055,11 @@ pub fn ask(
         match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
             Ok((done_turn, value)) if done_turn == wanted => break value,
             Ok(_) => {}
+            // 不在干了：也可能是正看着的这一下做完的（先说做完再换下一轮，那句已经到了）
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !pending(&wanted) => {
-                break json!({ "answer": "", "stopped": true, "error": "这一轮没有干（会话被停下了）" });
+                let late = receiver.try_iter().find(|(done_turn, _)| *done_turn == wanted);
+                break late
+                    .map_or_else(|| json!({ "answer": "", "stopped": true, "error": "这一轮没有干（会话被停下了）" }), |(_, value)| value);
             }
             Err(_) => {}
         }
