@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -17,9 +17,6 @@ pub const NAME: &str = "ask_user";
 /// 一次最多几题、每题几个选项
 const MAX_QUESTIONS: usize = 3;
 const OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
-
-/// 最多等多久（人走开了，回来还能答）
-pub const WAIT: Duration = Duration::from_secs(24 * 3600);
 
 /// 正在问着的（会话、哪次调用）→ 别处替用户答的（questions.answer：在助手页、聊天工具里答的）
 static ANSWERED: LazyLock<Mutex<HashMap<Key, Option<Value>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -221,10 +218,9 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     done(true, text)
 }
 
-/// 等到有人答：怎么答的（一句话）、交给模型的
+/// 等到有人答（不限时，人走开多久回来都还能答）：怎么答的（一句话）、交给模型的
 fn wait(request: &Value, questions: &[Question], context: &Context, cancel: &AtomicBool) -> (String, String) {
-    let deadline = Instant::now() + WAIT;
-    while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while !cancel.load(Ordering::Relaxed) {
         // 没点选项，在别的界面里另外说了话：先看那句（它马上塞进这一轮）
         if crate::mind::has_more(&context.session) {
             return ("另外说了话".into(), "用户没答题，另外说了话（就在后面）。按那句理解，没说到的自己定。".into());

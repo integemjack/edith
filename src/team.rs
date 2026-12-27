@@ -662,16 +662,20 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
     let expired = Arc::new(AtomicBool::new(false));
     {
         let (cancel, finished, agent, expired) = (cancel.clone(), finished.clone(), agent.clone(), expired.clone());
-        let started = Instant::now();
         let deadline = agent.deadline.map(Duration::from_secs);
         std::thread::spawn(move || {
             let mut warned = false;
+            // 干了多久：等人批准的不算
+            let (mut elapsed, mut seen) = (Duration::ZERO, Instant::now());
             while !finished.load(Ordering::Relaxed) {
                 if parent_cancel.as_ref().is_some_and(|parent| parent.load(Ordering::Relaxed)) {
                     cancel.store(true, Ordering::Relaxed);
                 }
                 if let Some(deadline) = deadline {
-                    let elapsed = started.elapsed();
+                    let since = std::mem::replace(&mut seen, Instant::now()).elapsed();
+                    if !crate::approval::asking(&agent.id) {
+                        elapsed += since;
+                    }
                     if elapsed >= deadline && !warned {
                         agent.inbox.lock().unwrap().push(Inbox::new(text("edith.sub.deadline", &[]), ""));
                         warned = true;

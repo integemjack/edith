@@ -1976,14 +1976,15 @@ pub fn can_fill(name: &str) -> bool {
     native().iter().any(|capability| capability.name == name && capability.fills && capability.full())
 }
 
+const FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// 同一件事问几个连着的（几个客户端都显示），谁先答算谁的；其余的不再等、收一条 `<method>.cancel`（界面收掉）。
 /// can：谁能答；等着的时候才连上来的也问（藏着没退的客户端也算连着，换一台打开的照样要能答）。
-/// elsewhere：别处先有了结果。没人能答、问着的都断了、停下了返回 None
+/// 不限时：问的是人，走开多久回来都还能答。elsewhere：别处先有了结果。没人能答、问着的都断了、停下了返回 None
 fn first_answer<T>(
     can: impl Fn(&Capability) -> bool,
     method: &'static str,
     request: &Value,
-    timeout: Duration,
     cancel: &AtomicBool,
     elsewhere: impl Fn() -> Option<T>,
     parse: impl Fn(&str, Result<Value, String>) -> T,
@@ -2007,7 +2008,7 @@ fn first_answer<T>(
             waiting += 1;
             let (request, sender, settled) = (request.clone(), sender.clone(), settled.clone());
             std::thread::spawn(move || {
-                let reply = capability.request(method, request, timeout, Some(&settled));
+                let reply = capability.request(method, request, FOREVER, Some(&settled));
                 let _ = sender.send((capability.name.clone(), reply));
             });
         }
@@ -2051,7 +2052,7 @@ pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> 
     let can = |capability: &Capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who);
     // 别处替用户答了（approvals.resolve）：算它的
     let elsewhere = || crate::approval::take_answer(request);
-    first_answer(can, "approve", request, Duration::from_secs(600), cancel, elsewhere, |name, reply| match reply {
+    first_answer(can, "approve", request, cancel, elsewhere, |name, reply| match reply {
         Ok(result) => Decision::parse(&result),
         Err(error) => Decision::Deny(format!("「{name}」没答上：{error}")),
     })
@@ -2062,7 +2063,7 @@ pub fn ask_question(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let can = |capability: &Capability| capability.asks && capability.full();
     let session = request["session"].as_str().unwrap_or("");
     let elsewhere = || crate::question::take_answer(request).map(Some).or_else(|| mind::has_more(session).then_some(None));
-    first_answer(can, "question", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
+    first_answer(can, "question", request, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 
 /// 请用户填一个密钥（secret 请求）：回 `{value}`，不给的空着
@@ -2071,7 +2072,7 @@ pub fn ask_secret(request: &Value, cancel: &AtomicBool) -> Option<Value> {
     let (session, name) = (request["session"].as_str().unwrap_or(""), request["name"].as_str().unwrap_or(""));
     // 另外说了话，或者别处已经给了这个密钥（别的会话也在要、设置里加的）：不等了
     let elsewhere = || (mind::has_more(session) || crate::secrets::has(name)).then_some(None);
-    first_answer(can, "secret", request, crate::question::WAIT, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
+    first_answer(can, "secret", request, cancel, elsewhere, |_, reply| Some(reply.unwrap_or_default())).flatten()
 }
 
 /// 这个工具名是能力的只读动作

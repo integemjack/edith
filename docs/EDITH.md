@@ -67,7 +67,7 @@ worktree 里的会话记在仓库名下，回到仓库 `-c`、`edith sessions` �
 - **审批**（`src/approval.rs`）：写文件、改文件、跑命令、没说自己只读的能力动作和 MCP 工具；读工作目录外的、敏感的
   （`~/.ssh`、`.env`、密钥、`~/.edith`）；打开新网站（网址本身就能带数据出去）；访问本机 / 内网（防 SSRF，每一跳都看）——都先问。
   终端里打 `y` 这次行、`a` 这个会话里同类的都行、`n 原因` 不行；能力交来的那一轮问声明了 `approves` 的全权能力
-  （[协议 §6.5](CAPABILITY-PROTOCOL.md#65-approve请求)），`edith attach` 接上来的终端也能批。没人能批的就不做（`edith run` 一直开着的大脑等能批准的连上来，最多 10 分钟）。
+  （[协议 §6.5](CAPABILITY-PROTOCOL.md#65-approve请求)），`edith attach` 接上来的终端也能批。没人能批的就不做（`edith run` 一直开着的大脑等能批准的连上来，不限时；命令行里跑的最多 10 分钟）。
   `--auto`（或 `EDITH_PERMISSION_MODE=auto`）不问；`~/.edith/config.json`：
   `{"permissions": {"mode": "ask"|"auto", "allow": ["run_shell(git status*)", "fetch_url(github.com)"], "deny": ["run_shell(rm *)"], "additionalDirectories": ["~/notes"]}}`，
   deny 什么时候都挡。只认全局的 config.json：项目里的配置不能替你放开权限。

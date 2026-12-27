@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use friday_core::secret_guard::{is_valid_name, reference};
 use friday_core::secret_store::Vault;
@@ -161,11 +161,10 @@ fn usage(name: &str) -> String {
     format!("命令、写文件、MCP 配置里写 {}，执行时会换成真的值；你看不到明文，也不要让用户在对话里贴出来。", reference(name))
 }
 
-/// 等到有人填、不给，或者另外说了话
+/// 等到有人填、不给，或者另外说了话（不限时）
 fn wait(name: &str, request: &Value, context: &Context, cancel: &AtomicBool, had: impl Fn() -> Outcome) -> Outcome {
     let done = |ok: bool, text: String| Outcome { ok, text };
-    let deadline = Instant::now() + crate::question::WAIT;
-    while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while !cancel.load(Ordering::Relaxed) {
         if crate::mind::has_more(&context.session) {
             return done(true, "用户没填密钥，另外说了话（就在后面）。按那句理解。".into());
         }

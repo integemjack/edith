@@ -190,6 +190,8 @@ class Handler(BaseHTTPRequestHandler):
             if "子任务：再往下派" in last_user and not tools_since:
                 # 还往下派两个，等它们做完
                 events.append(call("delegate_task", {"tasks": [{"task": "孙任务甲", "name": "孙甲"}, {"task": "孙任务乙", "name": "孙乙"}]}))
+            elif "子任务：写一个文件" in last_user and not tools_since:
+                events.append(call("write_file", {"path": "sub.txt", "content": "x"}))
             elif "派活测试，慢一点" in first_user and "sleep" not in everything:
                 # 先干一会儿，好在这时候给它补一句
                 events.append(call("run_shell", {"command": "sleep 2"}))
@@ -223,7 +225,10 @@ class Handler(BaseHTTPRequestHandler):
             elif "交回" in last_user:
                 events.append(say("验收通过"))
             else:
-                events.append(call("delegate_task", {"tasks": json.loads(last_user[last_user.index("["):last_user.rindex("]") + 1])}))
+                tasks = json.loads(last_user[last_user.index("["):last_user.rindex("]") + 1])
+                # 时限是整个调用的，不在单个任务里
+                limit = [task.pop("deadline_seconds") for task in tasks if "deadline_seconds" in task]
+                events.append(call("delegate_task", {"tasks": tasks, **({"deadline_seconds": limit[0]} if limit else {})}))
         elif "派活测试" in first_user or "打回测试" in first_user:
             ids = re.findall(r"运行记录 id：(\w+)", last_user)
             if "交回结果" in last_user and "打回测试" in first_user and "已打回" not in everything:

@@ -655,8 +655,10 @@ fn waits_for_an_approver_to_connect() {
     // 交话的能力自己不能批；一直开着的大脑没人能批时等，不马上不做
     let write = r#"调用工具 write_file 参数 {"path":"z.txt","content":"z"}"#;
     configure_cap(&home, json!([{ "delay": 0.3, "send": sense(write, "queue") }]), "done");
+    // 没人能批时命令行里跑的只等 1 秒；别处交来的不限时
     let _edith = command(&home, model.port, &work, &["run", "-C", work.to_str().unwrap()])
         .env_remove("EDITH_PERMISSION_MODE")
+        .env("EDITH_APPROVER_PATIENCE", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -665,6 +667,13 @@ fn waits_for_an_approver_to_connect() {
     assert!(wait_until(30, || std::fs::read_dir(home.join("instances")).is_ok_and(|mut dir| dir.next().is_some())), "大脑没登记");
     std::thread::sleep(Duration::from_secs(3));
     assert!(!work.join("z.txt").exists(), "没批准就写了");
+    let script = command(&home, model.port, &work, &["attach", &write.replace('z', "s")])
+        .env_remove("EDITH_PERMISSION_MODE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = text(&script);
+    assert!(said.contains("等能批准的界面连上来") && said.contains("没人能批") && !work.join("s.txt").exists(), "{said}");
     // 能批准的连上来：问它；会话列表报着在干的那一轮
     let (mut stream, messages) = connect_as_approver(&home);
     let approve = messages.recv_timeout(Duration::from_secs(10)).expect("连上来没问它批准");
@@ -676,6 +685,31 @@ fn waits_for_an_approver_to_connect() {
     assert_eq!(working["turn"]["text"], write, "{working}");
     writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": approve["id"], "result": { "decision": "allow" } })).unwrap();
     assert!(wait_until(30, || work.join("z.txt").exists()), "批准了没写");
+}
+
+/// 子智能体的时限只算它干活的工夫：等人批准时不走
+#[test]
+fn a_helpers_deadline_stops_while_someone_decides() {
+    use std::io::Write;
+    let (work, home) = scratch("deadline-waits");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let tasks = json!([{ "task": "子任务：写一个文件", "name": "写的", "deadline_seconds": 4 }]);
+    configure_cap(&home, json!([{ "delay": 0.3, "send": sense(&format!("按活派活 {tasks}"), "queue") }]), "done");
+    let _edith = command(&home, model.port, &work, &["run", "-C", work.to_str().unwrap()])
+        .env_remove("EDITH_PERMISSION_MODE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(Running)
+        .unwrap();
+    let (mut stream, messages) = connect_as_approver(&home);
+    let approve = messages.recv_timeout(Duration::from_secs(30)).expect("没问批准");
+    assert!(approve["params"]["agent"].is_string(), "{approve}");
+    std::thread::sleep(Duration::from_secs(5));
+    writeln!(stream, "{}", json!({ "jsonrpc": "2.0", "id": approve["id"], "result": { "decision": "allow" } })).unwrap();
+    let requests = || std::fs::read_to_string(home.join("requests.jsonl")).unwrap_or_default();
+    assert!(wait_until(30, || requests().contains("结论：子任务做完了")), "没做完：{}", requests());
+    assert!(work.join("sub.txt").exists() && !requests().contains("时间到了：先停下手上的"), "{}", requests());
 }
 
 #[test]

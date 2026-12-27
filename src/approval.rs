@@ -29,8 +29,12 @@ use crate::brain::Context;
 use crate::home;
 use crate::permissions::Tools;
 
-/// 等批准最多多久
-const WAIT: Duration = Duration::from_secs(600);
+/// 命令行接上来跑的（edith attach "…"，多半是脚本在等它退出）：没有能批准的界面连着时最多等多久。别的不限时，人走开多久回来都还能点（同 Friday）。
+/// EDITH_APPROVER_PATIENCE（秒）只给测试用
+static ALONE: LazyLock<Duration> = LazyLock::new(|| {
+    let seconds = std::env::var("EDITH_APPROVER_PATIENCE").ok().and_then(|seconds| seconds.parse().ok());
+    Duration::from_secs(seconds.unwrap_or(600))
+});
 
 /// 2026-11-25 正在等批准的（键 waiting_key）→ 别处替用户答的决定（approvals.resolve：Friday 助手按设置自己批、用户在聊天工具里点了批准）。
 /// 等着的那件（ask）和问审批人的循环（capabilities::ask_approval）都看它，谁先到算谁的；问着的 Friday 客户端照样收 approve.cancel
@@ -56,11 +60,16 @@ pub fn resolve(session: &str, call: &str, agent: &str, decision: Decision) -> bo
     }
 }
 
+/// 这个子智能体正等着人批准（它的时限这会儿不走）
+pub fn asking(agent: &str) -> bool {
+    ANSWERED.lock().unwrap().keys().any(|key| key.rsplit('/').next() == Some(agent))
+}
+
 /// 这件有没有被别处答了（拿走）
 pub fn take_answer(request: &Value) -> Option<Decision> {
     ANSWERED.lock().unwrap().get_mut(&request_key(request)).and_then(Option::take)
 }
-/// 一直开着的大脑（edith run）：没人能批时不马上不做，等能批准的连上来（Friday 客户端断了又连上、换一台设备打开），最多 WAIT
+/// 一直开着的大脑（edith run）：没人能批时不马上不做，等能批准的连上来（Friday 客户端断了又连上、换一台设备打开）
 static WAIT_FOR_APPROVER: AtomicBool = AtomicBool::new(false);
 
 pub fn wait_for_approver() {
@@ -498,6 +507,8 @@ pub fn check(
         "call": call,
         // 子 Agent 要做的：是哪一个（它的运行记录里的那张卡片）
         "agent": context.me.as_ref().map(|me| me.id.clone()),
+        // 藏起来的会话是谁的（助手自己的是 #assistant）：只列普通会话的界面不用摆出来，由它的主人去问
+        "owner": crate::sessions::owner_of(&context.session),
     });
     // 等批准的这件事推给看事件的能力（Friday 助手的状态板标「等确认」）；答了、没人答再推一条结束
     let approval = |waiting: bool, approved: Option<bool>| {
@@ -529,7 +540,7 @@ pub fn check(
     }
 }
 
-/// 问谁（见 ask_once）；一直开着的大脑没人能批时等一个连上来（问着的断了也接着等），等到 WAIT 或这一轮被停下
+/// 问谁（见 ask_once）；一直开着的大脑没人能批时等一个连上来（问着的断了也接着等），等到这一轮被停下；命令行里跑的只等 ALONE
 fn ask(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
     // 等着时别处能替用户答（approvals.resolve）；客人的不行（客人不能替自己放开审批）
     let key = request_key(request);
@@ -542,22 +553,28 @@ fn ask(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Optio
 }
 
 fn ask_waiting(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
-    let deadline = Instant::now() + WAIT;
+    let from_terminal = origin.starts_with("terminal");
+    let mut alone = Instant::now();
     let mut told = false;
     loop {
         if let Some(decision) = take_answer(request) {
             return Some(decision);
         }
+        let asked = Instant::now();
         if let Some(decision) = ask_once(request, origin, guest, cancel) {
             return Some(decision);
         }
         if let Some(decision) = take_answer(request) {
             return Some(decision);
         }
-        if !WAIT_FOR_APPROVER.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        // 刚才有人能批、断了：从这会儿算起
+        if asked.elapsed().as_secs() > 0 {
+            alone = Instant::now();
+        }
+        if !WAIT_FOR_APPROVER.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) || from_terminal && alone.elapsed() >= *ALONE {
             return None;
         }
-        if !told {
+        if from_terminal && !told {
             told = true;
             let (session, turn) = (request["session"].as_str().unwrap_or(""), request["turn"].as_str().unwrap_or(""));
             let summary = request["summary"].as_str().unwrap_or("");
@@ -565,7 +582,7 @@ fn ask_waiting(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) 
                 session,
                 turn,
                 "notice",
-                json!({ "text": format!("要批准（{summary}），等能批准的连上来（最多 {} 分钟）", WAIT.as_secs() / 60) }),
+                json!({ "text": format!("要批准（{summary}），等能批准的界面连上来（最多 {} 分钟）", ALONE.as_secs() / 60) }),
             );
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -630,14 +647,13 @@ fn terminal(request: &Value, cancel: &AtomicBool) -> Option<Decision> {
     eprint!("\n{}", prompt_text(request["summary"].as_str().unwrap_or("")));
     let _ = std::io::stderr().flush();
     let asked = Instant::now();
-    let deadline = asked + WAIT;
     loop {
         match receiver.recv_timeout(crate::capabilities::glance(asked)) {
             Ok(decision) => return Some(decision),
             Err(RecvTimeoutError::Disconnected) => return Some(Decision::Deny(String::new())),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if cancel.load(Ordering::Relaxed) {
             PENDING.lock().unwrap().take();
             eprintln!();
             return Some(Decision::Deny("没等到回答".into()));
