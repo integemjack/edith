@@ -109,6 +109,7 @@ fn read(session: &str) -> Option<(Value, File)> {
 pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
     let (kept, file) = read(session)?;
     let lost = crate::team::lost(session, &ids(&kept));
+    crate::team::forget(session);
     let mut messages: Vec<Value> = lost.map(|note| json!({ "role": "user", "content": note })).into_iter().collect();
     messages.extend(kept["next"].as_array().into_iter().flatten().cloned());
     Some((messages, file))

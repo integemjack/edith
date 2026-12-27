@@ -151,7 +151,7 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     // 在等用户填、不等了：告诉看状态的能力（助手推一句「在问你」；值只能在能填的界面里填，不从聊天工具里收）
     let tell = |data: Value| crate::mind::emit(&context.session, &context.turn, "question", data);
     tell(json!({ "call": call, "waiting": true, "secret": name, "reason": text("reason") }));
-    let held = context.hold();
+    let held = context.hold(Value::Null);
     let outcome = wait(&name, &request, context, cancel, had);
     drop(held);
     tell(json!({ "call": call, "waiting": false }));

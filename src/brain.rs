@@ -91,7 +91,7 @@ pub struct Context {
     pub prior_calls: Option<std::sync::Arc<Vec<Value>>>,
     /// v2.86 这一轮前面几段（交付检查追的、钩子让接着做的）已经接上、还没存档的消息（read_history 看这一轮用）
     pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
-    /// 边做边记的那份（draft.rs；子智能体的归运行记录管，None）
+    /// 边做边记的那份（draft.rs；主智能体派的子智能体也有一份，它们再往下派的没有）
     pub draft: Option<std::sync::Arc<crate::draft::Draft>>,
     /// 用户这一轮打的命令（allowed-tools）放开的调用：不用批准（子智能体不带）
     pub grants: Vec<crate::commands::Grant>,
@@ -107,11 +107,19 @@ impl Context {
     }
 
     /// 停下来等用户（批准、回答、密钥、额度）了：这一刻记进草稿，大脑没了也接得着（draft.rs）。还给的丢掉时是等到了。
-    /// 派出去的子智能体不记
-    pub fn hold(&self) -> Option<Hold> {
-        let draft = self.draft.clone()?;
-        draft.pause(&crate::mind::standing(&self.session)?);
-        Some(Hold(draft))
+    /// what：在等哪一件（事件的样子）；主智能体在等什么界面上看得到（mind::standing），不看它
+    pub fn hold(&self, what: Value) -> Option<Hold> {
+        let standing = match &self.me {
+            None => crate::mind::standing(&self.session)?,
+            Some(me) => {
+                crate::team::asks_for(&me.id, what.clone());
+                json!({ "n": 0, "events": [], "waiting": if what.is_null() { json!([]) } else { json!([what]) } })
+            }
+        };
+        if let Some(draft) = &self.draft {
+            draft.pause(&standing);
+        }
+        Some(Hold(self.draft.clone(), self.me.as_ref().map(|me| me.id.clone())))
     }
 
     /// 用户给这段会话另外加的目录（派出去的子智能体也算在里面）
@@ -121,11 +129,16 @@ impl Context {
 }
 
 /// 停着等（Context::hold）
-pub struct Hold(std::sync::Arc<crate::draft::Draft>);
+pub struct Hold(Option<std::sync::Arc<crate::draft::Draft>>, Option<String>);
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.go_on();
+        if let Some(draft) = &self.0 {
+            draft.go_on();
+        }
+        if let Some(agent) = &self.1 {
+            crate::team::asks_for(agent, Value::Null);
+        }
     }
 }
 
@@ -1103,7 +1116,7 @@ fn out_of_quota(
         resume_at: planned.resume_at.to_rfc3339(),
     });
     // Claude Code 的不记：它自己的智能体做到哪了接不回来
-    let _held = (!is_agent_power(model)).then(|| context.hold());
+    let _held = (!is_agent_power(model)).then(|| context.hold(Value::Null));
     let mut seconds = (planned.resume_at - now).num_milliseconds().max(0) as f64 / 1000.0;
     // 测试用：最多等这么多秒（真用时没有这个变量）
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {

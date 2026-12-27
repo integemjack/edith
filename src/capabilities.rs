@@ -151,10 +151,11 @@ fn live(id: &str) -> Map<String, Value> {
         live.insert("turn".into(), json!({ "id": turn, "text": text }));
         live.insert("waiting".into(), json!(mind::waiting(id)));
     }
-    // 派出去、还没交回的有几件：它自己停下了也写着
+    // 派出去、还没交回的有几件：它自己停下了也写着；它们停着等用户的
     let out = crate::team::out(id);
     if out > 0 {
         live.insert("team".into(), json!(out));
+        live.insert("asking".into(), json!(crate::team::asking(id)));
     }
     if mind::awaits(id) {
         live.insert("more".into(), json!(true));

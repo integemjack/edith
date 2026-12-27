@@ -186,11 +186,21 @@ class Handler(BaseHTTPRequestHandler):
             return chunk({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_" + name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]}, "tool_calls")
         def say(text):
             return chunk({"role": "assistant", "content": text}, "stop")
+        # 派给子智能体的后面附着用户的原话：只看叫它做的那段
+        told = last_user.split("## 主任务的背景")[0]
+        def together(text):
+            # 「一起做 [{name, arguments}, …]」：一次调几个
+            todo = json.JSONDecoder().raw_decode(told[told.index("一起做 [") + 4:])[0]
+            return chunk({"role": "assistant", "content": text, "tool_calls": [
+                {"index": i, "id": f"both_{i}", "type": "function", "function": {"name": one["name"], "arguments": json.dumps(one["arguments"], ensure_ascii=False)}}
+                for i, one in enumerate(todo)]}, "tool_calls")
         if "你是 EDITH 派出的临时子 Agent" in system:
             # 子智能体：打回的改好；工作流的第二步把前一步的结果带上；别的照格式交回
             if "子任务：再往下派" in last_user and not tools_since:
                 # 还往下派两个，等它们做完
                 events.append(call("delegate_task", {"tasks": [{"task": "孙任务甲", "name": "孙甲"}, {"task": "孙任务乙", "name": "孙乙"}]}))
+            elif "一起做 [" in told and not tools_since:
+                events.append(together("照着做。"))
             elif "子任务：写一个文件" in last_user and not tools_since:
                 events.append(call("write_file", {"path": "sub.txt", "content": "x"}))
             elif "派活测试，慢一点" in first_user and "sleep" not in everything:
@@ -199,14 +209,14 @@ class Handler(BaseHTTPRequestHandler):
             elif "工作流测试，慢一点" in first_user and "sleep" not in everything:
                 events.append(call("run_shell", {"command": "sleep 2"}))
             elif "派活测试，慢一点" in first_user:
-                told = "看到补的话了" if "顺便看看乙" in everything else "没人补话"
-                events.append(say(f"结论：{told}\n依据：无\n改动：无\n未完成与风险：无"))
+                heard = "看到补的话了" if "顺便看看乙" in everything else "没人补话"
+                events.append(say(f"结论：{heard}\n依据：无\n改动：无\n未完成与风险：无"))
             elif "上级验收没通过" in last_user:
                 events.append(say("结论：按意见改好了\n依据：无\n改动：无\n未完成与风险：无"))
-            elif "第二步" in last_user:
+            elif "第二步" in told:
                 upstream = "拿到了前一步的结果" if "前面步骤交来的结果" in last_user and "第一步做完" in last_user else "没拿到前一步的结果"
                 events.append(say(f"结论：第二步做完，{upstream}\n依据：无\n改动：无\n未完成与风险：无"))
-            elif "第一步" in last_user:
+            elif "第一步" in told:
                 events.append(say("结论：第一步做完\n依据：无\n改动：无\n未完成与风险：无"))
             else:
                 events.append(say("结论：子任务做完了\n依据：无\n改动：无\n未完成与风险：无"))
@@ -219,6 +229,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 kind = "nobody" if "叫不存在的" in first_user else "reviewer"
                 events.append(call("delegate_task", {"task": "子任务：审一下改动", "subagent_type": kind}))
+        elif "按步做 [" in last_user or "按步做 [" in first_user and ("等你验收" in last_user or tools_since):
+            # 「按步做 [{id, task, check, after}]」：照后面的 JSON 起工作流
+            if tools_since:
+                events.append(say("工作流已经在后台跑了"))
+            elif "等你验收" in last_user:
+                events.append(say("验收通过"))
+            else:
+                events.append(call("run_workflow", {"goal": "几步做完", "steps": json.loads(last_user[last_user.index("["):last_user.rindex("]") + 1])}))
         elif "按活派活" in last_user or "按活派活" in first_user and ("交回" in last_user or tools_since):
             # 「按活派活 [{…}]」：照后面的 JSON 派
             if tools_since:
@@ -304,15 +322,9 @@ class Handler(BaseHTTPRequestHandler):
             events.append(say(""))
         elif "老调一个" in last_user:
             events.append(call("read_file", {"path": "没有.txt"}))
-        elif "一起做 [" in last_user:
-            # 「一起做 [{name, arguments}, …]」：一次调几个，都做完了把结果连起来答出来
-            if tools_since:
-                events.append(say("都做完了：" + "｜".join(m["content"] for m in tools_since)))
-            else:
-                todo = json.JSONDecoder().raw_decode(last_user[last_user.index("一起做 [") + 4:])[0]
-                events.append(chunk({"role": "assistant", "content": "先做第一个，再做第二个。", "tool_calls": [
-                    {"index": i, "id": f"both_{i}", "type": "function", "function": {"name": one["name"], "arguments": json.dumps(one["arguments"], ensure_ascii=False)}}
-                    for i, one in enumerate(todo)]}, "tool_calls"))
+        elif "一起做 [" in last_user and not called:
+            # 一次调几个，都做完了把结果连起来答出来
+            events.append(say("都做完了：" + "｜".join(m["content"] for m in tools_since)) if tools_since else together("先做第一个，再做第二个。"))
         elif called and not tools_since:
             # 「调用工具 X」：调 X（没参数），再把结果原样答出来；「想一会儿」先想 3 秒
             time.sleep(3 if "想一会儿" in last_user else 0)

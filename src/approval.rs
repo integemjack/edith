@@ -60,10 +60,10 @@ pub fn resolve(session: &str, call: &str, agent: &str, decision: Decision) -> bo
     }
 }
 
-/// 大脑刚起来，停在这件上的一轮马上接着问（on）：还没问出来就答了的先收着。没问出来就结束了的划掉
-pub fn expect(session: &str, call: &str, on: bool) {
+/// 大脑刚起来，停在这件上的一轮（agent：派出去的子智能体）马上接着问（on）：还没问出来就答了的先收着。没问出来就结束了的划掉
+pub fn expect(session: &str, call: &str, agent: &str, on: bool) {
     let mut answered = ANSWERED.lock().unwrap();
-    let key = waiting_key(session, call, "");
+    let key = waiting_key(session, call, agent);
     if on {
         answered.entry(key).or_insert(None);
     } else {
@@ -91,6 +91,11 @@ static WAIT_FOR_APPROVER: AtomicBool = AtomicBool::new(false);
 
 pub fn wait_for_approver() {
     WAIT_FOR_APPROVER.store(true, Ordering::Relaxed);
+}
+
+/// 这儿交来的活，大脑没了再起来还接着等吗：终端里打的那个人跟着大脑一起走了
+pub fn lasts(origin: &str) -> bool {
+    WAIT_FOR_APPROVER.load(Ordering::Relaxed) && !origin.starts_with("terminal")
 }
 
 /// 怎么答的
@@ -531,17 +536,18 @@ pub fn check(
         "owner": crate::sessions::owner_of(&context.session),
     });
     // 等批准的这件事推给看事件的能力（Friday 助手的状态板标「等确认」）；答了、没人答再推一条结束
-    let approval = |key: &str, value: Value| {
+    let about = |key: &str, value: Value| {
         let mut data = json!({ "call": call, "tool": need.tool, "summary": need.summary, "agent": request["agent"], "waiting": false });
         data[key] = value;
-        crate::mind::emit(&context.session, &context.turn, "approval", data);
+        data
     };
+    let approval = |key: &str, value: Value| crate::mind::emit(&context.session, &context.turn, "approval", about(key, value));
     // 他说的话还没看到：先看那句，不拿可能已经过时的事去问
     if !guest && spoke(&request) {
         return Err(instead(&need.summary));
     }
     approval("waiting", json!(true));
-    let held = context.hold();
+    let held = context.hold(json!({ "type": "approval", "data": about("waiting", json!(true)) }));
     let asked = ask(&request, &context.origin, guest, cancel).or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
     drop(held);
     match &asked {

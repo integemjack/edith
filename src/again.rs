@@ -2,6 +2,7 @@
 //! - 停在那儿等人的一轮（批准、回答、密钥、额度；draft.rs 的 paused）：手上没有做到一半的事，同一轮接着等，界面上还是那张卡片；
 //! - 收下了还没轮到的话（ledger.rs）：照旧排着。排着它时在做的那一轮断在半路的，断了的收进历史，马上轮到排着的，
 //!   告诉模型先把断了的那件接着做完——本来就是做完那件再做它；隔了 [`FRESH`] 的不自己做，和以前一样只记进历史；
+//! - 派出去的子智能体停在那儿等人的，也接着等（team.rs 的 revive.rs）；
 //! - 别的会话交来、还欠着回话的（between.rs）跟着接回来，回话照样送得回去。
 //!
 //! 做到一半断了的不自己接：不知道那一步做没做，由用户点「接着做」。助手自己的、客人的会话有它们的主人管，不接。
@@ -94,6 +95,8 @@ struct Left {
     paused: Option<Again>,
     input: Option<Input>,
     ledger: Option<Held>,
+    /// 派出去的，停在那儿等人的
+    team: Vec<crate::team::Group>,
     /// 排着的，和 ledger 里的一条对一条（接不回来的是 None，照样记进历史）
     words: Vec<Option<Input>>,
 }
@@ -112,7 +115,7 @@ pub fn pick_up() {
 /// 上一个刚被结束的话，连不上它了、它锁着的还要过一会儿才放开：等一等，不然当成别人正在做，落下了
 fn let_go(ids: &[String]) {
     let until = Instant::now() + Duration::from_secs(2);
-    let held = |id: &String| crate::draft::busy(&sessions::going(id)) || crate::draft::busy(&sessions::ledger(id));
+    let held = |id: &String| crate::draft::busy(&sessions::going(id)) || crate::draft::busy(&sessions::ledger(id)) || crate::team::held(id);
     while ids.iter().any(held) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -140,14 +143,16 @@ fn claim(id: String) -> Option<Left> {
             input.owe(&id, value);
         }
     }
-    Some(Left { id, session, paused, input, ledger, words })
+    let team = ledger.as_ref().map(|ledger| crate::team::claim(&id, &ledger.out)).unwrap_or_default();
+    Some(Left { id, session, paused, input, ledger, team, words })
 }
 
 fn resume(left: Left) {
-    let Left { id, mut session, paused, input, ledger, words } = left;
+    let Left { id, mut session, paused, input, ledger, team, words } = left;
+    let back: Vec<String> = team.iter().flat_map(|group| group.ids()).collect();
     let (mut lost, mut messages) = (None, Vec::new());
     if let Some(ledger) = ledger {
-        let (out, gone) = ledger.out.iter().cloned().partition::<Vec<_>, _>(|ticket| crate::between::awaited(ticket));
+        let (out, gone) = ledger.out.iter().cloned().partition::<Vec<_>, _>(|one| back.contains(one) || crate::between::awaited(one));
         if paused.is_none() && words.is_empty() && out.is_empty() {
             return; // 没有接得着的：放开，谁先读这段会话谁收进历史
         }
@@ -176,7 +181,10 @@ fn resume(left: Left) {
             state.rounds = paused.about["rounds"].as_u64().unwrap_or(0) as u32;
             // begin 里会再加一次
             state.rounds -= u32::from(input.origin.kind == crate::next::KIND && state.rounds > 0);
-            let live = Live { turn: input.turn.clone(), n: paused.n, events: paused.events.clone(), waiting: paused.waiting.clone() };
+            // 子智能体等着的：没接回来的不算
+            let still = |one: &&Value| one["data"]["agent"].as_str().is_none_or(|agent| back.iter().any(|id| id == agent));
+            let waiting = paused.waiting.iter().filter(still).cloned().collect();
+            let live = Live { turn: input.turn.clone(), n: paused.n, events: paused.events.clone(), waiting };
             expect(&id, &live.waiting, true);
             LIVE.lock().unwrap().insert(id.clone(), live);
             Some(input)
@@ -217,11 +225,16 @@ fn resume(left: Left) {
             state.request = first.text.clone();
         }
     }
+    // 只剩子智能体在做的：后面的步骤、它们交回时还要用
+    if let Some(group) = team.first().filter(|_| state.request.is_empty()) {
+        state.request = group.request().to_string();
+    }
     state.keep(&id);
     SESSIONS.lock().unwrap().insert(id.clone(), state);
     if let Some(first) = first {
         std::thread::spawn(move || work(id, first, paused));
     }
+    crate::team::go_on(team);
 }
 
 /// 停在这几件上的（主智能体的）：接着问之前就可能有人答
@@ -229,7 +242,7 @@ pub fn expect(session: &str, waiting: &[Value], on: bool) {
     for one in waiting.iter().filter(|one| one["data"]["agent"].is_null()) {
         let call = one["data"]["call"].as_str().unwrap_or("");
         match one["type"].as_str() {
-            Some("approval") => crate::approval::expect(session, call, on),
+            Some("approval") => crate::approval::expect(session, call, "", on),
             Some("question") => crate::question::expect(session, call, on),
             _ => {}
         }

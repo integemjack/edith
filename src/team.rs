@@ -7,8 +7,8 @@
 //! - read_agent_log、message_agent、stop_agent：看运行记录、追加指示、停掉。
 //!
 //! 子 Agent 交回之前自己查一遍（checks.rs：没写结果、只说下一步、只交方案、写完没验证 → 原地打回），交给上级的结果后面附验收提示。
-//! 派几个就同时跑几个，请求模型时按那家的限流排队（gate.rs）。子 Agent 只在这个进程里活着（打回要它原来的上下文）；
-//! 给界面看的（Friday 的 Agent 树、卡片里的运行记录）另外推事件、存一份：`agent`（谁、谁派的、哪个调用派的、在做什么）、
+//! 派几个就同时跑几个，请求模型时按那家的限流排队（gate.rs）。子 Agent 只在这个进程里活着（打回要它原来的上下文），
+//! 停在那儿等人时大脑没了的，再起来接着等（revive.rs）；给界面看的（Friday 的 Agent 树、卡片里的运行记录）另外推事件、存一份：`agent`（谁、谁派的、哪个调用派的、在做什么）、
 //! `agent.event`（它的每一块字、每个工具），状态一变就把运行记录存进 `<项目数据目录>/agents/<会话>/<id>.json`；`agents.list` 列在跑的。
 
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,11 @@ use crate::home::{self, Model};
 use crate::mind::{self, Origin, Urgency};
 use crate::permissions::Tools;
 use crate::tools::Outcome;
+
+#[path = "revive.rs"]
+mod revive;
+pub use revive::{Group, asks, claim, forget, go_on, held};
+use revive::{Start, handed, note_down};
 
 /// 最多几层（主智能体是第 0 层）
 pub const MAX_DEPTH: usize = 3;
@@ -60,8 +65,9 @@ pub struct Me {
     pub chat: brain::Prefs,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum State {
+    #[default]
     Waiting,
     Running,
     Done,
@@ -91,6 +97,7 @@ impl State {
     }
 }
 
+#[derive(Default)]
 struct Agent {
     id: String,
     name: String,
@@ -135,8 +142,14 @@ struct Agent {
     activity: Mutex<Value>,
     /// 给界面看的运行记录：[{type: text / thinking, text} | {type: tool, call, name, arguments, status, result}]，都带 at（Unix 毫秒）、ms（多久）
     transcript: Mutex<Vec<Value>>,
+    /// 这一次（派、打回）从运行记录的第几段开始
+    round: AtomicUsize,
     /// 用的哪个模型、各段请求加起来用了多少（mind::whole_turn）
     usage: Mutex<Value>,
+    /// 停下来等用户的那件（事件的样子，没有是空的）
+    asking: Mutex<Value>,
+    /// 边做边记的那份（revive.rs；主智能体派的才有）
+    draft: Mutex<Option<Arc<crate::draft::Draft>>>,
 }
 
 /// 一条等着它看的话：id（界面上拿掉用）、给模型的那段、原话（给界面看；系统自己加的提醒是空的，不列）
@@ -419,22 +432,11 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
         chat: chat(context).clone(),
         turn: Mutex::new(context.turn.clone()),
         deadline: spec.get("deadline_seconds").and_then(Value::as_u64).filter(|seconds| *seconds > 0),
-        state: Mutex::new(State::Waiting),
-        reply: Mutex::new(String::new()),
-        history: Mutex::new(Vec::new()),
-        recorder: Mutex::new(Recorder::default()),
-        cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-        quiet: AtomicBool::new(false),
-        inbox: Mutex::new(Vec::new()),
         call: call.to_string(),
         slot,
         kind,
-        started: Mutex::new(None),
-        finished: Mutex::new(None),
-        steps: AtomicUsize::new(0),
         activity: Mutex::new(json!({ "kind": "queued" })),
-        transcript: Mutex::new(Vec::new()),
-        usage: Mutex::new(Value::Null),
+        ..Agent::default()
     });
     AGENTS.lock().unwrap().insert(agent.id.clone(), agent.clone());
     publish(&agent);
@@ -443,6 +445,21 @@ fn create(spec: &Value, context: &Context, cwd: &Path, call: &str, slot: usize, 
 
 fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// 停下来等人了（what：等用户批的那件；等额度的没有）：到现在的先存下来。等到了是空的
+pub fn asks_for(id: &str, what: Value) {
+    let agent = AGENTS.lock().unwrap().get(id).cloned();
+    if let Some(agent) = agent {
+        *agent.asking.lock().unwrap() = what;
+        publish(&agent);
+    }
+}
+
+/// 派出去的停着等用户的那几件
+pub fn asking(session: &str) -> Vec<Value> {
+    let agents: Vec<Arc<Agent>> = AGENTS.lock().unwrap().values().filter(|agent| agent.session == session).cloned().collect();
+    agents.iter().map(|agent| agent.asking.lock().unwrap().clone()).filter(|asking| !asking.is_null()).collect()
 }
 
 /// 请求模型要排队了 / 轮到了：界面上标成等着
@@ -501,10 +518,12 @@ fn record(agent: &Agent, event: &Event) {
     let lasted = |piece: &Value| json!(now - piece["at"].as_i64().unwrap_or(now));
     let (kind, data) = {
         let mut transcript = agent.transcript.lock().unwrap();
+        // 打回接着做的，不接在上一次交的后面
+        let fresh = transcript.len() <= agent.round.load(Ordering::Relaxed);
         match event {
             Event::Text(text) | Event::Thinking(text) => {
                 let kind = if matches!(event, Event::Text(_)) { "text" } else { "thinking" };
-                match transcript.last_mut() {
+                match transcript.last_mut().filter(|_| !fresh) {
                     Some(last) if last["type"] == kind => {
                         if let Value::String(existing) = &mut last["text"] {
                             existing.push_str(text);
@@ -650,12 +669,15 @@ fn first_prompt(agent: &Agent, task: &str) -> String {
     text("edith.sub.task", &[("task", task.to_string()), ("background", background), ("now", mind::now_note())])
 }
 
-/// 跑一次（第一次派、打回都走这里），等它交回；返回交给上级的话。parent_cancel：上级停下了它也停
-fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool>>) -> String {
+/// 跑一次（第一次派、打回、接着上次停下的都走这里），等它交回；返回交给上级的话。parent_cancel：上级停下了它也停
+fn work(agent: &Arc<Agent>, start: Start, parent_cancel: Option<Arc<AtomicBool>>) -> String {
     // 还没轮到就停了的（工作流里等着的）：标记留着，一开始就停
     let cancel = agent.cancel.lock().unwrap().clone();
-    let failed =
-        |reason: String| text("edith.sub.failed", &[("name", agent.name.clone()), ("id", agents::short_id(&agent.id)), ("reason", reason)]);
+    let (prompt, mut paused) = match start {
+        Start::New(prompt) => (prompt, None),
+        Start::Again(paused) => (String::new(), Some(paused)),
+    };
+    let waiting = paused.as_ref().map(|paused| paused.waiting.clone()).unwrap_or_default();
     // 上级停下、到了时限：跟着停
     let finished = Arc::new(AtomicBool::new(false));
     // 是不是因为到了时限停的（说法不一样）
@@ -695,18 +717,25 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
         }
         *agent.state.lock().unwrap() = State::Running;
         agent.started.lock().unwrap().get_or_insert_with(now);
-        *agent.activity.lock().unwrap() = json!({ "kind": "generating" });
-        publish(agent);
-        let start = agent.recorder.lock().unwrap().mark();
-        if start == 0 {
+        // 接着做的停在哪个工具上
+        let doing = paused.as_ref().and_then(|paused| paused.calls.first()).map(|call| json!({ "kind": "tool", "title": call["name"] }));
+        *agent.activity.lock().unwrap() = doing.unwrap_or_else(|| json!({ "kind": "generating" }));
+        if paused.is_none() {
+            agent.round.store(agent.transcript.lock().unwrap().len(), Ordering::Relaxed);
             let first = agent.task.lines().next().unwrap_or("").chars().take(60).collect::<String>();
-            notice(agent, format!("子 Agent「{}」开始：{first}", agent.name));
+            let again = agent.recorder.lock().unwrap().mark() > 0;
+            publish(agent);
+            notice(
+                agent,
+                format!("子 Agent「{}」{}", agent.name, if again { "按验收意见接着改".into() } else { format!("开始：{first}") }),
+            );
         } else {
-            notice(agent, format!("子 Agent「{}」按验收意见接着改", agent.name));
+            publish(agent);
+            crate::capabilities::settle(&cancel);
         }
         let (mut model, instead) =
             crate::standin::instead(Model::load_engine(agent.prefs.engine.as_deref()).map_err(|error| (State::Failed, error))?);
-        if let Some(text) = instead {
+        if let Some(text) = instead.filter(|_| paused.is_none()) {
             notice(agent, format!("子 Agent「{}」：{text}", agent.name));
         }
         // 第一段请求回来之前也说得出用的哪个
@@ -714,7 +743,12 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
             *agent.usage.lock().unwrap() = json!({ "model": model.model });
             publish(agent);
         }
+        let draft = agent.draft.lock().unwrap().clone();
+        // 交回之前自己查的、打回的各是一段：前面几段接上了多少条（draft.keep 按它接着记）
+        let before = Arc::new(Mutex::new(Vec::<Value>::new()));
         let context = Context {
+            pending: draft.is_some().then(|| before.clone()),
+            draft: draft.clone(),
             session: agent.session.clone(),
             prefs: agent.prefs.clone(),
             turn: agent.turn.lock().unwrap().clone(),
@@ -735,7 +769,8 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
         };
         let mut history = std::mem::take(&mut *agent.history.lock().unwrap());
         let mut message = prompt;
-        let mut checked = HashSet::new();
+        let mut checked: HashSet<checks::Kind> =
+            paused.iter().flat_map(|paused| &paused.said).filter_map(|kind| checks::Kind::named(kind)).collect();
         loop {
             let mut on = |event: Event| {
                 agent.recorder.lock().unwrap().on(&event);
@@ -748,13 +783,20 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
                 }
                 taken
             };
-            let turn = brain::run(&model, history, &message, &[], &agent.cwd, &cancel, &context, &mut on, &mut interject);
+            let turn = match paused.take() {
+                Some(paused) => {
+                    let held = (&paused.calls[..], &paused.images[..]);
+                    brain::carry_on(&model, history, paused.messages, held, &agent.cwd, &cancel, &context, &mut on, &mut interject)
+                }
+                None => brain::run(&model, history, &message, &[], &agent.cwd, &cancel, &context, &mut on, &mut interject),
+            };
+            before.lock().unwrap().extend(turn.appended);
             history = turn.history;
             model = turn.model;
             if turn.stopped {
                 *agent.history.lock().unwrap() = history;
                 // 交回做到一半的（最后写的那段话），上级拿它接着做
-                let partial = friday_core::delivery::final_reply(agent.recorder.lock().unwrap().since(start)).trim().to_string();
+                let partial = friday_core::delivery::final_reply(agent.recorder.lock().unwrap().latest()).trim().to_string();
                 let mut reason = match agent.deadline.filter(|_| expired.load(Ordering::Relaxed)) {
                     Some(seconds) => format!("到了时限（{seconds} 秒）又过了 60 秒还没交，停掉了"),
                     None => "被停掉了".to_string(),
@@ -769,10 +811,13 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
                 return Err((State::Failed, error));
             }
             // 交回之前自己查一遍：不合格原地打回
-            let followup = checks::child_followup(&agent.task, agent.recorder.lock().unwrap().since(start), &checked);
+            let followup = checks::child_followup(&agent.task, agent.recorder.lock().unwrap().latest(), &checked);
             match followup {
                 Some(followup) => {
                     checked.insert(followup.kind);
+                    if let Some(draft) = &draft {
+                        draft.said(&[format!("{:?}", followup.kind)]);
+                    }
                     notice(agent, format!("子 Agent「{}」{}", agent.name, followup.notice));
                     message = followup.prompt;
                 }
@@ -780,36 +825,33 @@ fn work(agent: &Arc<Agent>, prompt: String, parent_cancel: Option<Arc<AtomicBool
             }
         }
         *agent.history.lock().unwrap() = history;
-        let recorder = agent.recorder.lock().unwrap();
-        let blocks = recorder.since(start);
-        let reply = friday_core::delivery::final_reply(blocks).trim().to_string();
-        let hint = checks::review_hint(&agent.task, &reply, blocks).unwrap_or_default();
-        Ok((reply, hint))
+        Ok(friday_core::delivery::final_reply(agent.recorder.lock().unwrap().latest()).trim().to_string())
     })
     .unwrap_or_else(|message| Err((State::Failed, message)));
     finished.store(true, Ordering::Relaxed);
+    revive::no_longer(agent, &waiting);
     *agent.finished.lock().unwrap() = Some(now());
     *agent.activity.lock().unwrap() = Value::Null;
-    match outcome {
-        Ok((reply, hint)) => {
-            *agent.state.lock().unwrap() = State::Done;
-            *agent.reply.lock().unwrap() = reply.clone();
-            publish(agent);
-            notice(agent, format!("子 Agent「{}」交回了结果", agent.name));
-            let clipped = friday_core::liveness::clip_result(&reply, &agent.id, &home::project_dir().join("agents"));
-            text(
-                "edith.sub.result",
-                &[("name", agent.name.clone()), ("id", agents::short_id(&agent.id)), ("result", clipped), ("hint", hint)],
-            )
-        }
-        Err((state, reason)) => {
-            *agent.state.lock().unwrap() = state;
-            *agent.reply.lock().unwrap() = reason.clone();
-            publish(agent);
-            notice(agent, format!("子 Agent「{}」没做成：{reason}", agent.name));
-            failed(reason)
-        }
+    let (state, reply, said) = match outcome {
+        Ok(reply) => (State::Done, reply, "交回了结果".to_string()),
+        Err((state, reason)) => (state, reason.clone(), format!("没做成：{reason}")),
+    };
+    *agent.state.lock().unwrap() = state;
+    *agent.reply.lock().unwrap() = reply;
+    publish(agent);
+    notice(agent, format!("子 Agent「{}」{said}", agent.name));
+    report(agent)
+}
+
+/// 做完了的交给上级的话
+fn report(agent: &Agent) -> String {
+    let (reply, id) = (agent.reply.lock().unwrap().clone(), agents::short_id(&agent.id));
+    if *agent.state.lock().unwrap() != State::Done {
+        return text("edith.sub.failed", &[("name", agent.name.clone()), ("id", id), ("reason", reply)]);
     }
+    let hint = checks::review_hint(&agent.task, &reply, agent.recorder.lock().unwrap().latest()).unwrap_or_default();
+    let clipped = friday_core::liveness::clip_result(&reply, &agent.id, &home::project_dir().join("agents"));
+    text("edith.sub.result", &[("name", agent.name.clone()), ("id", id), ("result", clipped), ("hint", hint)])
 }
 
 /// 交回主智能体的会话：正在干活就补充进这一轮，闲着就开始新的一轮
@@ -825,15 +867,20 @@ fn deliver(session: &str, report: &str, tools: &Tools, prefs: &brain::Prefs, qui
 
 fn hand_in(agent: &Agent, report: &str) {
     deliver(&agent.session, report, &agent.tools, &agent.chat, agent.quiet.load(Ordering::Relaxed));
-    crate::ledger::back(&agent.session, std::slice::from_ref(&agent.id));
+    handed(&agent.session, std::slice::from_ref(&agent.id));
 }
 
 /// 主智能体派的：在后台跑，做完交回
 fn background(agent: Arc<Agent>, prompt: String, batch: Option<String>) {
     pending(&agent.session, 1);
+    note_down(&agent, batch.as_deref().unwrap_or(""), Value::Null);
     crate::ledger::sent(&agent.session, std::slice::from_ref(&agent.id));
+    run_apart(agent, Start::New(prompt), batch);
+}
+
+fn run_apart(agent: Arc<Agent>, start: Start, batch: Option<String>) {
     std::thread::spawn(move || {
-        let report = work(&agent, prompt, None);
+        let report = work(&agent, start, None);
         match batch {
             Some(key) => finish_batch(&key, &agent, report),
             None => hand_in(&agent, &report),
@@ -860,8 +907,18 @@ fn finish_batch(key: &str, agent: &Agent, report: String) {
             text(header, &[("count", done.len().to_string()), ("results", done.join("\n\n"))])
         };
         hand_in(agent, &report);
-        crate::ledger::back(&agent.session, &ids);
+        handed(&agent.session, &ids);
     }
+}
+
+/// 一次并联派出的一批的键（同一轮打回的是「会话:轮」）
+const PARALLEL: &str = "parallel:";
+/// 工作流的几步
+const FLOW: &str = "flow:";
+
+/// 一起交回时的开头那段
+fn header(key: &str) -> &'static str {
+    if key.starts_with(PARALLEL) { "edith.sub.parallel" } else { "edith.sub.batch" }
 }
 
 // MARK: - 工具
@@ -948,7 +1005,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                     ),
                 }
             } else {
-                Outcome { ok: true, text: work(&agent, prompt, cancel) }
+                Outcome { ok: true, text: work(&agent, Start::New(prompt), cancel) }
             }
         }
         "run_parallel_tasks" => {
@@ -965,9 +1022,9 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                 let lines: Vec<String> =
                     agents.iter().map(|agent| format!("- 「{}」（id：{}）", agent.name, agents::short_id(&agent.id))).collect();
                 // 一起交回：一个个回来各开一轮验收，每轮都要把整段上下文再发一遍
-                let key = format!("parallel:{}", uuid::Uuid::new_v4().simple());
+                let key = format!("{PARALLEL}{}", uuid::Uuid::new_v4().simple());
                 let ids = agents.iter().map(|agent| agent.id.clone()).collect();
-                BATCHES.lock().unwrap().insert(key.clone(), (ids, Vec::new(), "edith.sub.parallel"));
+                BATCHES.lock().unwrap().insert(key.clone(), (ids, Vec::new(), header(&key)));
                 for agent in &agents {
                     background(agent.clone(), first_prompt(agent, &agent.task), Some(key.clone()));
                 }
@@ -988,7 +1045,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                         let cancel = cancel.clone();
                         std::thread::spawn(move || {
                             let prompt = first_prompt(&agent, &agent.task);
-                            work(&agent, prompt, cancel)
+                            work(&agent, Start::New(prompt), cancel)
                         })
                     })
                     .collect();
@@ -1023,7 +1080,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                     .lock()
                     .unwrap()
                     .entry(key.clone())
-                    .or_insert_with(|| (HashSet::new(), Vec::new(), "edith.sub.batch"))
+                    .or_insert_with(|| (HashSet::new(), Vec::new(), header(&key)))
                     .0
                     .insert(agent.id.clone());
                 background(agent.clone(), prompt, Some(key));
@@ -1031,7 +1088,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                     ok: true, text: format!("已打回「{}」，它在后台接着改；这一轮打回的都改完会一起送回来。", agent.name)
                 }
             } else {
-                Outcome { ok: true, text: work(&agent, prompt, cancel) }
+                Outcome { ok: true, text: work(&agent, Start::New(prompt), cancel) }
             }
         }
         "read_agent_log" => {
@@ -1050,6 +1107,7 @@ pub fn call(name: &str, args: &Map<String, Value>, cwd: &Path, context: &Context
                 return Some(refuse(format!("「{}」已经交回了：要它改就用 rework_agent", agent.name)));
             }
             agent.inbox.lock().unwrap().push(Inbox::new(text("edith.sub.message", &[("text", message.clone())]), &message));
+            publish(&agent);
             Outcome { ok: true, text: format!("已经告诉「{}」，它做完当前这一步就会看到", agent.name) }
         }
         _ => {
@@ -1136,8 +1194,6 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
         })
         .collect();
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let stop = Arc::new(AtomicBool::new(false));
-    WORKFLOWS.lock().unwrap().insert(id.clone(), (context.session.clone(), stop.clone()));
     let started_text = agents::workflow_started(
         &id,
         &steps
@@ -1148,11 +1204,26 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
         None,
     );
     pending(&context.session, 1);
-    let ids: Vec<String> = agents.iter().map(|agent| agent.id.clone()).collect();
-    crate::ledger::sent(&context.session, &ids);
-    let (session, tools, prefs) = (context.session.clone(), context.tools.clone(), context.prefs.clone());
+    let plan = json!({ "id": id, "goal": goal, "steps": steps });
+    for agent in &agents {
+        note_down(agent, &format!("{FLOW}{id}"), if agent.slot == 0 { plan.clone() } else { Value::Null });
+    }
+    crate::ledger::sent(&context.session, &agents.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>());
+    let paused = agents.iter().map(|_| None).collect();
+    run_flow_apart(plan, agents, paused);
+    Outcome { ok: true, text: started_text }
+}
+
+/// 在后台把工作流做完、交回。paused：接着做的那几步停在哪（和 agents 一个对一个）
+fn run_flow_apart(plan: Value, agents: Vec<Arc<Agent>>, paused: Vec<Option<Box<crate::draft::Paused>>>) {
+    let (id, goal) = (plan["id"].as_str().unwrap_or("").to_string(), plan["goal"].as_str().unwrap_or("").to_string());
+    let steps: Vec<Value> = plan["steps"].as_array().cloned().unwrap_or_default();
+    // 派它们的那一轮的：几步都一样
+    let (session, tools, prefs) = (agents[0].session.clone(), agents[0].tools.clone(), agents[0].chat.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    WORKFLOWS.lock().unwrap().insert(id.clone(), (session.clone(), stop.clone()));
     std::thread::spawn(move || {
-        run_workflow(&id, &goal, &steps, &agents, &stop);
+        run_workflow(&goal, &steps, &agents, paused, &stop);
         WORKFLOWS.lock().unwrap().remove(&id);
         // 用户点了停的：只记下，也别说成「都结束了、等你验收」
         let quiet = agents.iter().any(|agent| agent.quiet.load(Ordering::Relaxed));
@@ -1164,11 +1235,9 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
                     .iter()
                     .zip(&agents)
                     .map(|(step, agent)| {
-                        let state = *agent.state.lock().unwrap();
-                        let outcome = match state {
-                            State::Done => "done",
-                            State::Failed => "failed",
-                            State::Stopped if agent.recorder.lock().unwrap().blocks.is_empty() => "skipped",
+                        let outcome = match outcome(agent) {
+                            Some(agents::Outcome::Done) => "done",
+                            Some(agents::Outcome::Skipped) => "skipped",
                             _ => "failed",
                         };
                         let result = agent.reply.lock().unwrap().clone();
@@ -1179,14 +1248,22 @@ fn start_workflow(args: &Map<String, Value>, context: &Context, cwd: &Path, call
                 None,
             );
         deliver(&session, &report, &tools, &prefs, quiet);
-        crate::ledger::back(&session, &ids);
+        handed(&session, &agents.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>());
         pending(&session, -1);
         mind::rested(&session);
     });
-    Outcome { ok: true, text: started_text }
 }
 
-/// 按依赖推进：能开始的同时开始，一个做完再推进一次，直到每一步都有结果
+/// 工作流的一步怎样了（还没做完的没有）
+fn outcome(agent: &Agent) -> Option<agents::Outcome> {
+    match *agent.state.lock().unwrap() {
+        State::Waiting | State::Running => None,
+        State::Done => Some(agents::Outcome::Done),
+        State::Stopped if agent.recorder.lock().unwrap().blocks.is_empty() => Some(agents::Outcome::Skipped),
+        State::Failed | State::Stopped => Some(agents::Outcome::Failed),
+    }
+}
+
 /// 工作流里不做了的一步：告诉界面，不然它一直显示「等着」
 fn skip(agent: &Agent, reason: &str) {
     *agent.state.lock().unwrap() = State::Stopped;
@@ -1195,17 +1272,33 @@ fn skip(agent: &Agent, reason: &str) {
     publish(agent);
 }
 
-fn run_workflow(_id: &str, goal: &str, steps: &[Value], agents: &[Arc<Agent>], stop: &AtomicBool) {
+/// 按依赖推进：能开始的同时开始，一个做完再推进一次，直到每一步都有结果
+fn run_workflow(goal: &str, steps: &[Value], agents: &[Arc<Agent>], paused: Vec<Option<Box<crate::draft::Paused>>>, stop: &AtomicBool) {
     let keys: Vec<String> = steps.iter().map(|step| step["key"].as_str().unwrap_or("").to_string()).collect();
     let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
     let after: Vec<Vec<String>> = steps
         .iter()
         .map(|step| step["after"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
         .collect();
-    let mut outcomes: Vec<Option<agents::Outcome>> = vec![None; steps.len()];
-    let mut started: HashSet<usize> = HashSet::new();
+    // 接着做的：上次已经有结果的照旧，停着的接着做
+    let mut outcomes: Vec<Option<agents::Outcome>> = agents.iter().map(|agent| outcome(agent)).collect();
+    let mut started: HashSet<usize> = (0..agents.len()).filter(|at| outcomes[*at].is_some()).collect();
     let (sender, finished) = mpsc::channel::<(usize, bool)>();
     let mut running = 0;
+    let run = |index: usize, start: Start| {
+        let (agent, sender) = (agents[index].clone(), sender.clone());
+        std::thread::spawn(move || {
+            work(&agent, start, None);
+            let _ = sender.send((index, *agent.state.lock().unwrap() == State::Done));
+        });
+    };
+    for (index, paused) in paused.into_iter().enumerate() {
+        if let Some(paused) = paused {
+            started.insert(index);
+            running += 1;
+            run(index, Start::Again(paused));
+        }
+    }
     loop {
         let advance = agents::workflow_advance(&keys, &names, &after, &mut outcomes, &started, stop.load(Ordering::Relaxed));
         for skipped in advance["skip"].as_array().into_iter().flatten() {
@@ -1222,12 +1315,7 @@ fn run_workflow(_id: &str, goal: &str, steps: &[Value], agents: &[Arc<Agent>], s
                 .map(|other| json!({ "key": keys[other], "name": names[other], "result": agents[other].reply.lock().unwrap().clone() }))
                 .collect();
             let task = agents::workflow_step_task(goal, &agents[index].task, steps[index]["check"].as_str().unwrap_or(""), &upstream, None);
-            let (agent, sender) = (agents[index].clone(), sender.clone());
-            std::thread::spawn(move || {
-                let prompt = first_prompt(&agent, &task);
-                work(&agent, prompt, None);
-                let _ = sender.send((index, *agent.state.lock().unwrap() == State::Done));
-            });
+            run(index, Start::New(first_prompt(&agents[index], &task)));
         }
         if advance["finished"].as_bool() == Some(true) || (running == 0 && started.len() == steps.len()) {
             break;

@@ -223,7 +223,7 @@ pub fn run(call: &str, arguments: &Map<String, Value>, context: &Context, cancel
     let tell = |data: Value| crate::mind::emit(&context.session, &context.turn, "question", data);
     ANSWERED.lock().unwrap().entry(key(&request)).or_insert(None);
     tell(json!({ "call": call, "waiting": true, "questions": request["questions"] }));
-    let held = context.hold();
+    let held = context.hold(Value::Null);
     let (answer, text) = wait(&request, &questions, context, cancel);
     drop(held);
     ANSWERED.lock().unwrap().remove(&key(&request));

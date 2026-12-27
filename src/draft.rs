@@ -8,6 +8,8 @@
 //! 停下来等人的（批准、回答、密钥、额度）手上没有做到一半的事，大脑没了也接得着：等着时最后一行是 `{"paused":{…}}`（手上还没做的几个工具调用、
 //! 界面看得到的事件、在等什么），等到了接一行 `{"paused":null}`。大脑起来时把停着的认领走（[`paused`]、again.rs），同一轮接着等；
 //! 开头那行的 `about` 是接着做要的（没有的不接着做）。
+//!
+//! 主智能体派出去的子智能体也各记一份（team.rs、revive.rs），只为了停着时接得回来。
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -197,6 +199,23 @@ pub fn paused(path: PathBuf, history: &[Value]) -> Option<(Draft, Paused)> {
     let mut state = State::new(file, paused.messages.len(), paused.events.len());
     state.put(&[json!({ "paused": again })]);
     Some((Draft { path, state: Mutex::new(state) }, paused))
+}
+
+/// 上一个大脑派出去的一个子智能体记的那份（team.rs）：认领来接着写。开头的 about；停在那儿等人的，还有停在哪
+pub fn claim(path: PathBuf) -> Option<(Draft, Value, Option<Paused>)> {
+    let mut file = File::options().read(true).write(true).open(&path).ok()?;
+    file.try_lock().ok()?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let head: Value = serde_json::from_str(text.lines().next()?).ok()?;
+    let about = head["about"].clone();
+    let halted = halted(&text, &[]);
+    let mut state = State::new(file, halted.as_ref().map_or(0, |(paused, _)| paused.messages.len()), 0);
+    if let Some((_, again)) = &halted {
+        state.put(&[json!({ "paused": again })]);
+    }
+    Some((Draft { path, state: Mutex::new(state) }, about, halted.map(|(paused, _)| paused)))
 }
 
 /// 最后一行写着停在那儿、能接着做、存档还是停下时的样子；认领时再写一遍的（记着第几回了）

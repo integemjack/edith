@@ -728,7 +728,10 @@ pub fn elsewhere() -> Vec<Value> {
                     if pinned {
                         summary["pinned"] = json!(true);
                     }
-                    if let Some(asks) = asks.get(&session.id) {
+                    // 它自己停着的；派出去的停着的（账上才有没交回的，不必每段都看）
+                    let ledger = project.join("sessions").join(format!("{}.ledger", session.id));
+                    let team = || ledger.exists().then(|| crate::team::asks(&project, &session.id)).flatten();
+                    if let Some(asks) = asks.get(&session.id).cloned().or_else(team) {
                         summary["asks"] = json!(asks);
                     }
                     summary

@@ -66,6 +66,11 @@ impl Recorder {
     pub fn since(&self, start: usize) -> &[MessageBlock] {
         &self.blocks[start.min(self.blocks.len())..]
     }
+
+    /// 最近一段（mark 之后的）
+    pub fn latest(&self) -> &[MessageBlock] {
+        self.since(self.boundary)
+    }
 }
 
 fn block(kind: BlockKind) -> MessageBlock {
@@ -117,6 +122,13 @@ pub enum Kind {
     Announce,
     HandBack,
     Empty,
+}
+
+impl Kind {
+    /// 记下来的名字（{:?}）认回来
+    pub fn named(name: &str) -> Option<Kind> {
+        [Kind::Unverified, Kind::Plan, Kind::Announce, Kind::HandBack, Kind::Empty].into_iter().find(|kind| format!("{kind:?}") == name)
+    }
 }
 
 /// 一条要追的提醒：给人看的一句、给模型的话
