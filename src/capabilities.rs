@@ -1470,7 +1470,9 @@ impl Capability {
                 }
                 let mut first = first.clone();
                 first.insert("session".into(), json!(id));
-                self.sense(&Value::Object(first))?;
+                if let Some(kept) = self.sense(&Value::Object(first))?.get("secrets") {
+                    reply["secrets"] = kept.clone();
+                }
             }
             reply["first"] = json!(fresh);
         }

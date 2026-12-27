@@ -1978,6 +1978,10 @@ fn a_session_starts_with_its_first_words() {
     }
     assert_eq!(desk.ask("sessions.create", create(&id, words)).unwrap()["first"], false);
     assert_eq!(get(&mut desk)["history"].as_array().unwrap().len(), 2);
+    // 话里贴着密钥：收进库里叫什么，和 sense 一样回
+    let pasted = json!({ "text": format!("原样回答：密钥 {}", ["sk-", &"a1B2c3D4".repeat(5)].concat()), "kind": "user" });
+    let made = desk.ask("sessions.create", create(&uuid::Uuid::new_v4().to_string(), pasted)).unwrap();
+    assert!(made["first"] == true && made["secrets"].as_array().is_some_and(|names| names.len() == 1), "{made}");
     // 空话交不成：这段也不留；只建不说的照旧
     let (bad, bare) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
     assert!(desk.ask("sessions.create", create(&bad, json!({ "text": "" }))).is_err());
