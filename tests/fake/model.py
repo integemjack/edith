@@ -279,6 +279,12 @@ class Handler(BaseHTTPRequestHandler):
             described = "有描述" if "看图模型的描述：" in everything else "没描述"
             located = "有路径" if ".png" in everything else "没路径"
             events.append(say(f"按实际内容核对了：{described}、{located}、{'还带着图' if has_image else '没带图'}"))
+        elif "你交付的最后说到了还能接着做的" in last_user:
+            # 单独问的那句（next.rs）：历史里有「别的项目」的说跟这段无关；「没有值得做的」就回无；「报成做完的」写错
+            if "没有值得做的" in everything.rsplit("（Friday 交付检查", 1)[0]:
+                events.append(say("无"))
+            else:
+                events.append(call("offer_next", {"text": "只聊天：做登录", "apart": "另一个项目" in everything}))
         elif "丢图测试" in last_user and not called:
             events.append(say("图里是一只狗"))
         elif "原样回答：" in last_user and not called:

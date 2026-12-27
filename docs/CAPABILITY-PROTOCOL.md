@@ -133,7 +133,7 @@ EDITH                                  能力
 | `approves` | 否 | `true`：它能替用户批准（[§6.5](#65-approve请求)）。只有全权的连接会被问 |
 | `asks` | 否 | `true`：它能替用户答题（[§6.5.1](#651-question请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `ask_user` |
 | `secrets` | 否 | `true`：它能让用户填密钥（[§6.5.2](#652-secret请求)）。只有全权的连接会被问；它交来的话那几轮才给模型 `request_secret` |
-| `offers` | 否 | `true`：它会显示「可以接着做」的卡片。只认全权的连接；它交来的话那几轮才给模型 `offer_next`（`{text, apart?}`：做完这一轮，还能接着做哪一块）。说了的写在 `done` 的 `next` 里（[§7](#7-事件event)），也照普通的工具调用存进历史。用户点了，把那句当普通的话交来就行；`apart` 的另建一段会话交过去 |
+| `offers` | 否 | `true`：它会显示「可以接着做」的卡片。只认全权的连接；它交来的话那几轮才给模型 `offer_next`（`{text, apart?}`：做完这一轮，还能接着做哪一块）。说了的写在 `done` 的 `next` 里（[§7](#7-事件event)），也照普通的工具调用存进历史。话里说了「要接着做就说一声」、没调工具的，大脑交付完单独再问它一句是哪一块（不给用户看、不进历史）：问出来的一样推 `tool`、`result` 事件、写进 `done.next`，存档里记在这一轮最后那条回答的 `x_edith_next`（工具的参数）上。用户点了，把那句当普通的话交来就行；`apart` 的另建一段会话交过去 |
 | `endpoints` | 否 | 它对外开的入口：`[{kind, url}]`（比如 `{"kind": "websocket", "url": "ws://127.0.0.1:52731"}`），EDITH 登记进 `instances/`，`edith instances` 列得出来 |
 | `models` | 否 | 它能给出真地址的模型网址前缀（如 `["power://"]`）：`config.json` 里 `baseURL` 是这个开头的模型，每段请求前问它 `model.endpoint`（[§6.6](#66-modelendpoint请求)）。只认全权的连接 |
 | `hooks` | 否 | 要它管的钩子时机：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop`，到时候问它 `hook`（[§6.7](#67-hook请求)）。只认全权的连接 |

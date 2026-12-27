@@ -286,6 +286,11 @@ pub fn offer(session: &str, text: &str, apart: bool) {
     }
 }
 
+/// 后面还有没有话等着：补充的、排着的
+fn queued(session: &str) -> bool {
+    SESSIONS.lock().unwrap().get(session).is_some_and(|state| !state.interjections.is_empty() || !state.queue.is_empty())
+}
+
 /// 这一轮有没有等着塞进去的补充
 pub fn has_more(session: &str) -> bool {
     SESSIONS.lock().unwrap().get(session).is_some_and(|state| !state.interjections.is_empty())
@@ -927,6 +932,28 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
             turn.answer = previous;
         }
     }
+    // 话里说了还能接着做、却没出卡片的：单独问一句是哪一块（next.rs）。用户已经说了下一句的不问
+    let mut next = Value::Null;
+    if !brain::is_agent_power(&turn.model)
+        && !turn.stopped
+        && turn.error.is_none()
+        && !awaits(session_id)
+        && !queued(session_id)
+        && offered(session_id).is_none()
+        && let Some(given) = crate::next::ask(&turn, &cwd, cancel, &context, &mut on_event)
+    {
+        // 界面和平时一样看到它用了这个工具（不经 on_event：历史里没有这次调用，步骤里也就不记）
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = crate::next::NAME.to_string();
+        for event in [
+            Event::Tool { id: id.clone(), name: name.clone(), arguments: given.clone() },
+            Event::Result { id, name, ok: true, text: String::new(), lines: None },
+        ] {
+            let (kind, data) = event_json(&event);
+            emit(session_id, &input.turn, kind, data);
+        }
+        next = given;
+    }
     // 存原样的：这一轮接上的全部（第一条是用户交来的那条，记上第几轮）
     let mut appended = std::mem::take(&mut *pending.lock().unwrap());
     if let Some(message) = appended.first_mut().filter(|message| message["role"] == "user") {
@@ -950,6 +977,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>) -> Value 
         && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
     {
         answer[STATS] = stats;
+    }
+    if next.is_object()
+        && let Some(answer) = appended.iter_mut().rev().find(|message| message["role"] == "assistant")
+    {
+        answer[NEXT] = next;
     }
     close(&mut appended, steps);
     let start = session.history.len();
@@ -992,6 +1024,8 @@ pub const AT: &str = "x_edith_at";
 pub const STEPS: &str = "x_edith_steps";
 /// 同一条回答上记的最后一次请求的用量（stats 事件的内容，`turn` 是这一轮各段请求加起来的）：重新打开会话时界面还看得到上下文用了多少、这一轮多快
 pub const STATS: &str = "x_edith_stats";
+/// 同一条回答上记的：交付完单独问出来的「可以接着做」（offer_next 的参数）
+pub const NEXT: &str = "x_edith_next";
 
 /// 这一轮（子智能体是它从头）到现在各段请求加起来（stats 里的 `turn`）。waits：等首个 token 的时间分得出来的有几段（没真正流式输出的分不出）
 pub fn whole_turn(before: &Value, last: &Value) -> Value {

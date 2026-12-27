@@ -1496,6 +1496,56 @@ fn the_next_piece_is_offered_or_just_done() {
     assert!(last["more"].is_null() && last["next"].is_null(), "{last}");
 }
 
+/// 交付里只说了「要接着做就说一声」、没出卡片的：单独问一句，卡片补上；问的、回的都不给人看，也不进历史
+#[test]
+fn a_next_piece_left_in_words_becomes_a_card() {
+    let (work, home) = scratch("nextwords");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e93";
+    let mut desk = Desk::attach_saying(&home, model.port, &work, |_| {}, json!({ "offers": true }));
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    let said = "原样回答：注册做好了。接下来是登录，需要的时候说一声。";
+    let done = desk.say(id, said);
+    assert_eq!((&done["next"], &done["apart"]), (&json!("只聊天：做登录"), &Value::Null), "{done}");
+    assert!(done["answer"].as_str().unwrap().starts_with("注册做好了。接下来是登录，需要的时候说一声。"), "交付还是原来那段：{done}");
+    let asked = requests(&home);
+    assert_eq!(asked.len(), 2, "只多问一次");
+    // 给的是同一套系统提示和工具，前面的都命中缓存
+    assert_eq!((&asked[0]["tools"], &asked[0]["messages"][0]), (&asked[1]["tools"], &asked[1]["messages"][0]));
+    // say 等到了 done 就回来，done 自己不在 events 里：只看前面的
+    let kinds: Vec<&str> = desk.events.iter().filter_map(|m| m["params"]["type"].as_str()).collect();
+    let at = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap_or_else(|| panic!("{kind}：{kinds:?}"));
+    assert!(at("text") < at("tool") && at("tool") < at("result") && !kinds.contains(&"notice"), "{kinds:?}");
+    let history = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].as_array().unwrap().clone();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[1]["x_edith_next"]["text"], "只聊天：做登录");
+    assert!(!history[1]["x_edith_steps"].to_string().contains("tool"));
+    // 再说一句：发给模型的历史里没有这些
+    let done = desk.say(id, "原样回答：好。另一个项目的登录还没做，要不要一起做你定。");
+    assert_eq!((&done["next"], &done["apart"]), (&json!("只聊天：做登录"), &json!(true)), "{done}");
+    let sent = requests(&home)[2]["messages"].to_string();
+    assert!(!sent.contains("x_edith") && !sent.contains("交付检查"), "{sent}");
+    // 后面排着用户的下一句：不问，直接做那句
+    let before = requests(&home).len();
+    let over = |message: &Value| message["params"]["type"] == "done" && message["params"]["session"] == id;
+    let slow = r#"调用工具 run_shell 参数 {"command":"sleep 1; echo 接下来是登录，需要的时候说一声"}"#;
+    desk.ask("sense", json!({ "text": slow, "kind": "user", "session": id, "mode": "full" })).unwrap();
+    desk.ask("sense", json!({ "text": "只聊天", "kind": "user", "session": id, "urgency": "queue" })).unwrap();
+    let done = desk.until("前一句做完", over)["params"]["data"].clone();
+    assert!(done["next"].is_null() && done["answer"].to_string().contains("需要的时候说一声"), "{done}");
+    desk.until("排着的做完", over);
+    assert!(!requests(&home)[before..].iter().any(|r| r["messages"].to_string().contains("交付检查")));
+    // 问了说没有的、没提以后的、不会显示的界面：都没有卡片，后两种不多问
+    assert!(desk.say(id, "原样回答：没有值得做的，接下来看你，要不要继续？")["next"].is_null());
+    let before = requests(&home).len();
+    assert!(desk.say(id, "原样回答：改好了，测试都过。")["next"].is_null());
+    assert_eq!(requests(&home).len(), before + 1);
+    drop(desk);
+    let mut plain = Desk::attach(&home, model.port, &work);
+    assert!(plain.say(id, said)["next"].is_null());
+    assert_eq!(requests(&home).len(), before + 2);
+}
+
 /// 仓库里的子目录：平时接的是整个仓库的；它自己名下有会话的接它自己的
 #[test]
 fn a_directory_with_its_own_sessions_is_attached_as_it_is() {

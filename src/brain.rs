@@ -1141,20 +1141,8 @@ fn counted(model: &Model, mut stats: Value) -> Event {
     Event::Stats(stats)
 }
 
-/// 干一轮。interject：工具跑完、下一段请求之前取等着补充的话（已经包好给模型看的样子）
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    model: &Model,
-    history: Vec<Value>,
-    user_text: &str,
-    images: &[String],
-    cwd: &Path,
-    cancel: &AtomicBool,
-    context: &Context,
-    on: &mut dyn FnMut(Event),
-    interject: &mut dyn FnMut() -> Vec<String>,
-) -> Turn {
-    let mut model = model.clone();
+/// 系统提示、工具和别的几样：calls 是调过的工具（按需的那些照它给）
+fn settle(model: &Model, cwd: &Path, context: &Context, calls: &[Value]) -> Settings {
     refresh_prompts();
     let base = match &context.me {
         Some(me) => crate::team::instructions(cwd, me),
@@ -1173,14 +1161,9 @@ pub fn run(
     for mode in modes.into_iter().flatten() {
         extra = [extra, mode].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     }
-    // v2.86 按需工具按原样历史里调过的算（主智能体：会话存档；子智能体：它自己的历史）+ 这一段调的
-    let mut calls: Vec<Value> = match &context.prior_calls {
-        Some(prior) => prior.to_vec(),
-        None => calls_of(&history),
-    };
     let mut settings = Settings {
         instructions: if extra.is_empty() { base } else { format!("{base}\n\n{extra}") },
-        tools: tool_specs(context, &calls),
+        tools: tool_specs(context, calls),
         // 请求数 = 轮数 + 1（到上限时不带工具再请求一次，交付已有的结果；同 Friday 助手）
         max_tool_rounds: context.prefs.tool_rounds.filter(|_| context.me.is_none()).map_or(MAX_TOOL_ROUNDS, |rounds| rounds + 1),
         has_dispatch: true,
@@ -1188,7 +1171,61 @@ pub fn run(
         history_turn: context.history_turn,
         ..Settings::default()
     };
-    tune(&mut settings, &model, context);
+    tune(&mut settings, model, context);
+    settings
+}
+
+/// 一轮做完了，单独再问一句：给的还是那一套系统提示和工具（前面的都命中缓存），回的话不给人看、不进历史。
+/// 要的是它调 name 这个工具：调了的返回参数。出错、没调都算没有。on 只收得到用量（算进这一轮）
+pub fn aside(
+    turn: &Turn,
+    text: &str,
+    name: &str,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    context: &Context,
+    on: &mut dyn FnMut(Event),
+) -> Option<Map<String, Value>> {
+    let model = &turn.model;
+    let mut calls = context.prior_calls.as_ref().map_or_else(Vec::new, |prior| prior.to_vec());
+    calls.extend(calls_of(&turn.appended));
+    let mut brain = Loop::new(loop_config(model), turn.history.clone());
+    brain.begin(settle(model, cwd, context, &calls));
+    brain.fold_from_here();
+    brain.append(vec![json!({ "role": "user", "content": text })]);
+    if brain.prepare(None, None)["probe"].as_bool() == Some(true) {
+        brain.prepare(Some(None), None);
+    }
+    let Request::Done { pass, started, finished, first, .. } = request(&mut brain, model, context, true, false, 1, cancel, &mut |_| {})
+    else {
+        return None;
+    };
+    on(counted(model, brain.pass_done(pass, started, finished, first, 1_000_000)));
+    let decision = brain.decide(!cancel.load(Ordering::Relaxed), None);
+    let call = decision["calls"].as_array()?.iter().find(|call| call["name"] == name && !call["rejected"].is_string())?;
+    call["arguments"].as_object().cloned()
+}
+
+/// 干一轮。interject：工具跑完、下一段请求之前取等着补充的话（已经包好给模型看的样子）
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    model: &Model,
+    history: Vec<Value>,
+    user_text: &str,
+    images: &[String],
+    cwd: &Path,
+    cancel: &AtomicBool,
+    context: &Context,
+    on: &mut dyn FnMut(Event),
+    interject: &mut dyn FnMut() -> Vec<String>,
+) -> Turn {
+    let mut model = model.clone();
+    // v2.86 按需工具按原样历史里调过的算（主智能体：会话存档；子智能体：它自己的历史）+ 这一段调的
+    let mut calls: Vec<Value> = match &context.prior_calls {
+        Some(prior) => prior.to_vec(),
+        None => calls_of(&history),
+    };
+    let mut settings = settle(&model, cwd, context, &calls);
     let mut brain = Loop::new(loop_config(&model), history);
     brain.begin(settings.clone());
     // 主智能体：之前几轮归会话的整理管（folds.rs），这一段只折自己的步骤；子智能体整段都折
