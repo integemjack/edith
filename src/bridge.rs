@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[cfg(windows)]
+use crate::desktop;
 use crate::{carry, home, instance};
 
 /// 没人连着、没在干活这么久，起的大脑就自己退（同网关的默认）
@@ -156,15 +158,18 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
     // 换过目录的，一个桥起过几个大脑：各写各的
     static STARTED: AtomicUsize = AtomicUsize::new(0);
     let log = logs.join(format!("brain-{}-{}.log", std::process::id(), STARTED.fetch_add(1, Ordering::Relaxed)));
-    let mut child = spawn(&workspace, linger, &log)?;
+    let mut brain = spawn(&workspace, linger, &log)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Some(entry) = running() {
             // 桥一直开着：它退了要有人收，不然留一个僵尸进程
-            std::thread::spawn(move || child.wait());
+            #[allow(irrefutable_let_patterns)]
+            if let Started::Here(mut child) = brain {
+                std::thread::spawn(move || child.wait());
+            }
             return Ok(entry);
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = brain.ended() {
             let said = std::fs::read_to_string(&log).unwrap_or_default();
             let reason = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim_start_matches("edith：");
             // 它自己说清了的（「edith：」开头）就这一句，别的才要去翻日志
@@ -178,33 +183,47 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
     Err(format!("{} 里的大脑 30 秒内没起来（日志在 {}）", workspace.display(), log.display()))
 }
 
-/// Windows 上子进程会把能继承的句柄全拿走：大脑拿着这个进程的标准输入 / 输出，这头断了界面（SSH）也看不到结束，一直等到大脑退
-#[cfg(windows)]
-fn keep_own_pipes() {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    unsafe extern "system" {
-        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
-    }
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
-        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-    }
-}
-
 /// macOS 的分配器用完大块自己攥着不还（发过几十张图以后攥着四五百兆），设成 0 就还；别的系统不认，没有影响
 pub const NO_HOARD: &str = "MallocLargeCache";
 
+/// 起好的那个
+enum Started {
+    Here(Child),
+    /// 起到桌面里去了（desktop.rs）
+    #[cfg(windows)]
+    There(desktop::Far),
+}
+
+impl Started {
+    /// 退了：怎么退的
+    fn ended(&mut self) -> Option<String> {
+        match self {
+            Started::Here(child) => child.try_wait().ok().flatten().map(|status| status.to_string()),
+            #[cfg(windows)]
+            Started::There(far) => far.ended().then(String::new),
+        }
+    }
+}
+
 /// 起一个大脑进程，脱离这个进程（和这次 SSH）
-fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
+fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Started, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let output = std::fs::File::create(log).map_err(|error| format!("写不了 {}：{error}", log.display()))?;
-    let mut command = Command::new(program);
     // 它自己找会找到外面的仓库去的（main.rs：子目录自己名下有会话）：明说就是这个目录
     let exact = home::find_workspace(workspace) != workspace;
+    let linger = linger.to_string();
+    let words: Vec<&str> = ["run"].into_iter().chain(exact.then_some(".")).chain(["--idle", "--linger", &linger]).collect();
+    #[cfg(windows)]
+    if let Some(user) = desktop::elsewhere() {
+        let order = desktop::Order::new(program.clone(), words.iter().map(|word| word.to_string()).collect(), workspace.into(), log.into());
+        match order.send(&user) {
+            Ok(far) => return Ok(Started::There(far)),
+            Err(why) => eprintln!("（没能起到桌面里，就地起：{why}）"),
+        }
+    }
+    let output = std::fs::File::create(log).map_err(|error| format!("写不了 {}：{error}", log.display()))?;
+    let mut command = Command::new(program);
     command
-        .arg("run")
-        .args(exact.then_some("."))
-        .args(["--idle", "--linger", &linger.to_string()])
+        .args(words)
         .current_dir(workspace)
         .env(NO_HOARD, "0")
         .stdin(Stdio::null())
@@ -219,21 +238,9 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Child, String> {
         });
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        keep_own_pipes();
-        // 自己有一个不露面的控制台，它跑 git 这些时接着用。DETACHED_PROCESS 是一个都没有：每跑一次就冒一个黑窗口
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        // 作业不许脱离（有的 SSH 服务这样）：退回不脱离
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        if let Ok(child) = command.spawn() {
-            return Ok(child);
-        }
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-    command.spawn().map_err(|error| format!("起不了大脑：{error}"))
+    return desktop::apart(&mut command).map(Started::Here).map_err(|error| format!("起不了大脑：{error}"));
+    #[cfg(unix)]
+    command.spawn().map(Started::Here).map_err(|error| format!("起不了大脑：{error}"))
 }
 
 #[cfg(test)]

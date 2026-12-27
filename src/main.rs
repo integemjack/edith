@@ -47,6 +47,8 @@ mod commands;
 mod deferred;
 mod defs;
 mod desk;
+#[cfg(windows)]
+mod desktop;
 mod downloads;
 mod draft;
 mod folds;
@@ -270,6 +272,10 @@ fn main() {
         std::process::exit(1);
     }
     clock::load();
+    #[cfg(windows)]
+    if let Some(done) = desktop::command(&arguments) {
+        return exit_on(done);
+    }
     if let Some(done) = pack::command(&arguments).or_else(|| carry::command(&arguments)) {
         return exit_on(done);
     }
@@ -567,8 +573,8 @@ fn run(options: Options) -> Result<(), String> {
         }
         if capabilities::visitors() > 0 || working {
             idle_since = std::time::Instant::now();
-        } else if idle_since.elapsed().as_secs() >= linger && instance::close_if_alone() {
-            eprintln!("闲了 {linger} 秒，没有连接：退出");
+        } else if idle_since.elapsed().as_secs() >= patience(linger) && instance::close_if_alone() {
+            eprintln!("闲了 {} 秒，没有连接：退出", idle_since.elapsed().as_secs());
             shutdown(0);
         }
         if calm_since.elapsed().as_secs() >= UPGRADE_CALM_SECONDS
@@ -580,6 +586,15 @@ fn run(options: Options) -> Result<(), String> {
             shutdown(0);
         }
     }
+}
+
+/// 闲多久退。Windows：起的时候没人登录、只好待在没有桌面的地方，后来登录了的，一闲下来就让位，下次起到桌面里去（desktop.rs）
+fn patience(linger: u64) -> u64 {
+    #[cfg(windows)]
+    if desktop::elsewhere().is_some() {
+        return linger.min(30);
+    }
+    linger
 }
 
 /// 程序文件换了之后要闲这么久才退（刚交来的话别赶上退出）
