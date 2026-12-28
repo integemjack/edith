@@ -54,12 +54,7 @@ fn change(session: &str, edit: impl FnOnce(&mut Kept)) {
         }
         return;
     }
-    let file = file.or_else(|| {
-        let file = File::options().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
-        file.try_lock().ok()?;
-        Some(file)
-    });
-    let Some(mut file) = file else { return };
+    let Some(mut file) = file.or_else(|| crate::draft::hold(&path)) else { return };
     // 每改一次往后接一行，读的认最后一行完整的（换行写在前面：上次只写进去半行的不连累这行）。
     // 改写原来那段的话，正好在中间被杀，就什么都不剩了。攒多了才从头来；记不下来（盘满了）不耽误干活
     let text = format!("\n{}", json!({ "out": kept.out, "next": kept.next, "inputs": kept.inputs }));
@@ -103,6 +98,10 @@ fn read(session: &str) -> Option<(Value, File)> {
     file.try_lock().ok()?;
     let mut text = Vec::new();
     let _ = file.read_to_end(&mut text);
+    // 空的是刚开出来、刚删掉的，不收（同 draft::adopt）
+    if text.is_empty() {
+        return None;
+    }
     Some((last(&String::from_utf8_lossy(&text)), file))
 }
 

@@ -67,6 +67,8 @@ pub struct Origin {
     pub commands: bool,
     /// 会话之间发的、会话交回的（between.rs）
     pub between: crate::between::Tag,
+    /// 子智能体交回的：派它们的是哪几轮（edith-friday：那一轮从哪来，这一轮的回答就回到哪）
+    pub turns: Vec<String>,
     /// 交话那边给这一句定的编号：断开了不知道到没到，拿同一个再来，说过了的不再说（空的是没给）
     pub once: String,
 }
@@ -83,7 +85,16 @@ impl Origin {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "capability": self.capability, "kind": self.kind, "from": self.from })
+        let mut value = json!({ "capability": self.capability, "kind": self.kind, "from": self.from });
+        if !self.turns.is_empty() {
+            value["turns"] = json!(self.turns);
+        }
+        value
+    }
+
+    /// 几段并成一轮：派它们的那几轮都算
+    fn join(&mut self, other: &Origin) {
+        self.turns.extend(other.turns.iter().filter(|turn| !self.turns.contains(turn)).cloned().collect::<Vec<_>>());
     }
 
     /// 用户自己打的（终端里，或全权连接说是 user 的）
@@ -781,7 +792,8 @@ fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
         state.cancel = Arc::new(AtomicBool::new(false));
         if !state.interjections.is_empty() {
             let leftovers: Vec<Input> = std::mem::take(&mut state.interjections);
-            let origin = leftovers[0].origin.now(&session_id);
+            let mut origin = leftovers[0].origin.now(&session_id);
+            leftovers[1..].iter().for_each(|item| origin.join(&item.origin));
             leftovers[1..].iter().for_each(|item| crate::between::joined(item.origin.between.ask));
             let text = leftovers.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n\n");
             input = Input::new(text, origin, new_turn_id(), true);
@@ -801,6 +813,7 @@ fn work(session_id: String, first: Input, mut again: Option<again::Again>) {
                 {
                     let following = state.queue.pop_front().unwrap();
                     next.origin.between.hops = next.origin.between.hops.max(following.origin.between.hops);
+                    next.origin.join(&following.origin);
                     next.text = format!("{}\n\n{}", next.text, following.text);
                 }
                 input = next;

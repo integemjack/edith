@@ -90,10 +90,15 @@ pub fn going(id: &str) -> PathBuf {
     dir().join(format!("{id}.going"))
 }
 
+/// 旁边的 .going / .ledger 里有东西。空的是刚开出来还没写的（或者大脑正好死在这当口），没什么要接的，留给下一轮接着用
+pub fn holds(path: &Path) -> bool {
+    path.metadata().is_ok_and(|file| file.len() > 0)
+}
+
 /// 上一个大脑留下了东西的（没做完的一轮、没交回的、排着的）
 pub fn unfinished() -> Vec<String> {
     let kept = |path: PathBuf| {
-        let of = path.extension().is_some_and(|kind| kind == "going" || kind == "ledger");
+        let of = path.extension().is_some_and(|kind| kind == "going" || kind == "ledger") && holds(&path);
         path.file_stem().filter(|_| of).map(|id| id.to_string_lossy().into_owned())
     };
     let mut ids: Vec<String> =
@@ -631,7 +636,8 @@ fn scan(dir: &Path) -> Vec<Found> {
                 let head = meta.ok().and_then(|meta| known(&path, &meta));
                 found.insert(id.to_string(), Found { id: id.to_string(), odd: head.is_none(), head });
             }
-            "json" | "going" | "ledger" => beside.push(name),
+            "json" => beside.push(name),
+            "going" | "ledger" if holds(&entry.path()) => beside.push(name),
             _ => {}
         }
     }
@@ -934,6 +940,9 @@ mod tests {
         assert!(Arc::ptr_eq(&rows()[0], &rows()[0]));
         let old = uuid::Uuid::new_v4().to_string();
         std::fs::write(going(&one.id), "").unwrap();
+        assert!(Arc::ptr_eq(&rows()[0], &rows()[0]) && going(&one.id).exists() && unfinished().is_empty(), "空的不算留下的");
+        std::fs::write(going(&one.id), json!({ "start": 2, "first": {}, "about": null }).to_string() + "\n").unwrap();
+        assert_eq!(unfinished(), [one.id.clone()]);
         std::fs::write(dir().join(format!("{old}.json")), json!({ "id": old, "title": "老的", "cwd": "/w", "history": [] }).to_string())
             .unwrap();
         std::fs::write(dir().join("别的.txt"), "x").unwrap();

@@ -21,9 +21,14 @@ pub(super) enum Start {
     Again(Box<Paused>),
 }
 
+/// 这段会话派出去的，大脑没了还接着做：主人自己的、藏着的（助手那段）；客人的有它们自己管
+pub fn lasts(owner: &str) -> bool {
+    owner.is_empty() || owner.starts_with('#')
+}
+
 /// 开始记（派出去的时候）。group：和谁一起交回（空的：自己交）；plan：工作流的第一步记着整个流程
 pub(super) fn note_down(agent: &Agent, group: &str, plan: Value) {
-    if !crate::approval::lasts(&agent.origin) || !crate::sessions::owner_of(&agent.session).is_empty() {
+    if !crate::approval::lasts(&agent.origin) || !lasts(&crate::sessions::owner_of(&agent.session)) {
         return;
     }
     let about = json!({

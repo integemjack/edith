@@ -937,6 +937,7 @@ impl Capability {
             images,
             commands: full && params["commands"] == true,
             between: Default::default(),
+            turns: Vec::new(),
             once: params["once"].as_str().filter(|once| once.len() <= 64).unwrap_or("").to_string(),
         }
     }

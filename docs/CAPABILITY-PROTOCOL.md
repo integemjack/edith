@@ -524,7 +524,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 
 | `type` | `data` | 什么时候 |
 |---|---|---|
-| `turn.started` | `{text, origin: {capability, kind, from}, request?}` | 开始一轮：交来的原话、从哪来（`capability` 为空是终端里打的）；大脑断在半路、起来后自己接着做的带 `request`（用户原来要的是什么） |
+| `turn.started` | `{text, origin: {capability, kind, from, turns?}, request?}` | 开始一轮：交来的原话、从哪来（`capability` 为空是终端里打的；`kind` 是 `agent` 的是派出去的交回了，`turns` 是哪几轮派的）；大脑断在半路、起来后自己接着做的带 `request`（用户原来要的是什么） |
 | `input` | `{text, origin}` | 干活时补充的话塞进了这一轮（工具跑完、下一段请求之前；原话，同 `turn.started`） |
 | `text` | `{text}` | 回答的文字，一块块到（拼起来是这一段回答） |
 | `thinking` | `{text}` | 模型的思考（模型给了才有） |

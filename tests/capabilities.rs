@@ -2999,6 +2999,65 @@ fn a_helper_that_waits_outlives_the_brain() {
     assert!(row["working"].is_null() && !desk.events.iter().any(asks), "{row}");
 }
 
+/// 助手那段（藏着的，owner 是「#…」）派出去的停着，一样接着等；它自己断了的那一轮、排着的归它的主人管，大脑不接着做。
+/// 交回时说得出是哪一轮派的
+#[test]
+fn what_the_assistant_sent_out_outlives_the_brain() {
+    let (work, home) = scratch("outlive-assistant");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let asks = |message: &Value| message["method"] == "approve";
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    desk.ask("modes.default", json!({ "autoContinue": true })).unwrap();
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e81";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work, "instructions": "你是测试助手。", "owner": "#assistant" })).unwrap();
+    let say = |text: &str| json!({ "session": id, "text": text, "kind": "user", "mode": "auto", "urgency": "queue" });
+    let started = |message: &Value| message["params"]["type"] == "turn.started" && message["params"]["session"] == id;
+    let sent = |desk: &mut Desk, task: String, name: &str| {
+        let tasks = json!([{ "task": task, "name": name }]);
+        desk.ask("sense", say(&format!("按活派活 {tasks}"))).unwrap()["turn"].clone()
+    };
+    std::fs::write(work.join("旧的.txt"), "x").unwrap();
+    let turn = sent(&mut desk, chore("子任务", &[&remove("旧的.txt"), "echo 好了"]), "清理的");
+    let first = desk.next("子智能体来问", asks);
+    desk.next("派完", done_in(id));
+    // 它自己又在回一句，后面还排着一句：说得紧挨着，正好赶上那一轮刚开始记
+    desk.events.clear();
+    desk.ask("sense", say("慢很久")).unwrap();
+    desk.next("又开始一轮", started);
+    desk.ask("sense", say("只聊天：排着的")).unwrap();
+    kill_brains(&home);
+
+    desk = desk_that_asks(&home, model.port, &work);
+    let again = desk.next("再来问", asks);
+    assert_eq!(again["params"], first["params"]);
+    let rows = desk.ask("sessions.list", json!({})).unwrap();
+    let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone();
+    assert_eq!((&row["working"], &row["team"], &row["queue"]), (&json!(false), &json!(1), &Value::Null), "{row}");
+    assert_eq!(row["asking"][0]["data"]["call"], first["params"]["call"], "{row}");
+    let talk = desk.talk(id);
+    assert!(["慢很久", "只聊天：排着的"].iter().all(|said| talk.iter().any(|text| text.contains(said))), "{talk:?}");
+    desk.decide(&again, "allow");
+    let back = desk.next("验收", started);
+    let origin = &back["params"]["data"]["origin"];
+    assert_eq!((&origin["kind"], &origin["turns"]), (&json!("agent"), &json!([turn])), "{back}");
+    desk.next("验收完", done_in(id));
+    assert!(!work.join("旧的.txt").exists());
+
+    // 做到一半断了的：不接，记进历史
+    sent(&mut desk, chore("子任务", &["sleep 30"]), "半路的");
+    desk.next("派完", done_in(id));
+    assert!(wait_until(10, || desk.agent(id, "半路的")["steps"] == 1));
+    kill_brains(&home);
+    desk = desk_that_asks(&home, model.port, &work);
+    let rows = desk.ask("sessions.list", json!({})).unwrap();
+    let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone();
+    assert_eq!((&row["working"], &row["team"]), (&json!(false), &Value::Null), "{row}");
+    let last = desk.talk(id).pop().unwrap();
+    assert!(last.starts_with("[EDITH 中途退出过，派出去的没做完]") && last.contains("「半路的」没做完"), "{last}");
+    assert!(!desk.events.iter().any(started));
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+}
+
 /// 一起派的、工作流里的：有停着的就整批接回来，做完了的、断在半路的先记着，等它做完一起交；没轮到的步骤照样往下做
 #[test]
 fn a_whole_team_outlives_the_brain() {

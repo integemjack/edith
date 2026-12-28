@@ -55,8 +55,7 @@ impl State {
 impl Draft {
     /// 开始记。别的大脑正在这段会话里干活、盘锁不了：None
     pub fn begin(path: PathBuf, start: usize, first: Value, about: Value) -> Option<Draft> {
-        let file = File::options().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
-        file.try_lock().ok()?;
+        let file = hold(&path)?;
         file.set_len(0).ok()?;
         let draft = Draft { path, state: Mutex::new(State::new(file, 0, 0)) };
         draft.state.lock().unwrap().put(&[json!({ "start": start, "first": first, "about": about })]);
@@ -148,6 +147,41 @@ impl State {
     }
 }
 
+/// 开一份来记，一直锁着。正好有人在读这段会话（用户连着说了两句）、锁着的，等它看完；锁上了、盘上却已经不是这份的（上一份刚删掉），
+/// 写进去谁也看不到，重新开一份。一直锁不上（别的大脑在用、盘锁不了）：None
+pub fn hold(path: &Path) -> Option<File> {
+    let since = Instant::now();
+    loop {
+        let file = File::options().create(true).truncate(false).read(true).write(true).open(path);
+        match file.map(|file| (file.try_lock(), file)) {
+            Ok((Ok(()), file)) if there(&file, path) => return Some(file),
+            Ok((Ok(()) | Err(std::fs::TryLockError::WouldBlock), _)) => {}
+            // Windows 上刚删掉、还有人开着的打不开
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            _ => return None,
+        }
+        if since.elapsed() > Duration::from_secs(1) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// 开着的这份还在盘上
+fn there(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let one = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+        file.metadata().ok().map(one) == path.metadata().ok().map(one)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.exists()
+    }
+}
+
 /// 有大脑正在做这一轮（它一直锁着这份）
 pub fn busy(path: &Path) -> bool {
     File::options().read(true).write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
@@ -159,13 +193,17 @@ pub fn discard(path: &Path, file: &File) {
     let _ = std::fs::remove_file(path);
 }
 
-/// 留下了没做完的一轮、又没人在做：返回要接进存档的（history 是存档里的），存好了调 [`Left::done`]
+/// 留下了没做完的一轮、又没人在做：返回要接进存档的（history 是存档里的），存好了调 [`Left::done`]。
+/// 空的不收：是刚开出来、还没锁上的，或者刚删掉的——照名字去删，删掉的是下一轮新开的那份
 pub fn adopt(path: PathBuf, history: &[Value]) -> Option<Left> {
     // 每次读会话都来看一眼：平常没有这个文件
     let mut file = File::options().read(true).write(true).open(&path).ok()?;
     file.try_lock().ok()?;
     let mut text = Vec::new();
     let _ = file.read_to_end(&mut text);
+    if text.is_empty() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&text);
     let messages = replay(&text, history);
     Some(Left { messages, path, file })
@@ -368,6 +406,35 @@ mod tests {
         assert_eq!(left.messages.len(), 3);
         left.done();
         assert!(adopt(path, &[]).is_none());
+    }
+
+    /// 刚开出来就有人来读这段会话：不会被当成上次留下的收走
+    #[test]
+    fn a_fresh_one_is_not_taken_for_a_leftover() {
+        let path = std::env::temp_dir().join(format!("edith-draft-{}.going", uuid::Uuid::new_v4()));
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                        adopt(path.clone(), &[]).into_iter().for_each(Left::done);
+                    }
+                });
+            }
+            let lost = (0..300).filter(|round| {
+                let draft = Draft::begin(path.clone(), 0, json!({}), Value::Null);
+                draft.iter().for_each(|draft| draft.keep(0, &[json!({ "role": "user", "content": round })]));
+                std::thread::sleep(Duration::from_micros(200));
+                // Windows 上锁着的别人读不了，只看还在不在
+                let kept =
+                    if cfg!(windows) { path.exists() } else { std::fs::read_to_string(&path).is_ok_and(|text| text.lines().count() == 2) };
+                draft.iter().for_each(Draft::done);
+                !kept
+            });
+            let lost = lost.count();
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(lost, 0);
+        });
     }
 
     #[test]

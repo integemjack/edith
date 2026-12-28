@@ -31,7 +31,7 @@ use crate::tools::Outcome;
 
 #[path = "revive.rs"]
 mod revive;
-pub use revive::{Group, about, claim, forget, go_on, held, waits};
+pub use revive::{Group, about, claim, forget, go_on, held, lasts, waits};
 use revive::{Start, handed, note_down};
 
 /// 最多几层（主智能体是第 0 层）
@@ -870,18 +870,20 @@ fn report(agent: &Agent) -> String {
 }
 
 /// 交回主智能体的会话：正在干活就补充进这一轮，闲着就开始新的一轮
-/// quiet：用户点了停的，记进历史就行，不然它又自己接着干起来（同 Friday 的 stopWithAgents）
-fn deliver(session: &str, report: &str, tools: &Tools, prefs: &brain::Prefs, quiet: bool) {
+/// turn：派它们的是哪一轮；quiet：用户点了停的，记进历史就行，不然它又自己接着干起来（同 Friday 的 stopWithAgents）
+fn deliver(session: &str, report: &str, turn: &str, tools: &Tools, prefs: &brain::Prefs, quiet: bool) {
     let urgency = match mind::working(session).is_some() {
         _ if quiet => Urgency::Note,
         true => Urgency::Interject,
         false => Urgency::Queue,
     };
-    let _ = mind::submit(session, report, Origin::agent(tools.clone(), prefs.clone()), urgency, None);
+    let origin = Origin { turns: vec![turn.to_string()], ..Origin::agent(tools.clone(), prefs.clone()) };
+    let _ = mind::submit(session, report, origin, urgency, None);
 }
 
 fn hand_in(agent: &Agent, report: &str) {
-    deliver(&agent.session, report, &agent.tools, &agent.chat, agent.quiet.load(Ordering::Relaxed));
+    let turn = agent.turn.lock().unwrap().clone();
+    deliver(&agent.session, report, &turn, &agent.tools, &agent.chat, agent.quiet.load(Ordering::Relaxed));
     handed(&agent.session, std::slice::from_ref(&agent.id));
 }
 
@@ -1235,6 +1237,7 @@ fn run_flow_apart(plan: Value, agents: Vec<Arc<Agent>>, paused: Vec<Option<Box<c
     let steps: Vec<Value> = plan["steps"].as_array().cloned().unwrap_or_default();
     // 派它们的那一轮的：几步都一样
     let (session, tools, prefs) = (agents[0].session.clone(), agents[0].tools.clone(), agents[0].chat.clone());
+    let turn = agents[0].turn.lock().unwrap().clone();
     let stop = Arc::new(AtomicBool::new(false));
     WORKFLOWS.lock().unwrap().insert(id.clone(), (session.clone(), stop.clone()));
     std::thread::spawn(move || {
@@ -1262,7 +1265,7 @@ fn run_flow_apart(plan: Value, agents: Vec<Arc<Agent>>, paused: Vec<Option<Box<c
                     .collect::<Vec<_>>(),
                 None,
             );
-        deliver(&session, &report, &tools, &prefs, quiet);
+        deliver(&session, &report, &turn, &tools, &prefs, quiet);
         handed(&session, &agents.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>());
         pending(&session, -1);
         mind::rested(&session);
