@@ -219,6 +219,13 @@ pub fn stop_session(session: &str) {
     }
 }
 
+/// 会话删了：它派过的也不再列（还没停下来的不动）
+pub fn removed(session: &str) {
+    if !busy(session) {
+        AGENTS.lock().unwrap().retain(|_, agent| agent.session != session);
+    }
+}
+
 /// 这个会话还有子智能体、工作流在后台没交回
 pub fn busy(session: &str) -> bool {
     out(session) > 0

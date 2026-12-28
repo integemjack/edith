@@ -1369,7 +1369,7 @@ impl Capability {
                 let id = params.get("id").and_then(Value::as_str).ok_or_else(|| invalid("要给 id"))?;
                 let session =
                     Session::find(id).filter(|session| self.owns(&session.id)).ok_or((protocol::NO_SESSION, format!("没有会话 {id}")))?;
-                // 停下后等这一轮收完（它结束时会存档，删早了又被写回来）；不等派出去的子 Agent（停了，交回时会话已经没了）
+                // 停下后等这一轮、派出去的子 Agent 都收完（它们结束时会存档、存运行记录，删早了又被写回来）
                 // kids：下面的几段一起删，都停下了再删。自己置顶了的在列表里单独放着，留下
                 let kids = self.kids(&session.id, params, &crate::desk::pinned());
                 let all = || std::iter::once(&session.id).chain(&kids);
@@ -1377,7 +1377,8 @@ impl Capability {
                     mind::stop(id);
                 }
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while all().any(|id| mind::working(id).is_some()) && std::time::Instant::now() < deadline {
+                let still = |id: &String| mind::working(id).is_some() || crate::team::busy(id);
+                while all().any(still) && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let removed = sessions::remove(&session.id);

@@ -4714,6 +4714,38 @@ fn a_session_opens_others_and_talks_to_them() {
     assert!(rows(&mut desk).iter().any(|row| row["id"] == small.as_str()));
 }
 
+/// 删掉一段还有子智能体在外面干的（助手清空说过的话也走这里）：它们停下，什么都不留——运行记录不又写回来，等批准的不再等
+#[test]
+fn a_removed_session_leaves_nothing_of_its_helpers() {
+    let (work, home) = scratch("removed-helpers");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let asks = |message: &Value| message["method"] == "approve";
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e84";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work, "owner": "#assistant" })).unwrap();
+    std::fs::write(work.join("旧的.txt"), "x").unwrap();
+    let slow = json!({ "task": chore("子任务", &["sleep 30", "echo 不该跑 > 又干了.txt"]), "name": "慢的" });
+    let nod = json!({ "task": chore("子任务", &[&remove("旧的.txt")]), "name": "清理的" });
+    let tasks = json!([slow, nod]);
+    desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {tasks}"), "kind": "user", "mode": "auto" })).unwrap();
+    desk.next("清理的来问", asks);
+    desk.next("派完", done_in(id));
+    assert!(wait_until(10, || desk.agent(id, "慢的")["steps"] == 1));
+    let since = std::time::Instant::now();
+    assert_eq!(desk.ask("sessions.remove", json!({ "id": id })).unwrap()["removed"], true);
+    assert!(since.elapsed() < Duration::from_secs(8), "等命令自己跑完了：{:?}", since.elapsed());
+    let left = |home: &Path| walk(home).into_iter().filter(|path| path.to_string_lossy().contains(id)).collect::<Vec<_>>();
+    assert_eq!(left(&home), Vec::<std::path::PathBuf>::new());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(left(&home), Vec::<std::path::PathBuf>::new(), "停下以后又写回来了");
+    assert!(desk.agents(id).is_empty() && work.join("旧的.txt").exists() && !work.join("又干了.txt").exists());
+    // 大脑再起来也没有它们
+    kill_brains(&home);
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(desk.agents(id).is_empty() && !desk.events.iter().any(asks) && left(&home).is_empty());
+}
+
 /// 收到「做完了」马上来问，不再说它在干（还要给开它的会话送回话，得过一会才真闲下来）
 #[test]
 fn a_finished_turn_is_not_listed_as_working() {

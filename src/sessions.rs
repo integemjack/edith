@@ -125,6 +125,7 @@ pub fn remove(id: &str) -> bool {
     let _ = std::fs::remove_file(project.join("reads").join(format!("{id}.json")));
     let _ = std::fs::remove_dir_all(project.join("agents").join(id));
     crate::changes::remove(id);
+    crate::team::removed(id);
     KEPT.lock().unwrap().remove(id);
     OWNERS.lock().unwrap().remove(id);
     removed
