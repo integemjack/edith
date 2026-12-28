@@ -3443,6 +3443,15 @@ fn what_a_guest_asked_for_outlives_the_brain() {
     };
     let shell = |command: String| format!("一起做 {}", json!([{ "name": "run_shell", "arguments": { "command": command } }]));
     let there = |file: &str| work.join(file).exists();
+    // 它是大脑一起来就说的，窗口连上之前就可能派完了：看列表，不等那一声
+    let row = |desk: &mut Desk, id: &str| -> Value {
+        let rows = desk.ask("sessions.list", json!({})).unwrap();
+        rows.as_array().unwrap().iter().find(|row| row["id"] == id).cloned().unwrap_or_default()
+    };
+    let paused = |asked: &Value| {
+        let (session, agent) = (&asked["params"]["session"], &asked["params"]["agent"]);
+        until_paused(&home, &agent.as_str().map_or_else(|| format!("{}.going", session.as_str().unwrap()), str::to_string));
+    };
     // 客人的只能在问的那张卡片上批，别处替不了（助手按设置自己批的也不行）
     let elsewhere = |desk: &mut Desk, asked: &Value| {
         let mut params = asked["params"].clone();
@@ -3458,8 +3467,8 @@ fn what_a_guest_asked_for_outlives_the_brain() {
     let mut desk = desk_that_asks(&home, model.port, &work);
     let first = desk.next("客人的来问", asks);
     let id = first["params"]["session"].as_str().unwrap().to_string();
-    let queued = || unfinished(&home).iter().any(|path| std::fs::read_to_string(path).is_ok_and(|kept| kept.contains("第二句")));
-    assert!(wait_until(20, queued));
+    assert!(wait_until(20, || row(&mut desk, &id)["queue"][0]["text"] == "原样回答：第二句"));
+    paused(&first);
     kill_brains(&home);
     hand(json!([]), wide.clone());
     desk = desk_that_asks(&home, model.port, &work);
@@ -3477,7 +3486,8 @@ fn what_a_guest_asked_for_outlives_the_brain() {
     desk = desk_that_asks(&home, model.port, &work);
     let first = desk.next("派出去的来问", asks);
     assert_eq!(first["params"]["session"], id);
-    desk.next("派完", done_in(&id));
+    assert!(wait_until(20, || row(&mut desk, &id)["working"] == false));
+    paused(&first);
     kill_brains(&home);
     hand(json!([]), wide.clone());
     desk = desk_that_asks(&home, model.port, &work);
@@ -3501,8 +3511,9 @@ fn what_a_guest_asked_for_outlives_the_brain() {
         desk = desk_that_asks(&home, model.port, &work);
         let asked = desk.next("客人的来问", asks);
         if !asked["params"]["agent"].is_null() {
-            desk.next("派完", done_in(&id));
+            assert!(wait_until(20, || row(&mut desk, &id)["working"] == false));
         }
+        paused(&asked);
         kill_brains(&home);
         hand(json!([]), json!("read"));
         desk = desk_that_asks(&home, model.port, &work);
