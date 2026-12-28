@@ -215,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             return chunk({"role": "assistant", "content": text}, "stop")
         # 派给子智能体的后面附着用户的原话：只看叫它做的那段
         told = last_user.split("## 主任务的背景")[0]
+        slow = "派活测试，慢一点" in first_user or "子任务：慢慢做完" in first_user
         def together(text):
             # 「一起做 [{name, arguments}, …]」：一次调几个
             todo = json.JSONDecoder().raw_decode(told[told.index("一起做 [") + 4:])[0]
@@ -230,12 +231,12 @@ class Handler(BaseHTTPRequestHandler):
                 events.append(together("照着做。"))
             elif "子任务：写一个文件" in last_user and not tools_since:
                 events.append(call("write_file", {"path": "sub.txt", "content": "x"}))
-            elif "派活测试，慢一点" in first_user and "sleep" not in everything:
+            elif slow and "sleep" not in everything:
                 # 先干一会儿，好在这时候给它补一句
-                events.append(call("run_shell", {"command": "sleep 2"}))
+                events.append(call("run_shell", {"command": "sleep 8" if "再慢点" in first_user else "sleep 2"}))
             elif "工作流测试，慢一点" in first_user and "sleep" not in everything:
                 events.append(call("run_shell", {"command": "sleep 2"}))
-            elif "派活测试，慢一点" in first_user:
+            elif slow:
                 heard = "看到补的话了" if "顺便看看乙" in everything else "没人补话"
                 events.append(say(f"结论：{heard}\n依据：无\n改动：无\n未完成与风险：无"))
             elif "上级验收没通过" in last_user:
@@ -246,7 +247,8 @@ class Handler(BaseHTTPRequestHandler):
             elif "第一步" in told:
                 events.append(say("结论：第一步做完\n依据：无\n改动：无\n未完成与风险：无"))
             else:
-                events.append(say("结论：子任务做完了\n依据：无\n改动：无\n未完成与风险：无"))
+                heard = "看到补的话了" if "追加了指示" in last_user else "子任务做完了"
+                events.append(say(f"结论：{heard}\n依据：无\n改动：无\n未完成与风险：无"))
         elif "现成测试" in first_user:
             # 点名现成的子智能体（reviewer）；「叫不存在的」点一个没有的
             if "交回结果" in last_user:
@@ -285,6 +287,9 @@ class Handler(BaseHTTPRequestHandler):
                 events.append(say("验收通过：" + ("改好的也收到了" if "按意见改好了" in last_user else "子任务做完了")))
             else:
                 task = "子任务：再往下派" if "再往下派" in first_user else "子任务：把这件事做完"
+                if slow and "中途退出过" in everything:
+                    # 断过的重派：补给它的话带上
+                    task = "子任务：慢慢做完" + ("，再慢点" if "再慢点" in first_user else "") + "".join(re.findall(r"中途补给它的话：[^\n\\]*", everything))
                 events.append(call("delegate_task", {"task": task, "name": "小助手"}))
         elif "并联测试" in first_user:
             if "都交回了" in last_user:

@@ -302,7 +302,7 @@ EDITH                                  能力
 | `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md，和装着的插件带的，名字是「插件:命令」，光写命令名、只有一个对得上时也认）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
 | `agents.list` | `{session?, last?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `failed`；给了 `last` 的话做完的只要最近这么多个（没做完的都给）。Agent 见 §7 的 `agent` 事件 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent）。工作流里还没轮到的那步也停得了，马上算停了，靠它的后面几步跳过 |
-| `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到）；`item` 是这一条的 id |
+| `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到，正写着最后那段的写完再看、重写一遍）；已经交回、正要交回的出错；`item` 是这一条的 id |
 | `agents.dequeue` | `{id, item}` | `{removed}`：拿掉它还没看的那条追加指示（Agent 的 `inbox` 里列着） |
 | `changes.list` | `{session}` | `{files:[{path, status, known, text, added, removed}]}`：这段会话（含它派的子 Agent）改了哪些文件——净改动，`status` 是 A / M / D，不知道原文的 `known: false`、增删是 -1 |
 | `changes.diff` | `{session, path}` | `{path, status, known, binary, tooLarge, old?, new?}`：一个文件的改动（基线和现在的全文，各最多 1 MB）；这段会话没动过它回 `-32002` |
@@ -540,7 +540,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 | `agent` | Agent | 一个子 Agent 派出来、开始、开始 / 用完一个工具、交回、没做成、被停掉、被打回（状态变了就推一次） |
 | `changed` | `{what, by}` | 会话本身变了，不在哪一轮里（`turn` 是空的）：`what` 是 `list`（名字、置顶、排着的话，或者多了一段）/ `prefs`（选的模型、权限）/ `history`（截过、换了分支：重新取）/ `files`（改动退回了）/ `gone`（删了）/ `models`（模型表变了，不属于哪段会话，`session` 是空的）/ `branch`（工作目录换了 git 分支，新的在 `branch` 里，`session` 也是空的）；`by` 是谁改的（自己改的不推给自己）。**不算在 `*` 里**，要就写明：`["*", "changed"]` |
 | `rest` | `{}` | 说过 `more`，可是不会再有一轮了：派出去的都被用户停了（不在哪一轮里，`turn` 是空的）。和 `changed` 一样不算在 `*` 里 |
-| `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件（在等额度的 `notice` 也带 `quota`） |
+| `agent.event` | `{agent, type, data}` | 子 Agent 干活时的一步：`type` 是 `text` / `thinking` / `tool` / `result` / `notice`，`data` 同主会话的这几种事件（在等额度的 `notice` 也带 `quota`）。`text` / `thinking` 带 `apart: true` 的是重写的那一遍的开头，另起一段（前面多一个空行，不认这个字段的照样往后接）；运行记录里那一段也带 `apart` |
 
 **Agent**：`{id, name, role, task, session, parent, call, slot, kind, depth, state, started, finished, steps, activity, reply, usage, inbox}`（`usage`：用的哪个模型、到现在各段请求加起来 `{model, requests, promptTokens, generatedTokens, cachedTokens, promptTime, generateTime, waits}`，第一段请求回来之前只有 `model`；`inbox`：它还没看的追加指示 `[{id, text}]`）——`parent` 是派它的上级子 Agent（主智能体派的是 `null`），
 `call` 是派它的那个工具调用（上级的 `delegate_task` / `run_parallel_tasks` / `run_workflow` 的调用 id），`slot` 是那一批里第几个，`kind` 是 `delegate` / `parallel` / `workflow`；

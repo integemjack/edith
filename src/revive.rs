@@ -198,9 +198,15 @@ fn rebuild(session: &str, meta: &Value, about: &Value) -> Option<Agent> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|item| item["text"].as_str())
-        .map(|said| Inbox::new(super::text("edith.sub.message", &[("text", said.to_string())]), said))
+        .filter_map(|item| {
+            let said = item["text"].as_str()?;
+            let new = Inbox::new(super::text("edith.sub.message", &[("text", said.to_string())]), said);
+            // id 不变：界面上看着的那条照样撤得掉
+            Some(Inbox { id: item["id"].as_str().map_or(new.id, str::to_string), ..new })
+        })
         .collect();
+    *agent.told.get_mut().unwrap() =
+        meta["told"].as_array().into_iter().flatten().filter_map(|said| said.as_str().map(str::to_string)).collect();
     // 断在半路的 stored 里已经标成没做成
     *agent.state.get_mut().unwrap() = match meta["state"].as_str()? {
         "done" => State::Done,
@@ -212,6 +218,9 @@ fn rebuild(session: &str, meta: &Value, about: &Value) -> Option<Agent> {
     for (at, piece) in agent.transcript.get_mut().unwrap().iter().enumerate() {
         if at == round {
             recorder.mark();
+        }
+        if piece["apart"] == true {
+            recorder.apart();
         }
         for event in happened(piece) {
             recorder.on(&event);

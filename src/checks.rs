@@ -19,19 +19,34 @@ use crate::brain::Event;
 pub struct Recorder {
     pub blocks: Vec<MessageBlock>,
     calls: HashMap<String, usize>,
-    /// 这一段从哪个块开始（打回接着做时，新的文字不接在上一次的块后面）
+    /// 这一次（派、打回）从哪个块开始
     boundary: usize,
+    /// 这一次里最近写的那段从哪个块开始（原地打回、写完才看到补的话，要重写一遍）：字不接在前一段后面
+    piece: usize,
 }
 
 impl Recorder {
-    /// 开始新的一段，返回它从第几个块开始
+    /// 开始新的一次，返回它从第几个块开始
     pub fn mark(&mut self) -> usize {
         self.boundary = self.blocks.len();
+        self.apart();
         self.boundary
     }
 
+    /// 接下来的另起一段
+    pub fn apart(&mut self) {
+        self.piece = self.blocks.len();
+    }
+
+    /// 交回的话：最近那段里写的，那段一个字没写的还是前面写的
+    pub fn reply(&self) -> String {
+        let last = delivery::final_reply(self.since(self.piece));
+        let reply = if last.trim().is_empty() { delivery::final_reply(self.latest()) } else { last };
+        reply.trim().to_string()
+    }
+
     pub fn on(&mut self, event: &Event) {
-        let fresh = self.blocks.len() <= self.boundary;
+        let fresh = self.blocks.len() <= self.piece;
         match event {
             Event::Text(text) => match self.blocks.last_mut() {
                 Some(MessageBlock { kind: BlockKind::Text(existing), .. }) if !fresh => existing.push_str(text),
@@ -187,9 +202,9 @@ pub fn main_followup(request: &str, blocks: &[MessageBlock], delegates: bool, do
 }
 
 /// 子智能体交回之前：要不要原地打回。task：派给它的任务
-pub fn child_followup(task: &str, blocks: &[MessageBlock], done: &HashSet<Kind>) -> Option<Followup> {
+pub fn child_followup(task: &str, record: &Recorder, done: &HashSet<Kind>) -> Option<Followup> {
+    let (blocks, reply) = (record.latest(), record.reply());
     let permissions = permissions(blocks);
-    let reply = delivery::final_reply(blocks);
     let worked = delivery::did_work(blocks, &permissions);
     let analysis = delivery::task_wants_analysis(task);
     let fresh = |kind: Kind| !done.contains(&kind);
@@ -292,6 +307,6 @@ mod tests {
         // 闲聊不催
         assert!(main_followup("你好", &planned.blocks, true, &HashSet::new()).is_none());
         let empty = record(&[]);
-        assert_eq!(child_followup("改好 a.py", &empty.blocks, &HashSet::new()).unwrap().kind, Kind::Empty);
+        assert_eq!(child_followup("改好 a.py", &empty, &HashSet::new()).unwrap().kind, Kind::Empty);
     }
 }

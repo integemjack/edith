@@ -2925,7 +2925,7 @@ fn a_helper_that_waits_outlives_the_brain() {
         assert_eq!(again["params"], first["params"]);
         let now = desk.agent(&id, "清理的");
         let same = |key: &str| assert_eq!(now[key], before[key], "{key}");
-        ["id", "task", "call", "state", "started", "steps", "activity", "transcript"].into_iter().for_each(same);
+        ["id", "task", "call", "state", "started", "steps", "activity", "transcript", "inbox"].into_iter().for_each(same);
         assert_eq!(now["inbox"][0]["text"], "顺便看看乙", "{now}");
         let rows = desk.ask("sessions.list", json!({})).unwrap();
         let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone();
@@ -3043,10 +3043,15 @@ fn what_the_assistant_sent_out_outlives_the_brain() {
     desk.next("验收完", done_in(id));
     assert!(!work.join("旧的.txt").exists());
 
-    // 做到一半断了的：不接，记进历史
-    sent(&mut desk, chore("子任务", &["sleep 30"]), "半路的");
+    // 做到一半断了的：不接，记进历史，补给它的话（看过的、还没看的）也写上
+    sent(&mut desk, chore("子任务", &["sleep 3"]), "半路的");
     desk.next("派完", done_in(id));
-    assert!(wait_until(10, || desk.agent(id, "半路的")["steps"] == 1));
+    for (step, said) in [(1, chore("先看看甲", &["sleep 30"])), (2, "再看看乙".into())] {
+        assert!(wait_until(30, || desk.agent(id, "半路的")["steps"] == step));
+        let half = desk.agent(id, "半路的");
+        assert_eq!(half["inbox"], json!([]), "前一句还没看：{half}");
+        desk.ask("agents.send", json!({ "id": half["id"], "text": said })).unwrap();
+    }
     kill_brains(&home);
     desk = desk_that_asks(&home, model.port, &work);
     let rows = desk.ask("sessions.list", json!({})).unwrap();
@@ -3054,6 +3059,7 @@ fn what_the_assistant_sent_out_outlives_the_brain() {
     assert_eq!((&row["working"], &row["team"]), (&json!(false), &Value::Null), "{row}");
     let last = desk.talk(id).pop().unwrap();
     assert!(last.starts_with("[EDITH 中途退出过，派出去的没做完]") && last.contains("「半路的」没做完"), "{last}");
+    assert!(last.contains("中途补给它的话：「先看看甲") && last.contains("」「再看看乙」\n"), "{last}");
     assert!(!desk.events.iter().any(started));
     assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
 }
@@ -3623,6 +3629,77 @@ fn one_waiting_helper_is_told_to_try_again() {
     desk.all_back(&id);
     assert_eq!((desk.agent(&id, "甲")["state"].clone(), desk.agent(&id, "乙")["state"].clone()), (json!("done"), json!("done")));
     assert_eq!(desk.ask("sessions.retry", json!({ "id": id, "agent": one })).unwrap()["retrying"], false, "做完了");
+}
+
+/// 写着最后那段时（在等额度）补给它的话：写完才看到，接着重写一遍；交回的只有后写的，运行记录里各是一段；看完就要交了的不再收
+#[test]
+fn a_word_that_comes_while_it_writes_up_is_still_heard() {
+    let (work, home) = scratch("tell-late");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let engine = |id: &str, name: &str, host: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", model.port), "model": name, "apiKeySecret": "none" });
+    let engines = [engine("main", "fake", "127.0.0.1"), engine("poor", "used-up", "localhost")];
+    let config = json!({ "defaultEngine": "main", "engines": engines, "subAgentEngineID": "poor", "quotaFallback": "wait" });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL");
+    });
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    desk.ask("sense", json!({ "session": id, "text": "派活测试", "kind": "user" })).unwrap();
+    desk.next("派完", done_in(&id));
+    assert!(wait_until(30, || desk.agent(&id, "小助手")["activity"]["kind"] == "quota"), "{:?}", desk.agents(&id));
+    // 说在等的时候已经记着停在哪了：这时大脑没了也接得着
+    let going = unfinished(&home).into_iter().find(|path| path.parent().is_some_and(|dir| dir.ends_with("going"))).unwrap();
+    let last = std::fs::read_to_string(going).unwrap_or_default().lines().last().unwrap_or_default().to_string();
+    assert!(cfg!(windows) || last.starts_with(r#"{"paused":{"#) && last.contains(r#""quota""#), "{last}");
+    let agent = desk.agent(&id, "小助手")["id"].clone();
+    // 好几句一起来、一起撤：最后报的那份是全的，不停在旧的上
+    let together = |desk: &mut Desk, method: &str, all: Vec<Value>| -> (Vec<Value>, Value) {
+        let from = desk.next + 1;
+        for params in all {
+            desk.next += 1;
+            let ask = request(desk.next, method, params);
+            desk.write(ask);
+        }
+        let answers =
+            (from..=desk.next).map(|id| desk.next("回话", |message| message["id"] == id && message.get("method").is_none())).collect();
+        let last = desk.events.iter().rev().find(|event| event["params"]["type"] == "agent").unwrap();
+        (answers, last["params"]["data"]["inbox"].clone())
+    };
+    for _ in 0..5 {
+        let words = (0..20).map(|i| json!({ "id": agent, "text": format!("第 {i} 句") })).collect();
+        let (answers, last) = together(&mut desk, "agents.send", words);
+        assert_eq!((last.as_array().unwrap().len(), &last), (20, &desk.agent(&id, "小助手")["inbox"]));
+        let taken = answers.iter().map(|answer| json!({ "id": agent, "item": answer["result"]["item"] })).collect();
+        assert_eq!(together(&mut desk, "agents.dequeue", taken).1, json!([]));
+    }
+    for said in ["顺便看看乙", "别忘了丙"] {
+        assert_eq!(desk.ask("agents.send", json!({ "id": agent, "text": said })).unwrap()["name"], "小助手");
+    }
+    desk.events.clear();
+    std::fs::write(format!("{}.charged", log.display()), "").unwrap();
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    desk.next("验收", done_in(&id));
+    desk.all_back(&id);
+    let done = desk.agent(&id, "小助手");
+    let texts: Vec<&Value> = done["transcript"].as_array().unwrap().iter().filter(|piece| piece["type"] == "text").collect();
+    let said = |piece: &Value| piece["text"].as_str().unwrap().lines().next().unwrap().to_string();
+    assert_eq!((done["state"].as_str(), done["inbox"].clone()), (Some("done"), json!([])));
+    assert_eq!(texts.iter().map(|piece| said(piece)).collect::<Vec<_>>(), ["结论：子任务做完了", "结论：看到补的话了"]);
+    assert_eq!((done["reply"].clone(), texts[1]["apart"].clone()), (texts[1]["text"].clone(), json!(true)));
+    let asked = requests(&home);
+    let late = asked.iter().find(|one| one["messages"].to_string().contains("你写上面这段时")).expect("没给它看");
+    assert!(late["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("顺便看看乙\n别忘了丙"), "{late}");
+    // 推给界面的也隔开
+    let live: Vec<&Value> =
+        desk.events.iter().filter(|event| event["params"]["type"] == "agent.event" && event["params"]["data"]["type"] == "text").collect();
+    let apart: Vec<&str> = live
+        .iter()
+        .filter(|event| event["params"]["data"]["data"]["apart"] == true)
+        .filter_map(|event| event["params"]["data"]["data"]["text"].as_str())
+        .collect();
+    assert!(apart.len() == 1 && apart[0].starts_with("\n\n"), "{live:?}");
+    assert!(desk.ask("agents.send", json!({ "id": agent, "text": "再看看" })).is_err());
 }
 
 /// 做到一半断了的不自己接；排着的话马上轮到，告诉模型先把断了的做完。隔了一天的只记下

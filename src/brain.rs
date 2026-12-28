@@ -114,14 +114,14 @@ impl Context {
         let (what, quota) = if what["type"] == "quota" { (Value::Null, what["data"].clone()) } else { (what, Value::Null) };
         let mut standing = match &self.me {
             None => crate::mind::standing(&self.session)?,
-            Some(me) => {
-                crate::team::asks_for(&me.id, what.clone());
-                json!({ "n": 0, "events": [], "waiting": if what.is_null() { json!([]) } else { json!([what]) } })
-            }
+            Some(_) => json!({ "n": 0, "events": [], "waiting": if what.is_null() { json!([]) } else { json!([what]) } }),
         };
         standing["quota"] = quota;
         if let Some(draft) = &self.draft {
             draft.pause(&standing);
+        }
+        if let Some(me) = &self.me {
+            crate::team::asks_for(&me.id, what);
         }
         Some(Hold(self.draft.clone(), self.me.as_ref().map(|me| me.id.clone())))
     }
@@ -1210,17 +1210,19 @@ fn out_of_quota(
     *quota_waits += 1;
     let planned = quota::wait_for(kind, resume_at, *quota_waits, now);
     let text = quota::wait_text(kind, planned.resume_at, planned.known, now);
-    // 先记上再说：界面一看到在等，马上就能叫它再试
+    // 先记上再说：界面一看到在等，马上就能叫它再试。派出去的停在哪也先记，这时大脑没了也接得着（主智能体的要带上说的这句，说了再记）
     let waiting = standin::wait(&context.session, context.me.as_ref().map(|me| me.id.as_str()));
+    // Claude Code 的不记：它自己的智能体做到哪了接不回来
+    let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
+    let rests = json!({ "kind": kind_name(kind), "resumeAt": planned.resume_at.to_rfc3339(), "key": key });
+    let hold = || if is_agent_power(model) { None } else { context.hold(json!({ "type": "quota", "data": rests })) };
+    let early = context.me.as_ref().and_then(|_| hold());
     on(Event::Quota {
         text: format!("{text}（{}）", message.chars().take(200).collect::<String>()),
         kind: kind_name(kind).to_string(),
         resume_at: planned.resume_at.to_rfc3339(),
     });
-    // Claude Code 的不记：它自己的智能体做到哪了接不回来
-    let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
-    let rests = json!({ "kind": kind_name(kind), "resumeAt": planned.resume_at.to_rfc3339(), "key": key });
-    let _held = (!is_agent_power(model)).then(|| context.hold(json!({ "type": "quota", "data": rests })));
+    let _held = early.or_else(hold);
     let mut seconds = (planned.resume_at - now).num_milliseconds().max(0) as f64 / 1000.0;
     // 测试用：最多等这么多秒（真用时没有这个变量）
     if let Some(most) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
@@ -1292,9 +1294,11 @@ fn out_of_service(
     }
     let waiting = standin::wait(&context.session, context.me.as_ref().map(|me| me.id.as_str()));
     let resume_at = since.to_rfc3339();
-    on(Event::Quota { text: format!("{message}——{text}"), kind: kind.into(), resume_at: resume_at.clone() });
     let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
-    let _held = context.hold(json!({ "type": "quota", "data": { "kind": kind, "resumeAt": resume_at, "key": key } }));
+    let hold = || context.hold(json!({ "type": "quota", "data": { "kind": kind, "resumeAt": resume_at, "key": key } }));
+    let early = context.me.as_ref().and_then(|_| hold());
+    on(Event::Quota { text: format!("{message}——{text}"), kind: kind.into(), resume_at: resume_at.clone() });
+    let _held = early.or_else(hold);
     let mut chosen = context.prefs.engine.clone();
     let mut asked = 0;
     loop {
