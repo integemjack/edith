@@ -638,7 +638,8 @@ fn browser() -> Option<String> {
 fn render(url: &str) -> Option<String> {
     let program = browser()?;
     let profile = std::env::temp_dir().join(format!("edith-browser-{}", std::process::id()));
-    let mut child = Command::new(program)
+    let mut browser = Command::new(program);
+    browser
         // 无头模式的 UA 带 HeadlessChrome、还标着自动化：Cloudflare 这类挡爬虫的会停在「请稍候…」——换成普通浏览器的样子
         .args([
             "--headless=new",
@@ -654,9 +655,8 @@ fn render(url: &str) -> Option<String> {
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = friday_core::launch::spawn(&mut browser).ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut html = String::new();

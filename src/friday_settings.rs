@@ -18,7 +18,7 @@ pub fn read(dir: &Path) -> Map<String, Value> {
     if !cfg!(target_os = "macos") || std::env::var_os("FRIDAY_DATA_DIR").is_some_and(|dir| !dir.is_empty()) {
         return Map::new();
     }
-    let output = std::process::Command::new("/usr/bin/defaults").args(["export", "com.example.Friday", "-"]).output();
+    let output = friday_core::launch::output(std::process::Command::new("/usr/bin/defaults").args(["export", "com.example.Friday", "-"]));
     output.map(|output| plist(&String::from_utf8_lossy(&output.stdout))).unwrap_or_default()
 }
 

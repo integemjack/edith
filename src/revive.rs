@@ -1,11 +1,12 @@
-//! 大脑没了又起来：主智能体派出去、停在那儿等人的子智能体（批准、额度）认领回来接着等，等到了接着做、照原来那样交回。
-//! 每个主智能体派的都边做边记一份（draft.rs）：`agents/<会话>/going/<id>`，开头那行的 about 是重新拼出它要的（用什么权限、照谁的设置、
+//! 大脑没了又起来：派出去、停在那儿等人的子智能体（批准、额度）认领回来接着等，等到了接着做、照原来那样交回。
+//! 每个都边做边记一份（draft.rs）：`agents/<会话>/going/<id>`，开头那行的 about 是重新拼出它要的（用什么权限、照谁的设置、
 //! 接在哪段对话后面、和谁一起交回）；给界面看的那份运行记录（`agents/<会话>/<id>.json`）里已经有的不再记。交回了就删。
 //!
 //! - 一个个派的：停着的接回来；做到一半断了的和以前一样，告诉主智能体没做完（team::lost）——不知道那一步做没做，不自己接；
 //! - 一起交回的（并联派的、同一轮打回的）：只要有一个停着就整批接回来，做完了的、断了的先记着结果，等它做完一起交；
 //! - 工作流：同上，没开始的步骤照样等前面做完再开始，断了的算没做成；
-//! - 子智能体自己又往下派的，它正停在派活那一步、下面的在等人：不接（上面那个手上有做到一半的事）。
+//! - 子智能体自己又往下派的，它停在派活那一步等它们：下面有一个停着，它就也算停着，连同下面的一起接回来（几层都是），走回派活那一步时
+//!   接着等这几个（team::together），不重新派；做完了的、断了的先记着结果。下面没有停着的，它也算断了。
 
 use super::*;
 use crate::draft::{Draft, Paused};
@@ -46,7 +47,12 @@ pub(super) fn note_down(agent: &Agent, group: &str, plan: Value) {
 pub(super) fn handed(session: &str, ids: &[String]) {
     crate::ledger::back(session, ids);
     let agents: Vec<Arc<Agent>> = ids.iter().filter_map(|id| AGENTS.lock().unwrap().get(id).cloned()).collect();
-    for draft in agents.iter().filter_map(|agent| agent.draft.lock().unwrap().take()) {
+    erase(&agents);
+}
+
+/// 记的那份删掉
+pub(super) fn erase<'a>(agents: impl IntoIterator<Item = &'a Arc<Agent>>) {
+    for draft in agents.into_iter().filter_map(|agent| agent.draft.lock().unwrap().take()) {
         draft.done();
     }
 }
@@ -82,11 +88,44 @@ struct Member {
     agent: Arc<Agent>,
     paused: Option<Box<Paused>>,
     about: Value,
+    /// 它在等的那几个（它停着才有）
+    under: Vec<Member>,
+}
+
+impl Member {
+    /// 认领一个，连同它在等的。known：给界面看的那些
+    fn take(session: &str, known: &[Value], id: &str) -> Option<Member> {
+        let meta = known.iter().find(|agent| agent["id"] == id)?;
+        let (draft, about, paused) = crate::draft::claim(going(session).join(id))?;
+        let agent = rebuild(session, meta, &about)?;
+        *agent.draft.lock().unwrap() = Some(Arc::new(draft));
+        let mut member = Member { agent: Arc::new(agent), paused: paused.map(Box::new), about, under: Vec::new() };
+        let team = member.paused.as_ref().map(|paused| paused.team.clone()).unwrap_or_default();
+        if !team.is_empty() {
+            let under: Vec<Member> = team.iter().filter_map(|id| Member::take(session, known, id)).collect();
+            // 下面的一个都没停着、少了哪个的，接不起来
+            match under.len() == team.len() && under.iter().any(|one| one.paused.is_some()) {
+                true => member.under = under,
+                false => member.paused = None,
+            }
+        }
+        Some(member)
+    }
+
+    /// 它和它下面的
+    fn all(&self) -> Vec<&Member> {
+        std::iter::once(self).chain(self.under.iter().flat_map(Member::all)).collect()
+    }
 }
 
 impl Group {
+    fn all(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().flat_map(Member::all)
+    }
+
+    /// 接回来的这几个，连同它们下面的
     pub fn ids(&self) -> impl Iterator<Item = String> {
-        self.members.iter().map(|member| member.agent.id.clone())
+        self.all().map(|member| member.agent.id.clone())
     }
 
     /// 派它们的时候用户要的是什么
@@ -96,16 +135,19 @@ impl Group {
 
     /// 停在哪几件上
     fn waiting(&self) -> impl Iterator<Item = (&Agent, &Value)> {
-        self.members.iter().flat_map(|member| member.paused.iter().flat_map(|paused| &paused.waiting).map(|one| (&*member.agent, one)))
+        self.all().flat_map(|member| member.paused.iter().flat_map(|paused| &paused.waiting).map(|one| (&*member.agent, one)))
     }
+}
+
+/// 停在那儿等人的，或者在等它派出去的、那几个里有这样的
+fn stands(session: &str, id: &str) -> bool {
+    let path = going(session).join(id);
+    crate::draft::waits(&path).is_some() || crate::draft::awaited(&path).iter().any(|id| stands(session, id))
 }
 
 /// 上一个大脑派出去、没交回的这几个（ids 是账上的）派的时候记的：断在半路的先，停在那儿等的不算它断过；断过几回的按最多的
 pub fn about(session: &str, ids: &[String]) -> Option<Value> {
-    let kept = ids.iter().rev().filter_map(|id| {
-        let path = going(session).join(id);
-        Some((crate::draft::waits(&path).is_none(), crate::draft::about(&path, None)?))
-    });
+    let kept = ids.iter().rev().filter_map(|id| Some((!stands(session, id), crate::draft::about(&going(session).join(id), None)?)));
     kept.max_by_key(|(broken, about)| (*broken, about["cuts"].as_u64())).map(|(_, about)| about)
 }
 
@@ -117,12 +159,8 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
     let known = stored(session, &[], usize::MAX);
     let mut groups: Vec<Group> = Vec::new();
     for id in ids {
-        let Some(meta) = known.iter().find(|agent| agent["id"] == id.as_str()) else { continue };
-        let Some((draft, about, paused)) = crate::draft::claim(going(session).join(id)) else { continue };
-        let Some(agent) = rebuild(session, meta, &about) else { continue };
-        *agent.draft.lock().unwrap() = Some(Arc::new(draft));
-        let key = about["group"].as_str().unwrap_or("").to_string();
-        let member = Member { agent: Arc::new(agent), paused: paused.map(Box::new), about };
+        let Some(member) = Member::take(session, &known, id) else { continue };
+        let key = member.about["group"].as_str().unwrap_or("").to_string();
         match groups.iter_mut().find(|group| !key.is_empty() && group.key == key) {
             Some(group) => group.members.push(member),
             None => groups.push(Group { key, plan: Value::Null, members: vec![member] }),
@@ -143,9 +181,7 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
         }
     }
     for group in &groups {
-        for member in &group.members {
-            AGENTS.lock().unwrap().insert(member.agent.id.clone(), member.agent.clone());
-        }
+        AGENTS.lock().unwrap().extend(group.all().map(|member| (member.agent.id.clone(), member.agent.clone())));
         let paused = group.members.iter().filter(|member| member.paused.is_some());
         pending(session, if group.key.starts_with(FLOW) { 1 } else { paused.count() as isize });
         for (agent, one) in group.waiting() {
@@ -172,8 +208,8 @@ fn rebuild(session: &str, meta: &Value, about: &Value) -> Option<Agent> {
         allowed: serde_json::from_value(about["allowed"].clone()).ok()?,
         task: text(&meta["task"]),
         session: session.to_string(),
-        parent: None,
-        depth: 1,
+        parent: meta["parent"].as_str().map(str::to_string),
+        depth: meta["depth"].as_u64()? as usize,
         cwd: PathBuf::from(about["cwd"].as_str()?),
         tools: Tools::parse(&about["tools"])?,
         origin: text(&about["origin"]),
@@ -255,30 +291,34 @@ fn happened(piece: &Value) -> Vec<Event> {
     }
 }
 
+/// 接回来的一个摆成现在的样子，它在等的那几个交给它。flow：工作流的一步
+fn ready(member: &mut Member, flow: bool) {
+    let Member { agent, paused, under, .. } = member;
+    if paused.is_some() {
+        *agent.state.lock().unwrap() = State::Running;
+        agent.reply.lock().unwrap().clear();
+    } else if flow && agent.started.lock().unwrap().is_none() && agent.finished.lock().unwrap().is_none() {
+        // 工作流里还没轮到的
+        *agent.state.lock().unwrap() = State::Waiting;
+        agent.reply.lock().unwrap().clear();
+        *agent.activity.lock().unwrap() = json!({ "kind": "queued" });
+    } else {
+        agent.finished.lock().unwrap().get_or_insert_with(now);
+        // 打回时它原来的对话没留下：任务、它交的
+        let reply = agent.reply.lock().unwrap().clone();
+        let task = text("edith.sub.task", &[("task", agent.task.clone()), ("background", String::new()), ("now", mind::now_note())]);
+        *agent.history.lock().unwrap() = vec![json!({ "role": "user", "content": task }), json!({ "role": "assistant", "content": reply })];
+    }
+    publish(agent);
+    under.iter_mut().for_each(|one| ready(one, false));
+    *agent.under.lock().unwrap() = std::mem::take(under).into_iter().map(|one| (one.agent, one.paused)).collect();
+}
+
 /// 认领回来的接着做（会话已经接好了）
 pub fn go_on(groups: Vec<Group>) {
-    for Group { key, plan, members } in groups {
+    for Group { key, plan, mut members } in groups {
         let flow = key.starts_with(FLOW);
-        for Member { agent, paused, .. } in &members {
-            if paused.is_some() {
-                *agent.state.lock().unwrap() = State::Running;
-                agent.reply.lock().unwrap().clear();
-            } else if flow && agent.started.lock().unwrap().is_none() && agent.finished.lock().unwrap().is_none() {
-                // 工作流里还没轮到的
-                *agent.state.lock().unwrap() = State::Waiting;
-                agent.reply.lock().unwrap().clear();
-                *agent.activity.lock().unwrap() = json!({ "kind": "queued" });
-            } else {
-                agent.finished.lock().unwrap().get_or_insert_with(now);
-                // 打回时它原来的对话没留下：任务、它交的
-                let reply = agent.reply.lock().unwrap().clone();
-                let task =
-                    text("edith.sub.task", &[("task", agent.task.clone()), ("background", String::new()), ("now", mind::now_note())]);
-                *agent.history.lock().unwrap() =
-                    vec![json!({ "role": "user", "content": task }), json!({ "role": "assistant", "content": reply })];
-            }
-            publish(agent);
-        }
+        members.iter_mut().for_each(|member| ready(member, flow));
         if flow {
             let (agents, paused): (Vec<_>, Vec<_>) = members.into_iter().map(|member| (member.agent, member.paused)).unzip();
             run_flow_apart(plan, agents, paused);

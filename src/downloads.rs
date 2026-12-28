@@ -233,7 +233,7 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
     } else {
         tar.arg("-xf").arg(archive).arg("-C").arg(into);
     }
-    let output = tar.output().map_err(|error| format!("跑不了 tar：{error}"))?;
+    let output = friday_core::launch::output(&mut tar).map_err(|error| format!("跑不了 tar：{error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }

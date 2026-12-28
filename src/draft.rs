@@ -9,7 +9,8 @@
 //! 界面看得到的事件、在等什么，等额度的还有哪家的、等到几点），等到了接一行 `{"paused":null}`。大脑起来时把停着的认领走（[`paused`]、again.rs），同一轮接着等；
 //! 开头那行的 `about` 是接着做要的（没有的不接着做）。
 //!
-//! 主智能体派出去的子智能体也各记一份（team.rs、revive.rs），只为了停着时接得回来。
+//! 派出去的子智能体也各记一份（team.rs、revive.rs），只为了停着时接得回来。它又往下派了、在等那几个的，最后一行是
+//! `{"awaits":{…}}`：样子同 paused，多一个 team（等的是哪几个）；等到了也接一行 `{"paused":null}`。
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -108,12 +109,19 @@ impl Draft {
         let mut state = self.state.lock().unwrap();
         let events: Vec<Value> = live["events"].as_array().into_iter().flatten().skip(state.events).cloned().collect();
         state.events += events.len();
-        let mut paused =
-            json!({ "events": events, "n": live["n"], "waiting": live["waiting"], "batch": state.batch, "stats": state.stats, "tries": 0 });
+        let mut paused = state.stopped(events, live);
         if live["quota"].is_object() {
             paused["quota"] = live["quota"].clone();
         }
         state.put(&[json!({ "paused": paused })]);
+    }
+
+    /// 停下来等它派出去的这几个了
+    pub fn awaits(&self, team: &[String]) {
+        let mut state = self.state.lock().unwrap();
+        let mut awaits = state.stopped(Vec::new(), &json!({ "n": 0, "waiting": [] }));
+        awaits["team"] = json!(team);
+        state.put(&[json!({ "awaits": awaits })]);
     }
 
     /// 等到了：先写下来再去做，不会做了又问一遍
@@ -140,6 +148,11 @@ impl Draft {
 }
 
 impl State {
+    /// 停下来时的样子
+    fn stopped(&self, events: Vec<Value>, live: &Value) -> Value {
+        json!({ "events": events, "n": live["n"], "waiting": live["waiting"], "batch": self.batch, "stats": self.stats, "tries": 0 })
+    }
+
     /// 记不下来（盘满了）不耽误干活
     fn put(&mut self, lines: &[Value]) {
         self.wrote = Instant::now();
@@ -209,7 +222,7 @@ pub fn adopt(path: PathBuf, history: &[Value]) -> Option<Left> {
     Some(Left { messages, path, file })
 }
 
-/// 停在那儿等人的一轮
+/// 停在那儿等人（等它派出去的）的一轮
 #[derive(Debug, PartialEq)]
 pub struct Paused {
     pub first: Value,
@@ -225,6 +238,8 @@ pub struct Paused {
     pub calls: Vec<Value>,
     pub images: Vec<String>,
     pub stats: Value,
+    /// 在等它派出去的这几个（空的是在等人）
+    pub team: Vec<String>,
 }
 
 /// 认领了还没等到人就又没了，连着这么多回的不再接：别是接它把大脑弄没的
@@ -238,11 +253,11 @@ pub fn paused(path: PathBuf, history: &[Value]) -> Option<(Draft, Paused)> {
     file.read_to_end(&mut text).ok()?;
     let (paused, again) = halted(&String::from_utf8_lossy(&text), history)?;
     let mut state = State::new(file, paused.messages.len(), paused.events.len());
-    state.put(&[json!({ "paused": again })]);
+    state.put(&[again]);
     Some((Draft { path, state: Mutex::new(state) }, paused))
 }
 
-/// 上一个大脑派出去的一个子智能体记的那份（team.rs）：认领来接着写。开头的 about；停在那儿等人的，还有停在哪
+/// 上一个大脑派出去的一个子智能体记的那份（team.rs）：认领来接着写。开头的 about；停在那儿的，还有停在哪
 pub fn claim(path: PathBuf) -> Option<(Draft, Value, Option<Paused>)> {
     let mut file = File::options().read(true).write(true).open(&path).ok()?;
     file.try_lock().ok()?;
@@ -254,15 +269,17 @@ pub fn claim(path: PathBuf) -> Option<(Draft, Value, Option<Paused>)> {
     let halted = halted(&text, &[]);
     let mut state = State::new(file, halted.as_ref().map_or(0, |(paused, _)| paused.messages.len()), 0);
     if let Some((_, again)) = &halted {
-        state.put(&[json!({ "paused": again })]);
+        state.put(std::slice::from_ref(again));
     }
     Some((Draft { path, state: Mutex::new(state) }, about, halted.map(|(paused, _)| paused)))
 }
 
-/// 最后一行写着停在那儿、能接着做、存档还是停下时的样子；认领时再写一遍的（记着第几回了）
+/// 最后一行写着停在那儿、能接着做、存档还是停下时的样子；认领时再写一遍的那行（记着第几回了）
 fn halted(text: &str, history: &[Value]) -> Option<(Paused, Value)> {
     let lines = text.strip_suffix('\n')?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>().ok()?;
-    let (head, last) = (lines.first()?, &lines.last()?["paused"]);
+    let (head, last) = (lines.first()?, lines.last()?);
+    let key = ["paused", "awaits"].into_iter().find(|key| last[key].is_object())?;
+    let last = &last[key];
     let tries = last["tries"].as_u64()?;
     if tries >= TRIES || !head["about"].is_object() || head["start"].as_u64() != Some(history.len() as u64) {
         return None;
@@ -282,8 +299,9 @@ fn halted(text: &str, history: &[Value]) -> Option<(Paused, Value)> {
         calls: list(&last["batch"]["calls"]),
         images: texts(&last["batch"]["images"]),
         stats: last["stats"].clone(),
+        team: texts(&last["team"]),
     };
-    Some((paused, again))
+    Some((paused, json!({ key: again })))
 }
 
 /// 没人在做、断在半路的：开头记的 about（不接着做的是空的）。history 是存档里的：做完存好了、只是没来得及删的，还没开始的，不算
@@ -309,6 +327,13 @@ pub fn waits(path: &Path) -> Option<(&'static str, String)> {
     head["about"].as_object()?;
     let word = |key, value: &Value| Some((key, value.as_str()?.to_string()));
     word("asks", &last["paused"]["waiting"][0]["type"]).or_else(|| word("rests", &last["paused"]["quota"]["resumeAt"]))
+}
+
+/// 没有大脑管着的一段停在那儿等它派出去的哪几个（没有就不是在等它们）
+pub fn awaited(path: &Path) -> Vec<String> {
+    let text = std::fs::read(path).unwrap_or_default();
+    let last = String::from_utf8_lossy(&text).lines().next_back().and_then(|line| serde_json::from_str::<Value>(line).ok());
+    last.unwrap_or_default()["awaits"]["team"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
 }
 
 pub struct Left {

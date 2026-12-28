@@ -919,9 +919,7 @@ fn tools_command(arguments: &[String]) -> Result<(), String> {
 
 /// 是不是 edith-friday（跑它的 --version 看）
 fn is_gateway(path: &Path) -> bool {
-    std::process::Command::new(path)
-        .arg("--version")
-        .output()
+    friday_core::launch::output(std::process::Command::new(path).arg("--version"))
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).starts_with("edith-friday"))
 }
 

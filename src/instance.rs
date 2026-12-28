@@ -234,7 +234,8 @@ pub fn list() -> Vec<Value> {
             continue;
         }
         // 一时读不到、忙得没连上的不删：删了活着的，补回来之前别人会在同一个目录再起一个大脑
-        match home::read_json(&path) {
+        // macOS 上正好在换上新的那份时，偶尔说没有这个文件（约十万次一次），再读就有了
+        match home::read_json(&path).or_else(|| home::read_json(&path)) {
             Some(mut value) if alive(&value) => {
                 value["workspace"] = json!(home::workspace_name(value["workspace"].as_str().unwrap_or("").as_ref()));
                 running.push(value);
@@ -273,10 +274,12 @@ mod tests {
         std::thread::scope(|scope| {
             let writers: Vec<_> = (0..4).map(|_| scope.spawn(|| (0..100).for_each(|_| refresh()))).collect();
             while writers.iter().any(|writer| !writer.is_finished()) {
-                // Windows 上正在换名时可能读不到，读到了就得是整份
-                let text = std::fs::read_to_string(registry_path());
+                // Windows 上正在换名时可能读不到，读到了就得是整份；macOS 上偶尔要再读一次
+                let read = || std::fs::read_to_string(registry_path());
+                let text = read().or_else(|_| read());
                 assert!(cfg!(windows) || text.is_ok(), "{text:?}");
-                assert!(text.is_err() || home::read_json(&registry_path()).is_some() || cfg!(windows), "只写了一半");
+                let whole = |text: &String| serde_json::from_str::<Value>(text).is_ok();
+                assert!(text.as_ref().map_or(true, whole), "只写了一半：{text:?}");
             }
         });
         release();

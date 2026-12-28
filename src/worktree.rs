@@ -16,8 +16,8 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 pub fn git(directory: &Path, arguments: &[&str]) -> Result<String, String> {
-    let output =
-        Command::new("git").arg("-C").arg(plain(directory)).args(arguments).output().map_err(|error| format!("跑不了 git：{error}"))?;
+    let output = friday_core::launch::output(Command::new("git").arg("-C").arg(plain(directory)).args(arguments))
+        .map_err(|error| format!("跑不了 git：{error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }

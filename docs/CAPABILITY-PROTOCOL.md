@@ -300,7 +300,7 @@ EDITH                                  能力
 | `workspace.branch` | `{}` | `{branch}`：工作目录现在在 git 的哪个分支；没在分支上的是提交号前七位，不是仓库的是 null。问过以后每两秒看一眼，换了推 `changed`（`what` 是 `branch`）。只给全权的连接 |
 | `files.find` | `{query, session?}` | 按名字找工作目录里的文件、文件夹（界面上打「@」用）：最多 50 个相对路径，文件夹末尾带 `/`。给了 `session`，它另外加的目录（`sessions.prefs` 的 `dirs`）里的也找，给全路径。隐藏的、依赖、构建目录不进去。只给全权的连接 |
 | `commands.list` | 无 | 界面上打「/」能用的：`[{name, description, hint, source, kind}]`，`kind` 是 `command`（`.edith/commands`、`.claude/commands`、`~/.claude/commands`、`~/.edith/commands` 这些目录里的 .md，和装着的插件带的，名字是「插件:命令」，光写命令名、只有一个对得上时也认）或 `skill`。`sense` 带上 `commands: true`，话是「/名字 参数」时大脑展开成它的内容交给模型（正在干时排到这一轮后面），存档里用户那条的 `x_edith_typed` 记着原来打的；文件头的 `model`、`allowed-tools` 这一轮照着用，正文里的 !`命令` 先跑好、换成输出。只给全权的连接 |
-| `agents.list` | `{session?, last?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `failed`；给了 `last` 的话做完的只要最近这么多个（没做完的都给）。Agent 见 §7 的 `agent` 事件 |
+| `agents.list` | `{session?, last?}` | `[Agent]`：这个进程里的子 Agent（在跑的、跑过的），带运行记录 `transcript`；给了 `session` 只要那段会话的，以前的进程跑过的（存着的运行记录）也给，那时没做完的 `state` 算 `failed`；给了 `last` 的话做完的只要最近这么多个（没做完的都给）。Agent 见 §7 的 `agent` 事件；这份和 `agent`、`agent.event` 不交错：收到它之前说过的都在里面，之后说的都是它之后的，收到就整个换掉 |
 | `agents.stop` | `{id}` | `{name}`：停掉一个子 Agent（它往下派的跟着停；同 stop_agent）。工作流里还没轮到的那步也停得了，马上算停了，靠它的后面几步跳过 |
 | `agents.send` | `{id, text}` | `{name, item}`：给在做的子 Agent 追加指示（同 message_agent，它做完当前这一步就看到，正写着最后那段的写完再看、重写一遍）；已经交回、正要交回的出错；`item` 是这一条的 id |
 | `agents.dequeue` | `{id, item}` | `{removed}`：拿掉它还没看的那条追加指示（Agent 的 `inbox` 里列着） |

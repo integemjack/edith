@@ -503,7 +503,7 @@ fn launch(name: &str, config: &Value) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         process.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = process.spawn().map_err(|error| format!("起不了 {command}：{error}"))?;
+    let mut child = friday_core::launch::spawn(&mut process).map_err(|error| format!("起不了 {command}：{error}"))?;
     // 它的输出都记进日志
     for pipe in [
         child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
@@ -773,6 +773,7 @@ fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>
             Message::Request { id, method, params } => {
                 let (id, method, params) = (id.clone(), method.to_string(), params.clone());
                 std::thread::spawn(move || {
+                    let _steady = (method == "agents.list").then(|| crate::team::steady(params["session"].as_str()));
                     let handled = home::guarded(|| capability.handle(&method, &params));
                     let reply = match handled.unwrap_or_else(|message| Err((protocol::INTERNAL_ERROR, message))) {
                         Ok(result) => protocol::result(&id, result),

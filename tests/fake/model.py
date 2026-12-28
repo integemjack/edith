@@ -229,6 +229,10 @@ class Handler(BaseHTTPRequestHandler):
                 events.append(call("delegate_task", {"tasks": [{"task": "孙任务甲", "name": "孙甲"}, {"task": "孙任务乙", "name": "孙乙"}]}))
             elif "一起做 [" in told and not tools_since:
                 events.append(together("照着做。"))
+            elif "回来就打回：" in told and len(tools_since) == 1:
+                # 它派的交回了：打回一次（后面那段是意见）
+                back = {"id": re.findall(r"运行记录 id：(\w+)", tools_since[0]["content"])[0], "feedback": told[told.index("回来就打回：") + 6:]}
+                events.append(call("rework_agent", back))
             elif "子任务：写一个文件" in last_user and not tools_since:
                 events.append(call("write_file", {"path": "sub.txt", "content": "x"}))
             elif slow and "sleep" not in everything:

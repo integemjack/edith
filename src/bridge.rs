@@ -240,7 +240,7 @@ fn spawn(workspace: &Path, linger: u64, log: &Path) -> Result<Started, String> {
     #[cfg(windows)]
     return desktop::apart(&mut command).map(Started::Here).map_err(|error| format!("起不了大脑：{error}"));
     #[cfg(unix)]
-    command.spawn().map(Started::Here).map_err(|error| format!("起不了大脑：{error}"))
+    friday_core::launch::spawn(&mut command).map(Started::Here).map_err(|error| format!("起不了大脑：{error}"))
 }
 
 #[cfg(test)]

@@ -227,7 +227,12 @@ fn project(root: &Path) -> Listed {
     if root.parent().is_none() || same(home::user_home()) {
         return none("home");
     }
-    let git = std::process::Command::new("git").arg("-C").arg(root).args(["ls-files", "-co", "--exclude-standard", "-z"]).output();
+    let git = friday_core::launch::output(std::process::Command::new("git").arg("-C").arg(root).args([
+        "ls-files",
+        "-co",
+        "--exclude-standard",
+        "-z",
+    ]));
     let paths = match git {
         Ok(output) if output.status.success() => {
             let names = output.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty());

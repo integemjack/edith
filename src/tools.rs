@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use friday_core::file_edit::Edit;
 use friday_core::tool_files::{self, Change, ToolError};
-use friday_core::{file_search, shell_rules, tool_defs};
+use friday_core::{file_search, launch, shell_rules, tool_defs};
 use serde_json::{Map, Value};
 
 use crate::home;
@@ -567,7 +567,7 @@ pub fn run_shell(command: &str, timeout: Option<i64>, cwd: &Path, cancel: &Atomi
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         process.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = match process.spawn() {
+    let mut child = match launch::spawn(&mut process) {
         Ok(child) => child,
         Err(error) => return Outcome::failed(format!("起不了命令行：{error}")),
     };

@@ -17,7 +17,7 @@ use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::Duration;
 
 use friday_core::file_changes::{Changed, Kind};
-use friday_core::line_diff;
+use friday_core::{launch, line_diff};
 use serde_json::{Value, json};
 
 use crate::home;
@@ -160,7 +160,7 @@ fn uncommitted(working: &str) -> Vec<String> {
     // fsmonitor 能配成一条命令：仓库里带来的配置不让它跑
     git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", working, "status", "--porcelain", "-z", "-uall", "--", "."]);
     let (tell, told) = mpsc::channel();
-    std::thread::spawn(move || tell.send(git.output()));
+    std::thread::spawn(move || tell.send(launch::output(&mut git)));
     let output = match told.recv_timeout(STATUS_WAIT) {
         Ok(Ok(output)) => output.stdout,
         Ok(Err(_)) => return Vec::new(),
@@ -208,7 +208,7 @@ fn from_git(path: &str, before: &[u64]) -> Option<Vec<u8>> {
     };
     let relative = file.strip_prefix(repo).ok()?.to_string_lossy().replace('\\', "/");
     for spec in [format!("HEAD:./{relative}"), format!(":./{relative}")] {
-        let output = std::process::Command::new("git").arg("-C").arg(repo).args(["show", &spec]).output().ok()?;
+        let output = launch::output(std::process::Command::new("git").arg("-C").arg(repo).args(["show", &spec])).ok()?;
         if output.status.success()
             && let Some(text) = text(&output.stdout)
             && line_diff::line_hashes(&text) == before

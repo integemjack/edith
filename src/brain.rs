@@ -92,7 +92,7 @@ pub struct Context {
     pub prior_calls: Option<std::sync::Arc<Vec<Value>>>,
     /// v2.86 这一轮前面几段（交付检查追的、钩子让接着做的）已经接上、还没存档的消息（read_history 看这一轮用）
     pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
-    /// 边做边记的那份（draft.rs；主智能体派的子智能体也有一份，它们再往下派的没有）
+    /// 边做边记的那份（draft.rs；派出去的子智能体也各有一份）
     pub draft: Option<std::sync::Arc<crate::draft::Draft>>,
     /// 用户这一轮打的命令（allowed-tools）放开的调用：不用批准（子智能体不带）
     pub grants: Vec<crate::commands::Grant>,

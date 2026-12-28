@@ -337,7 +337,8 @@ fn convert(path: &str) -> Result<Vec<u8>, String> {
         return Err("HEIC / AVIF / TIFF 格式，这台机器认不了：先转成 JPG 或 PNG".into());
     }
     let made = std::env::temp_dir().join(format!("edith-{}.jpg", uuid::Uuid::new_v4()));
-    let run = std::process::Command::new("/usr/bin/sips").args(["-s", "format", "jpeg", path, "--out"]).arg(&made).output();
+    let run =
+        friday_core::launch::output(std::process::Command::new("/usr/bin/sips").args(["-s", "format", "jpeg", path, "--out"]).arg(&made));
     let bytes = std::fs::read(&made).ok().filter(|_| run.is_ok_and(|output| output.status.success()));
     let _ = std::fs::remove_file(&made);
     bytes.ok_or_else(|| "图是坏的，打不开".into())
