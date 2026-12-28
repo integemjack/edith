@@ -320,7 +320,7 @@ fn attached(history: &[Value], root: &Path) -> Vec<(String, String)> {
 
 /// 一段会话自己的东西。said、all 里添上它说过的（找提到的附件用）
 fn talk(session: &Session, said: &mut String, all: &mut Vec<Value>) -> Value {
-    let agents = crate::team::list(Some(&session.id));
+    let agents = crate::team::list(Some(&session.id), usize::MAX);
     // 别的几支：和现在这支一样的开头不重复送；整个就是开头的没有自己的话，不送
     let (rank, others) = crate::desk::others(&session.id);
     let branches: Vec<Value> = others

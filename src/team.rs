@@ -183,7 +183,7 @@ fn pending(session: &str, change: isize) {
 
 /// 上一个大脑派出去、没交回就没了的这几个：补进历史的一句
 pub fn lost(session: &str, ids: &[String]) -> Option<String> {
-    let known = stored(session, &[]);
+    let known = stored(session, &[], usize::MAX);
     // 发给别的会话、还没回话的
     let asked = ids.iter().filter_map(|id| id.strip_prefix(crate::between::TICKET)?.split(':').next()).map(|id| {
         let title = crate::sessions::head_of(id).map(|session| session.title.clone()).unwrap_or_default();
@@ -598,35 +598,54 @@ fn record(agent: &Agent, event: &Event) {
 }
 
 /// agents.list：在跑的（和这个进程里跑过的）子 Agent，带运行记录。session：只要这段会话的，以前的进程跑过的（存着的运行记录）也算上
-pub fn list(session: Option<&str>) -> Vec<Value> {
+/// 做完的只给最近 last 个（没做完的都给）：用得久的会话派过很多，不全读一遍
+pub fn list(session: Option<&str>, last: usize) -> Vec<Value> {
     let mut agents: Vec<Arc<Agent>> =
         AGENTS.lock().unwrap().values().filter(|agent| session.is_none_or(|session| agent.session == session)).cloned().collect();
     agents.sort_by(|a, b| a.started.lock().unwrap().cmp(&b.started.lock().unwrap()));
-    let running: Vec<Value> = agents
+    let mut room = last;
+    let mut here: Vec<Value> = agents
         .iter()
+        .rev()
+        .filter(|agent| {
+            let over = !matches!(*agent.state.lock().unwrap(), State::Waiting | State::Running);
+            let keep = !over || room > 0;
+            room -= (over && keep) as usize;
+            keep
+        })
         .map(|agent| {
             let mut value = meta(agent);
             value["transcript"] = Value::Array(agent.transcript.lock().unwrap().clone());
             value
         })
         .collect();
-    let mut all = session.map(|session| stored(session, &running)).unwrap_or_default();
-    all.extend(running);
+    here.reverse();
+    let mut all = session.map(|session| stored(session, &agents, room)).unwrap_or_default();
+    all.extend(here);
     all
 }
 
-/// 存着的运行记录里、不在 known 里的（按开始的先后）。那个进程没了还记着在跑的是没做完就断了
-fn stored(session: &str, known: &[Value]) -> Vec<Value> {
+/// 存着的运行记录里、不在 known 里的最近 last 个（按开始的先后）。那个进程没了还记着在跑的是没做完就断了
+fn stored(session: &str, known: &[Arc<Agent>], last: usize) -> Vec<Value> {
     // 会话 id 是客户端给的：只认会话 id 的字符，不拿它拼别处的路径
     if session.is_empty() || !session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Vec::new();
     }
     let Ok(files) = std::fs::read_dir(home::project_dir().join("agents").join(session)) else { return Vec::new() };
-    let mut all: Vec<Value> = files
+    let mut files: Vec<PathBuf> = files
         .flatten()
-        .filter(|file| file.path().extension().is_some_and(|kind| kind == "json"))
-        .filter_map(|file| serde_json::from_str(&std::fs::read_to_string(file.path()).ok()?).ok())
-        .filter(|agent: &Value| agent["id"].is_string() && !known.iter().any(|other| other["id"] == agent["id"]))
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .filter(|path| !known.iter().any(|agent| path.file_stem().is_some_and(|name| name == agent.id.as_str())))
+        .collect();
+    if files.len() > last {
+        files.sort_by_cached_key(|path| std::cmp::Reverse(path.metadata().and_then(|file| file.modified()).ok()));
+        files.truncate(last);
+    }
+    let mut all: Vec<Value> = files
+        .iter()
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .filter(|agent: &Value| agent["id"].is_string())
         .collect();
     for agent in &mut all {
         if ["waiting", "running"].contains(&agent["state"].as_str().unwrap_or("")) {

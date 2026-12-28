@@ -1394,7 +1394,8 @@ impl Capability {
                 if session.is_some_and(|session| !self.owns(session)) {
                     return Err((protocol::NOT_PERMITTED, "没有权限：只能看自己名下会话的子 Agent".into()));
                 }
-                let agents = crate::team::list(session);
+                let last = params.get("last").and_then(Value::as_u64).map_or(usize::MAX, |last| last as usize);
+                let agents = crate::team::list(session, last);
                 Ok(Value::Array(agents.into_iter().filter(|agent| self.owns(agent["session"].as_str().unwrap_or(""))).collect()))
             }
             "agents.stop" | "agents.send" | "agents.dequeue" => {

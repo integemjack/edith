@@ -110,7 +110,7 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
     if files(session).is_empty() {
         return Vec::new();
     }
-    let known = stored(session, &[]);
+    let known = stored(session, &[], usize::MAX);
     let mut groups: Vec<Group> = Vec::new();
     for id in ids {
         let Some(meta) = known.iter().find(|agent| agent["id"] == id.as_str()) else { continue };

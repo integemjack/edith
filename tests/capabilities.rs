@@ -4843,6 +4843,44 @@ fn a_family_stops_and_goes_together() {
     assert_eq!(sorted(left), sorted(vec![other, kept, below_kept]), "停下的那轮又存了回来，或者置顶的也删了");
 }
 
+/// 用得久的会话派过很多：只要最近几个的，在跑的都给，做完的从新往旧（以前的进程跑过的排在后面）
+#[test]
+fn only_the_latest_helpers_when_asked() {
+    let (work, home) = scratch("last-helpers");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = "7f0c2f4e-2b0a-4c7e-9d5e-1a2b3c4d5e96";
+    desk.ask("sessions.create", json!({ "id": id, "cwd": work })).unwrap();
+    desk.say(id, "派活测试");
+    assert!(wait_until(60, || desk.agents(id)[0]["state"] == "done"));
+    let first = desk.agents(id)[0].clone();
+    let dir = walk(&home).into_iter().find(|path| path.ends_with(format!("{}.json", first["id"].as_str().unwrap()))).unwrap();
+    for (name, age) in [("old", 60), ("older", 120)] {
+        let mut record = first.clone();
+        (record["id"], record["started"]) = (json!(name), json!(format!("2026-01-01T00:0{}:00Z", 3 - age / 60)));
+        let file = dir.with_file_name(format!("{name}.json"));
+        std::fs::write(&file, record.to_string()).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(age);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+    }
+    let last = |desk: &mut Desk, last: Value| {
+        let all = desk.ask("agents.list", json!({ "session": id, "last": last })).unwrap();
+        all.as_array().unwrap().iter().map(|one| one["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let first = first["id"].as_str().unwrap();
+    assert_eq!(last(&mut desk, Value::Null), ["older", "old", first]);
+    assert_eq!(last(&mut desk, json!(2)), ["old", first]);
+    assert!(last(&mut desk, json!(0)).is_empty());
+    desk.say(id, "派活测试，慢一点");
+    let running = |one: &Value| one["state"] == "running";
+    assert!(wait_until(60, || desk.agents(id).iter().any(running)));
+    let now = desk.agents(id).into_iter().find(running).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(last(&mut desk, json!(0)), [now.as_str()]);
+    // 开始只记到秒：同一秒里派的分不出先后
+    let two = last(&mut desk, json!(1));
+    assert!(two.len() == 2 && two.contains(&now) && two.contains(&first.to_string()), "{two:?}");
+}
+
 /// 工作流半路停：没轮到的那步也告诉界面停了（不然一直「等着」）；单独停没轮到的那步，马上算数、到时候不跑
 #[test]
 fn workflow_steps_not_started_yet_can_be_stopped() {
