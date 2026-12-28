@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -57,6 +58,9 @@ def read_probe(url):
     return found
 
 
+WRITING = threading.Lock()
+
+
 class Handler(BaseHTTPRequestHandler):
     def end_headers(self):
         # 老式回复（HTTP/1.0）答完就断：说一声，不然对面留着这条连接再用，慢一点的机器上正好撞上它断
@@ -98,7 +102,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        with open(LOG, "a", encoding="utf-8") as f:
+        # 几个一起来的一个一个写：Windows 上同时往后添会互相盖掉
+        with WRITING, open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(body, ensure_ascii=False) + "\n")
         if self.path.endswith("/anthropic/v1/messages"):
             return self.claude_api(body)
