@@ -7,7 +7,8 @@
 //!
 //! 做到一半断了的（它自己的那一轮、派出去的），不知道那一步做没做：由用户点「接着做」；开着「自动继续」（next.rs）的自己接，
 //! 先叫模型看看现在是什么样（[`CUT`]），派出去的断了几个、还有几个停在那儿等的，也不等那几个。同一件事连着断了 [`CUTS`] 回的不再接，别是它把大脑弄没的。
-//! 助手自己的（藏着的那段，owner 是「#…」）只接派出去的，它自己那一轮、排着的归 edith-friday 管；客人的会话有它们的主人管，不接。
+//! 助手自己的（藏着的那段，owner 是「#…」）只接派出去的，它自己那一轮、排着的归 edith-friday 管。
+//! 客人的会话一样接，能用的工具按现在配置的收窄（permissions::still），那个能力去掉了的不接。
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -19,7 +20,7 @@ use super::{AT, Input, LIVE, Live, Origin, SAID, SESSIONS, State, now_ms, work};
 use crate::brain::{Event, Prefs};
 use crate::draft::{Draft, Paused};
 use crate::ledger::Held;
-use crate::permissions::Tools;
+use crate::permissions::{Tools, still};
 use crate::sessions::{self, Session};
 
 pub type Again = (Draft, Paused);
@@ -52,7 +53,8 @@ impl Input {
         })
     }
 
-    fn unpack(value: &Value) -> Option<Input> {
+    /// owner：它排在谁的会话里
+    fn unpack(value: &Value, owner: &str) -> Option<Input> {
         let text = |value: &Value| value.as_str().unwrap_or("").to_string();
         let texts = |value: &Value| value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let (origin, between) = (&value["origin"], &value["origin"]["between"]);
@@ -72,7 +74,7 @@ impl Input {
                 images: texts(&origin["images"]),
                 turns: texts(&origin["turns"]),
                 commands: origin["commands"] == true,
-                tools: Tools::parse(&origin["tools"])?,
+                tools: still(owner, Tools::parse(&origin["tools"])?)?,
                 prefs: Prefs::from_params(&origin["prefs"]),
                 between: crate::between::Tag {
                     ask: 0,
@@ -95,9 +97,9 @@ impl Input {
     }
 }
 
-/// 这一轮大脑没了还接着做吗：主人自己的会话
+/// 这一轮大脑没了还接着做吗
 pub fn able(session: &Session, input: &Input) -> bool {
-    session.owner.is_empty() && input.lasts()
+    !session.owner.starts_with('#') && input.lasts()
 }
 
 /// 上一个大脑留下的一段
@@ -127,15 +129,15 @@ fn goes_on(id: &str) -> bool {
 }
 
 /// 断在半路的那一轮（mine：它自己那一轮的 about，没有就看 out：派出去、没交回的）自己接着做：要交给自己的话、它开始时记的 about
-fn cut(id: &str, mine: Option<Value>, out: &[String]) -> Option<(Input, Value)> {
+fn cut(id: &str, owner: &str, mine: Option<Value>, out: &[String]) -> Option<(Input, Value)> {
     let own = mine.is_some();
     // 它已经说完了的，看派出去的
     let about = mine.or_else(|| crate::team::about(id, out)).filter(Value::is_object)?;
     let cuts = about["cuts"].as_u64().unwrap_or(0) as u32 + 1;
     let was = if own {
-        Input::unpack(&about["input"])?.origin
+        Input::unpack(&about["input"], owner)?.origin
     } else {
-        let origin = Origin::agent(Tools::parse(&about["tools"])?, Prefs::from_params(&about["chat"]));
+        let origin = Origin::agent(still(owner, Tools::parse(&about["tools"])?)?, Prefs::from_params(&about["chat"]));
         Origin { capability: about["origin"].as_str().unwrap_or("").to_string(), ..origin }
     };
     let was = was.now(id);
@@ -172,23 +174,23 @@ fn let_go(ids: &[String]) {
 }
 
 fn claim(id: String) -> Option<Left> {
-    let session = Session::stored(&id).filter(|session| crate::team::lasts(&session.owner))?;
-    if !session.owner.is_empty() {
+    let session = Session::stored(&id)?;
+    if session.owner.starts_with('#') {
         let ledger = crate::ledger::held(&id)?;
-        let team = crate::team::claim(&id, &ledger.out);
+        let team = crate::team::claim(&session, &ledger.out);
         let left =
             Left { id, session, paused: None, input: None, ledger: Some(ledger), team, words: Vec::new(), cut: None, about: Value::Null };
         return (!left.team.is_empty()).then_some(left);
     }
     let mut paused = crate::draft::paused(sessions::going(&id), &session.history);
-    let mut input = paused.as_ref().and_then(|(_, paused)| Input::unpack(&paused.about["input"]));
+    let mut input = paused.as_ref().and_then(|(_, paused)| Input::unpack(&paused.about["input"], &session.owner));
     match (&paused, &mut input) {
         (Some((_, paused)), Some(input)) => input.owe(&id, &paused.about["input"]),
         _ => paused = None,
     }
     let ledger = crate::ledger::held(&id);
     let kept = ledger.as_ref().map(|ledger| &ledger.words[..]).unwrap_or_default();
-    let mut words: Vec<Option<Input>> = kept.iter().map(|(_, input)| Input::unpack(input).filter(Input::lasts)).collect();
+    let mut words: Vec<Option<Input>> = kept.iter().map(|(_, input)| Input::unpack(input, &session.owner).filter(Input::lasts)).collect();
     // 有用户刚说的才接着排：只剩子智能体交回的，由用户点「接着做」（开着「自动继续」的不用点）
     let fresh = |message: &Value| message[AT].as_i64().is_some_and(|at| now_ms() - at < FRESH);
     let said = kept.iter().zip(&words).any(|(kept, input)| fresh(&kept.0) && input.as_ref().is_some_and(|input| input.origin.is_person()));
@@ -200,7 +202,7 @@ fn claim(id: String) -> Option<Left> {
     if paused.is_none() && !said {
         let goes_on = goes_on(&id);
         if goes_on && (mine.is_some() || start.is_none()) {
-            let (input, was) = self::cut(&id, mine, &out).unzip();
+            let (input, was) = self::cut(&id, &session.owner, mine, &out).unzip();
             (cut, about) = (input, was.unwrap_or_default());
         }
         if cut.is_none() && !(goes_on && start.is_some()) {
@@ -212,7 +214,7 @@ fn claim(id: String) -> Option<Left> {
             input.owe(&id, value);
         }
     }
-    let team = crate::team::claim(&id, &out);
+    let team = crate::team::claim(&session, &out);
     // 它自己说完了、派出去的都停着接得上（别的会话还欠着回话）：等它们交回，不用另开一轮。有断了的不等别的，这就接着派
     let back: Vec<String> = team.iter().flat_map(|group| group.ids()).collect();
     if words.is_empty()
@@ -264,7 +266,9 @@ fn resume(left: Left) {
             let still = |one: &&Value| one["data"]["agent"].as_str().is_none_or(|agent| back.iter().any(|id| id == agent));
             let waiting = paused.waiting.iter().filter(still).cloned().collect();
             let live = Live { turn: input.turn.clone(), n: paused.n, events: paused.events.clone(), waiting };
-            expect(&id, &live.waiting, true);
+            if input.origin.tools == Tools::All {
+                expect(&id, &live.waiting, true);
+            }
             LIVE.lock().unwrap().insert(id.clone(), live);
             Some(input)
         }

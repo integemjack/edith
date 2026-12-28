@@ -31,7 +31,7 @@ use crate::tools::Outcome;
 
 #[path = "revive.rs"]
 mod revive;
-pub use revive::{Group, about, claim, forget, go_on, held, lasts, waits};
+pub use revive::{Group, about, claim, forget, go_on, held, waits};
 use revive::{Start, handed, note_down};
 
 /// 最多几层（主智能体是第 0 层）
@@ -992,7 +992,7 @@ fn work(agent: &Arc<Agent>, start: Start, parent_cancel: Option<Arc<AtomicBool>>
 
 /// 正等着人批准：它自己，或者它派出去、在等的那几个都是
 fn asks(agent: &Agent) -> bool {
-    if crate::approval::asking(&agent.id) {
+    if !agent.asking.lock().unwrap().is_null() {
         return true;
     }
     let under: Vec<Arc<Agent>> = AGENTS.lock().unwrap().values().filter(|one| one.parent.as_deref() == Some(&agent.id)).cloned().collect();

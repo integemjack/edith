@@ -271,9 +271,13 @@ pub fn configs() -> Vec<Value> {
     merged
 }
 
-/// 配置里开着的这一项
+/// 配置里开着的：名字、那一项
+pub fn enabled() -> impl Iterator<Item = (String, Value)> {
+    configs().into_iter().filter(|item| item["disabled"] != true).map(|item| (name_of(&item), item))
+}
+
 fn enabled_config(name: &str) -> Option<Value> {
-    configs().into_iter().find(|item| name_of(item) == name && item.get("disabled").and_then(Value::as_bool) != Some(true))
+    enabled().find(|(one, _)| one == name).map(|(_, item)| item)
 }
 
 fn save_layer(layer: Layer, items: &[Value]) -> Result<(), String> {

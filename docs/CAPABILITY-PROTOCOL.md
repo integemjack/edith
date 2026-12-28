@@ -601,7 +601,7 @@ edith run --idle --linger 1800                      同上，没有连接（按�
 | `sessions` | `"none"` / `"read"` / `"all"` | `"all"` | `read`：`sessions.list`、`sessions.get`；`all` 再加 `sessions.create`、`sessions.focus`、`sessions.stop` |
 | `events` | `true` / `false` | `true` | 收不收订阅的事件（自己 `ask` 的那几轮总能收到） |
 | `tools` | `"all"` / `"read"` / `"none"` / `["名字", "前缀*", …]` | `"all"` | 它交来的话，那一轮能用哪些工具。`read`：只读的——自带的看、找、搜、搜网页、看网页，能力写了 `readOnly` 的动作，MCP 写了 `readOnlyHint` 的工具；不许的工具不交给模型，硬调也拒绝。许了的照样要过审批（[§6.5](#65-approve请求)）；不是 `all` 的那一轮不能访问本机 / 内网 |
-| `relay` | 上面几项 | `{sense, ask, events: true, sessions: "read", tools: "read"}` | 它替别人开的中转连接（`as`）的权限；不会比它自己的大 |
+| `relay` | 上面几项 | `{sense, ask, events: true, sessions: "read", tools: "read"}` | 它替别人开的中转连接（`as`）的权限；不会比它自己的大（两边的 `tools` 都收窄了的，要两边都许才能用；握手里的 `grant.tools` 这时是 `{"both": [一边, 另一边]}`） |
 
 主令牌的连接（终端、桌面端）全部都能。越权的请求回 `-32006`。`tools` 不是 `all` 或 `sessions` 不是 `all` 的是**客人**，只用自己名下的会话（[§5](#5-会话与焦点)）。
 

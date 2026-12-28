@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::draft::{Draft, Paused};
+use crate::sessions::Session;
 
 /// 派出去还没交回的，各记各的一份放在这里
 fn going(session: &str) -> PathBuf {
@@ -22,14 +23,9 @@ pub(super) enum Start {
     Again(Box<Paused>),
 }
 
-/// 这段会话派出去的，大脑没了还接着做：主人自己的、藏着的（助手那段）；客人的有它们自己管
-pub fn lasts(owner: &str) -> bool {
-    owner.is_empty() || owner.starts_with('#')
-}
-
 /// 开始记（派出去的时候）。group：和谁一起交回（空的：自己交）；plan：工作流的第一步记着整个流程
 pub(super) fn note_down(agent: &Agent, group: &str, plan: Value) {
-    if !crate::approval::lasts(&agent.origin) || !lasts(&crate::sessions::owner_of(&agent.session)) {
+    if !crate::approval::lasts(&agent.origin) {
         return;
     }
     let about = json!({
@@ -94,9 +90,9 @@ struct Member {
 
 impl Member {
     /// 认领一个，连同它在等的。known：给界面看的那些
-    fn take(session: &str, known: &[Value], id: &str) -> Option<Member> {
+    fn take(session: &Session, known: &[Value], id: &str) -> Option<Member> {
         let meta = known.iter().find(|agent| agent["id"] == id)?;
-        let (draft, about, paused) = crate::draft::claim(going(session).join(id))?;
+        let (draft, about, paused) = crate::draft::claim(going(&session.id).join(id))?;
         let agent = rebuild(session, meta, &about)?;
         *agent.draft.lock().unwrap() = Some(Arc::new(draft));
         let mut member = Member { agent: Arc::new(agent), paused: paused.map(Box::new), about, under: Vec::new() };
@@ -152,14 +148,15 @@ pub fn about(session: &str, ids: &[String]) -> Option<Value> {
 }
 
 /// 上一个大脑派出去、没交回的这几个：有停在那儿等人的认领回来（ids 是账上的）
-pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
-    if files(session).is_empty() {
+pub fn claim(session: &Session, ids: &[String]) -> Vec<Group> {
+    let id = session.id.as_str();
+    if files(id).is_empty() {
         return Vec::new();
     }
-    let known = stored(session, &[], usize::MAX);
+    let known = stored(id, &[], usize::MAX);
     let mut groups: Vec<Group> = Vec::new();
-    for id in ids {
-        let Some(member) = Member::take(session, &known, id) else { continue };
+    for one in ids {
+        let Some(member) = Member::take(session, &known, one) else { continue };
         let key = member.about["group"].as_str().unwrap_or("").to_string();
         match groups.iter_mut().find(|group| !key.is_empty() && group.key == key) {
             Some(group) => group.members.push(member),
@@ -175,7 +172,7 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
     });
     // 没接回来的：没用了
     let back: Vec<String> = groups.iter().flat_map(Group::ids).collect();
-    for path in files(session) {
+    for path in files(id) {
         if !path.file_name().is_some_and(|name| back.iter().any(|id| name == id.as_str())) {
             let _ = std::fs::remove_file(path);
         }
@@ -183,7 +180,7 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
     for group in &groups {
         AGENTS.lock().unwrap().extend(group.all().map(|member| (member.agent.id.clone(), member.agent.clone())));
         let paused = group.members.iter().filter(|member| member.paused.is_some());
-        pending(session, if group.key.starts_with(FLOW) { 1 } else { paused.count() as isize });
+        pending(id, if group.key.starts_with(FLOW) { 1 } else { paused.count() as isize });
         for (agent, one) in group.waiting() {
             expect(agent, one, true);
             *agent.asking.lock().unwrap() = one.clone();
@@ -193,13 +190,14 @@ pub fn claim(session: &str, ids: &[String]) -> Vec<Group> {
 }
 
 fn expect(agent: &Agent, one: &Value, on: bool) {
-    if one["type"] == "approval" {
+    // 客人的别处答不了（同 approval::ask）
+    if one["type"] == "approval" && agent.tools == Tools::All {
         crate::approval::expect(&agent.session, one["data"]["call"].as_str().unwrap_or(""), &agent.id, on);
     }
 }
 
 /// 照记着的重新拼出来。meta：给界面看的那份
-fn rebuild(session: &str, meta: &Value, about: &Value) -> Option<Agent> {
+fn rebuild(session: &Session, meta: &Value, about: &Value) -> Option<Agent> {
     let text = |value: &Value| value.as_str().unwrap_or("").to_string();
     let mut agent = Agent {
         id: text(&meta["id"]),
@@ -207,11 +205,11 @@ fn rebuild(session: &str, meta: &Value, about: &Value) -> Option<Agent> {
         role: text(&meta["role"]),
         allowed: serde_json::from_value(about["allowed"].clone()).ok()?,
         task: text(&meta["task"]),
-        session: session.to_string(),
+        session: session.id.clone(),
         parent: meta["parent"].as_str().map(str::to_string),
         depth: meta["depth"].as_u64()? as usize,
         cwd: PathBuf::from(about["cwd"].as_str()?),
-        tools: Tools::parse(&about["tools"])?,
+        tools: crate::permissions::still(&session.owner, Tools::parse(&about["tools"])?)?,
         origin: text(&about["origin"]),
         prefs: brain::Prefs::from_params(&about["prefs"]),
         chat: brain::Prefs::from_params(&about["chat"]),

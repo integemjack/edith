@@ -80,11 +80,6 @@ pub fn expect(session: &str, call: &str, agent: &str, on: bool) {
     }
 }
 
-/// 这个子智能体正等着人批准（它的时限这会儿不走）
-pub fn asking(agent: &str) -> bool {
-    ANSWERED.lock().unwrap().keys().any(|key| key.rsplit('/').next() == Some(agent))
-}
-
 /// 这件有没有被别处答了（拿走），或者用户没点、另外说了话。子智能体等着的不看：那句是跟主智能体说的
 pub fn take_answer(request: &Value) -> Option<Decision> {
     let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.answer.take();

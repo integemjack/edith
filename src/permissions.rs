@@ -22,6 +22,8 @@ pub enum Tools {
     None,
     /// 只能用这些（名字，`*` 结尾的按前缀）
     Only(Vec<String>),
+    /// 两样都许的才行
+    Both(Box<Tools>, Box<Tools>),
 }
 
 /// 自带工具里只读的
@@ -45,6 +47,10 @@ impl Tools {
             Value::String(text) if text == "read" => Tools::Read,
             Value::String(text) if text == "none" => Tools::None,
             Value::Array(items) => Tools::Only(items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()),
+            Value::Object(both) => match &both.get("both")?.as_array()?[..] {
+                [one, other] => Tools::Both(Tools::parse(one)?.into(), Tools::parse(other)?.into()),
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -55,6 +61,17 @@ impl Tools {
             Tools::Read => json!("read"),
             Tools::None => json!("none"),
             Tools::Only(names) => json!(names),
+            Tools::Both(one, other) => json!({ "both": [one.to_json(), other.to_json()] }),
+        }
+    }
+
+    /// 再收窄到 limit 里面
+    pub fn within(self, limit: Tools) -> Tools {
+        match (self, limit) {
+            (Tools::None, _) | (_, Tools::None) => Tools::None,
+            (tools, Tools::All) | (Tools::All, tools) => tools,
+            (tools, limit) if tools == limit => tools,
+            (tools, limit) => Tools::Both(tools.into(), limit.into()),
         }
     }
 
@@ -67,6 +84,7 @@ impl Tools {
             Tools::Only(names) => names
                 .iter()
                 .any(|pattern| pattern.strip_suffix('*').map_or(crate::merge::covers(pattern, name), |prefix| name.starts_with(prefix))),
+            Tools::Both(one, other) => one.allows(name, read_only) && other.allows(name, read_only),
         }
     }
 
@@ -76,6 +94,7 @@ impl Tools {
             Tools::Read => "只读的工具".into(),
             Tools::None => "不能用工具".into(),
             Tools::Only(names) => format!("只能用 {}", names.join("、")),
+            Tools::Both(one, other) => format!("{}（还要是：{}）", one.describe(), other.describe()),
         }
     }
 }
@@ -180,34 +199,45 @@ pub fn identify(token: &str, owner: &str, relay_as: Option<&str>) -> Option<Auth
         return Some(Authority { name: None, relayed: false, grant: Grant::full() });
     }
     let (name, config) = TOKENS.lock().unwrap().get(token).cloned()?;
+    let child = relay_as.map(crate::capabilities::clean_name).filter(|child| !child.is_empty());
+    let grant = granted(&config, child.is_some());
+    Some(Authority { relayed: child.is_some(), name: Some(child.map_or(name.clone(), |child| format!("{name}-{child}"))), grant })
+}
+
+/// 配置里这个能力的权限；relayed：它替别人开的那条，不会比它自己的大
+fn granted(config: &Value, relayed: bool) -> Grant {
     let permissions = config.get("permissions");
     let own = Grant::overlay(Grant::full(), permissions);
-    match relay_as.map(crate::capabilities::clean_name).filter(|child| !child.is_empty()) {
-        None => Some(Authority { name: Some(name), relayed: false, grant: own }),
-        Some(child) => {
-            // 中转的不会比替它中转的能力权限大
-            let relay = Grant::overlay(Grant::relay(), permissions.and_then(|permissions| permissions.get("relay")));
-            Some(Authority { name: Some(format!("{name}-{child}")), relayed: true, grant: narrower(relay, &own) })
-        }
+    if !relayed {
+        return own;
+    }
+    let relay = Grant::overlay(Grant::relay(), permissions.and_then(|permissions| permissions.get("relay")));
+    Grant {
+        sense: relay.sense && own.sense,
+        ask: relay.ask && own.ask,
+        sessions: relay.sessions.min(own.sessions),
+        events: relay.events && own.events,
+        tools: relay.tools.within(own.tools),
     }
 }
 
-/// 两份权限取交集
-fn narrower(grant: Grant, limit: &Grant) -> Grant {
-    let tools = match (&grant.tools, &limit.tools) {
-        (_, Tools::None) | (Tools::None, _) => Tools::None,
-        (tools, Tools::All) => tools.clone(),
-        (Tools::All, limit) => limit.clone(),
-        (Tools::Read, Tools::Read) => Tools::Read,
-        (Tools::Only(names), _) | (_, Tools::Only(names)) => Tools::Only(names.clone()),
-    };
-    Grant {
-        sense: grant.sense && limit.sense,
-        ask: grant.ask && limit.ask,
-        sessions: grant.sessions.min(limit.sessions),
-        events: grant.events && limit.events,
-        tools,
+/// 上一个大脑留下的接着做：owner 的会话里那时能用这些（tools），现在还能用哪些——按现在配置的收窄，不放宽。
+/// 主人的、藏着的照旧；那个能力去掉了、关了的回 None（不接）
+pub fn still(owner: &str, tools: Tools) -> Option<Tools> {
+    if owner.is_empty() || owner.starts_with('#') {
+        return Some(tools);
     }
+    let now = configured(owner, crate::capabilities::enabled())?;
+    Some(tools.within(now))
+}
+
+/// 照配置，名下是 owner 的连接能用哪些工具。「a-b」可能就叫这个，也可能是 a 替 b 连的：都对得上的话按窄的
+fn configured(owner: &str, all: impl Iterator<Item = (String, Value)>) -> Option<Tools> {
+    let fits = all.filter_map(|(name, config)| {
+        let relayed = owner != name;
+        (!relayed || owner.strip_prefix(&name)?.starts_with('-')).then(|| granted(&config, relayed).tools)
+    });
+    fits.reduce(Tools::within)
 }
 
 #[cfg(test)]
@@ -231,5 +261,20 @@ mod tests {
         revoke("phone-relay");
         assert!(identify(&token, "owner", None).is_none());
         assert!(Tools::Read.allows("read_file", false) && !Tools::Read.allows("write_file", false) && Tools::Read.allows("x__look", true));
+        // 中转的写得比替它中转的宽：两样都许的才行
+        let config = json!({ "permissions": { "tools": "read", "relay": { "tools": ["run_shell", "read_file"] } } });
+        let tools = granted(&config, true).tools;
+        assert!(tools.allows("read_file", false) && !tools.allows("run_shell", false) && !tools.allows("web_search", false));
+        assert_eq!(Tools::parse(&tools.to_json()), Some(tools.clone()));
+        assert_eq!(tools.clone().within(Tools::All), tools);
+        assert_eq!(Tools::Read.within(Tools::Read), Tools::Read);
+        // 会话在谁名下：照它现在的配置
+        let all = |tools: &str| [("web".to_string(), config.clone()), ("web-tv".to_string(), json!({ "permissions": { "tools": tools } }))];
+        let now = |owner: &str, tools: &str| configured(owner, all(tools).into_iter());
+        assert_eq!(now("web", "all"), Some(Tools::Read));
+        assert_eq!(now("web-phone", "all"), Some(tools.clone()));
+        assert_eq!(now("web-tv", "all"), Some(tools));
+        assert_eq!(now("web-tv", "none"), Some(Tools::None));
+        assert_eq!((now("webphone", "all"), now("gone", "all")), (None, None));
     }
 }

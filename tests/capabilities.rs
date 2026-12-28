@@ -3423,6 +3423,114 @@ fn the_list_of_sessions_never_lags_behind_what_was_told() {
     assert!(late.is_empty(), "{lists} 份里有 {} 份旧的：{:?}", late.len(), &late[..late.len().min(5)]);
 }
 
+/// 客人（权限收窄了的能力）的会话也一样：它自己停着等批的那一轮、排着的、派出去的，大脑没了再起来都接着；
+/// 权限照现在配置的，收窄了就用收窄的，去掉了就不接
+#[test]
+fn what_a_guest_asked_for_outlives_the_brain() {
+    let (work, home) = scratch("outlive-guest");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let asks = |message: &Value| message["method"] == "approve";
+    let hand = |script: Value, tools: Value| {
+        configure_cap(&home, script, "done");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(home.join("capabilities.json")).unwrap()).unwrap();
+        config["capabilities"][0]["permissions"] = json!({ "sessions": "read", "tools": tools });
+        std::fs::write(home.join("capabilities.json"), config.to_string()).unwrap();
+    };
+    let wide = json!(["delegate_task", "run_shell"]);
+    let answers = || -> Vec<String> {
+        let messages = received(&home);
+        events(&messages, "done").iter().map(|done| done["data"]["answer"].as_str().unwrap_or("").to_string()).collect()
+    };
+    let shell = |command: String| format!("一起做 {}", json!([{ "name": "run_shell", "arguments": { "command": command } }]));
+    let there = |file: &str| work.join(file).exists();
+    // 客人的只能在问的那张卡片上批，别处替不了（助手按设置自己批的也不行）
+    let elsewhere = |desk: &mut Desk, asked: &Value| {
+        let mut params = asked["params"].clone();
+        params["decision"] = json!("allow");
+        desk.ask("approvals.resolve", params).unwrap()["resolved"].clone()
+    };
+    for file in ["甲.txt", "乙.txt", "丙.txt", "丁.txt"] {
+        std::fs::write(work.join(file), "x").unwrap();
+    }
+
+    // 它自己的一轮停着等批，后面排着一句
+    hand(json!([{ "send": sense(&shell(remove("甲.txt")), "queue") }, { "send": sense("原样回答：第二句", "queue") }]), wide.clone());
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    let first = desk.next("客人的来问", asks);
+    let id = first["params"]["session"].as_str().unwrap().to_string();
+    let queued = || unfinished(&home).iter().any(|path| std::fs::read_to_string(path).is_ok_and(|kept| kept.contains("第二句")));
+    assert!(wait_until(20, queued));
+    kill_brains(&home);
+    hand(json!([]), wide.clone());
+    desk = desk_that_asks(&home, model.port, &work);
+    let again = desk.next("客人的再来问", asks);
+    assert_eq!(again["params"], first["params"]);
+    assert_eq!(elsewhere(&mut desk, &again), false);
+    desk.decide(&again, "allow");
+    assert!(wait_until(30, || answers().iter().any(|answer| answer.starts_with("第二句"))), "{:?}", answers());
+    assert!(!there("甲.txt"));
+
+    // 派出去的停着等批
+    let task = json!([{ "task": chore("客人派的", &[&remove("乙.txt")]), "name": "客人派的", "deadline_seconds": 2 }]);
+    kill_brains(&home);
+    hand(json!([{ "send": sense(&format!("按活派活 {task}"), "queue") }]), wide.clone());
+    desk = desk_that_asks(&home, model.port, &work);
+    let first = desk.next("派出去的来问", asks);
+    assert_eq!(first["params"]["session"], id);
+    desk.next("派完", done_in(&id));
+    kill_brains(&home);
+    hand(json!([]), wide.clone());
+    desk = desk_that_asks(&home, model.port, &work);
+    let again = desk.next("派出去的再来问", asks);
+    assert_eq!(again["params"], first["params"]);
+    assert_eq!(elsewhere(&mut desk, &again), false);
+    // 等人批的时候时限不走
+    std::thread::sleep(Duration::from_secs(3));
+    desk.decide(&again, "allow");
+    desk.next("验收", done_in(&id));
+    desk.all_back(&id);
+    assert!(!there("乙.txt"));
+    assert_eq!(desk.agent(&id, "客人派的")["state"], "done");
+    assert!(!std::fs::read_to_string(home.join("requests.jsonl")).unwrap().contains("时间到了：先停下手上的"));
+
+    // 重启之前配置收窄了：接着做，但是用不了了。它自己的、派出去的都是
+    let task = json!([{ "task": chore("又派的", &[&remove("丙.txt")]), "name": "又派的" }]);
+    for text in [shell(remove("丙.txt")), format!("按活派活 {task}")] {
+        kill_brains(&home);
+        hand(json!([{ "send": sense(&text, "queue") }]), wide.clone());
+        desk = desk_that_asks(&home, model.port, &work);
+        let asked = desk.next("客人的来问", asks);
+        if !asked["params"]["agent"].is_null() {
+            desk.next("派完", done_in(&id));
+        }
+        kill_brains(&home);
+        hand(json!([]), json!("read"));
+        desk = desk_that_asks(&home, model.port, &work);
+        // 不用等人，窗口连上之前就可能做完了
+        let said = |desk: &mut Desk| match asked["params"]["agent"].is_null() {
+            true => json!(desk.history(&id)).to_string(),
+            false => desk.agent(&id, "又派的").to_string(),
+        };
+        assert!(wait_until(20, || said(&mut desk).contains("没有权限用 run_shell")), "{}", said(&mut desk));
+        desk.all_back(&id);
+    }
+
+    // 这个能力去掉了：不接，留在历史里
+    kill_brains(&home);
+    hand(json!([{ "send": sense(&shell(remove("丁.txt")), "queue") }]), wide);
+    desk = desk_that_asks(&home, model.port, &work);
+    desk.next("客人的来问", asks);
+    kill_brains(&home);
+    std::fs::write(home.join("capabilities.json"), "{}").unwrap();
+    desk = desk_that_asks(&home, model.port, &work);
+    std::thread::sleep(Duration::from_secs(1));
+    let rows = desk.ask("sessions.list", json!({})).unwrap();
+    assert!(rows.as_array().unwrap().iter().all(|row| row["working"] != true), "{rows}");
+    assert!(json!(desk.history(&id)).to_string().contains("丁.txt"));
+    assert!(there("丙.txt") && there("丁.txt") && !desk.events.iter().any(asks));
+    assert!(wait_until(10, || unfinished(&home).is_empty()), "{:?}", unfinished(&home));
+}
+
 /// 三层都接得回来；往下派的打回了、正在改的也是；上面那个停了，下面的跟着停、不再问
 #[test]
 fn every_level_below_outlives_the_brain() {
