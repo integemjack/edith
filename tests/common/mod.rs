@@ -33,6 +33,19 @@ pub fn fake_model(log: &Path) -> FakeModel {
     fake_server("model.py", &["0", &log.to_string_lossy()])
 }
 
+impl FakeModel {
+    /// 断网：它没了，端口也没人听
+    pub fn cut(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// 又通了：还在那个端口上
+    pub fn back(&mut self, log: &Path) {
+        *self = fake_server("model.py", &[&self.port.to_string(), &log.to_string_lossy()]);
+    }
+}
+
 /// 起一个自己挑端口、打出来的假服务
 pub fn fake_server(script: &str, arguments: &[&str]) -> FakeModel {
     let mut child = Command::new(python())

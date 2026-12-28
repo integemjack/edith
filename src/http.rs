@@ -3,18 +3,18 @@
 use std::io::{BufRead, BufReader};
 use std::sync::LazyLock;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         // 思考很久的模型首个 token 可能要几分钟；之后每块之间不会这么久
         .timeout_recv_response(Some(Duration::from_secs(600)))
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(config, crate::lively::connector(), ureq::unversioned::resolver::DefaultResolver::default())
 });
 
 pub fn agent() -> &'static ureq::Agent {
@@ -106,6 +106,58 @@ pub fn cut_off(error: &str) -> String {
     format!("{why}（{error}）")
 }
 
+/// 现在连得上那边吗：不管回的什么，回了就算。stop：不问了（算连不上）
+pub fn reachable(url: &str, stop: impl Fn() -> bool) -> bool {
+    let (give, take) = std::sync::mpsc::channel();
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        let answered = agent().get(&url).config().timeout_global(Some(Duration::from_secs(10))).build().call().is_ok();
+        let _ = give.send(answered);
+    });
+    loop {
+        match take.recv_timeout(Duration::from_millis(100)) {
+            Ok(answered) => return answered,
+            Err(RecvTimeoutError::Timeout) if !stop() => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// 本机上的：电脑睡过也不断
+fn is_local(url: &str) -> bool {
+    let host = url.split("://").last().unwrap_or(url).split('/').next().unwrap_or("");
+    ["localhost", "127.", "[::1]"].iter().any(|name| host.starts_with(name))
+}
+
+/// 回答来得好好的、忽然没了动静：这条连接是不是已经没了。连接断了系统多半会说（lively.rs），隔着代理的说不了
+struct Silence {
+    last: Instant,
+    /// 上回看的时候几点
+    clock: SystemTime,
+    /// 电脑睡过，什么时候醒的
+    woke: Option<Instant>,
+}
+
+impl Silence {
+    /// 睡过的，醒来这么久还没动静就是断了；没睡过的最多等这么久
+    const AWAKE: Duration = Duration::from_secs(20);
+    const MOST: Duration = Duration::from_secs(1800);
+
+    fn new() -> Silence {
+        Silence { last: Instant::now(), clock: SystemTime::now(), woke: None }
+    }
+
+    /// 隔一会儿（不到一秒）看一次；clock：现在几点
+    fn dead(&mut self, clock: SystemTime) -> bool {
+        // 两次之间过了一分多钟：睡着了
+        if clock.duration_since(self.clock).is_ok_and(|gap| gap.as_secs() > 60) {
+            self.woke = Some(Instant::now());
+        }
+        self.clock = clock;
+        self.woke.is_some_and(|woke| woke.elapsed() > Self::AWAKE) || self.last.elapsed() > Self::MOST
+    }
+}
+
 /// 读的那边一样样交过来的
 enum Got {
     Headers(Vec<(String, String)>),
@@ -132,12 +184,23 @@ pub fn post_sse(
     }
     let (give, take) = std::sync::mpsc::sync_channel::<Got>(64);
     let (url, body) = (url.to_string(), body.to_string());
+    let mut silence = (!is_local(&url)).then(Silence::new);
     std::thread::spawn(move || {
         let end = read_sse(&url, auth, body, timeout, &give);
         let _ = give.send(Got::End(end));
     });
     loop {
-        match take.recv_timeout(Duration::from_millis(200)) {
+        let got = take.recv_timeout(Duration::from_millis(200));
+        match &mut silence {
+            Some(silence) if got.is_err() => {
+                if silence.dead(SystemTime::now()) {
+                    return Err(Failure::Network("连接没了动静，多半已经断了".into()));
+                }
+            }
+            Some(silence) => *silence = Silence::new(),
+            None => {}
+        }
+        match got {
             Ok(Got::Headers(all)) => *headers = all,
             Ok(Got::Data(data)) => {
                 if !on_data(&data) {
@@ -213,6 +276,35 @@ fn read_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_after_sleep_means_the_line_is_gone() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        let mut silence = Silence::new();
+        // 想得久的（没睡过）不算
+        silence.last = ago(600).unwrap();
+        assert!(!silence.dead(SystemTime::now()));
+        // 合上盖子一小时：醒来先等一会儿
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert!(!silence.dead(later) && silence.woke.is_some());
+        silence.woke = ago(21);
+        assert!(silence.dead(later));
+        assert!(is_local("http://127.0.0.1:8080/v1") && is_local("http://localhost/v1") && !is_local("https://api.example/localhost"));
+    }
+
+    #[test]
+    fn reachable_is_any_answer() {
+        let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", there.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut one, _) = there.accept().unwrap();
+            let _ = std::io::Read::read(&mut one, &mut [0; 1000]);
+            let _ = std::io::Write::write_all(&mut one, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        assert!(reachable(&url, || false));
+        assert!(!reachable(&url, || false));
+    }
+
     #[test]
     fn a_key_that_cannot_be_sent() {
         let auth = vec![("Authorization", "Bearer sk-好 1".to_string())];

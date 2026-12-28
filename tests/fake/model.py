@@ -3,6 +3,8 @@ GET 是假的网页：/bing、/ddg、/baidu 是三家搜索的结果页（web_se
 import json
 import os
 import re
+import socket
+import struct
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -154,6 +156,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
                     return
                 break
+        # 「断线测试」：说到一半连接断了，一共断几次写在旁边的 .cuts 里（没写就一次），之后从断的地方接着写；带「调工具」的断在工具参数中间；
+        # 带「只想」的还没说话就断；带「没标记」的好好关上、只是没有结束标记（带「总」的从来不给）
+        if "断线测试" in json.dumps(messages, ensure_ascii=False):
+            return self.torn(json.dumps([m for m in messages if m["role"] == "user"], ensure_ascii=False), messages)
         # 名字是 used-up 开头的模型：旁边没有 .charged 时说余额 / 几小时的上限用完了，一小时后恢复（换一个接着做、等恢复用）
         if body.get("model", "").startswith("used-up") and not os.path.exists(LOG + ".charged"):
             payload = json.dumps({"error": {"code": "1308", "message": "已达到 5 小时的使用上限"}}, ensure_ascii=False).encode()
@@ -381,6 +387,40 @@ class Handler(BaseHTTPRequestHandler):
             events.append(chunk({"role": "assistant", "content": "做完了：hello.txt 已写好，"}))
             events.append(chunk({"content": "核对结果：" + " / ".join(seen[:3])}, "stop"))
         self.stream(events)
+
+    def torn(self, said, messages):
+        try:
+            left = int(open(LOG + ".cuts").read())
+        except OSError:
+            left = 1
+        carrying = "接着写，不要重复" in str(messages[-1].get("content"))
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+
+        def put(delta, finish=None):
+            self.wfile.write(f"data: {json.dumps(chunk(delta, finish), ensure_ascii=False)}\n\n".encode()); self.wfile.flush()
+        if "总没标记" in said:
+            return put({"role": "assistant", "content": "没了" if carrying else "就这一句"})
+        if left > 0:
+            open(LOG + ".cuts", "w").write(str(left - 1))
+            put({"role": "assistant", "reasoning_content": "先想想"})
+            if "调工具" in said:
+                put({"tool_calls": [{"index": 0, "id": "call_cut", "type": "function", "function": {"name": "write_file", "arguments": '{"path":"cut.txt","con'}}]})
+            elif "只想" not in said:
+                put({"content": "后半句" if carrying else "前半句，"})
+            time.sleep(0.2)
+            if "没标记" not in said:
+                # 不好好关：对面收到的是「连接被重置」
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                self.connection.close()
+            return
+        if "调工具" in said and "cut.txt" not in str([m for m in messages if m["role"] == "tool"]):
+            return self.finish_with([chunk({"tool_calls": [{"index": 0, "id": "call_cut", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "cut.txt", "content": "整的\n"}, ensure_ascii=False)}}]}, "tool_calls")])
+        self.finish_with([chunk({"content": "后半句。" if carrying else "整句。"}, "stop")])
+
+    def finish_with(self, events):
+        for event in events:
+            self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
 
     def stream(self, events):
         events = events + [{"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 30}}]

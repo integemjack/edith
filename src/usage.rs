@@ -140,6 +140,11 @@ fn note_success_at(
     recovered
 }
 
+/// 用成过的：地址、密钥都对，现在连不上是一时的
+pub fn worked(base_url: &str, secret_name: &str) -> bool {
+    home::read_json(&path()).is_some_and(|file| file["services"][observed_key(base_url, secret_name)]["okAt"].is_string())
+}
+
 /// 额度用完 / 余额不足了：kind 是 usage / balance，resume_at 是服务说的恢复时间（没说为 None）
 pub fn note_quota(base_url: &str, secret_name: &str, kind: &str, resume_at: Option<DateTime<Utc>>, now: DateTime<Utc>) {
     note_quota_at(&path(), base_url, secret_name, kind, resume_at, now);

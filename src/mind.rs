@@ -1009,7 +1009,11 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
         quota["kind"] == kind && apart.is_some_and(|minutes| minutes < 5)
     };
     let waited = |kind: &str, resume_at: &str| {
-        paused.is_some_and(|paused| paused.events.iter().any(|event| same(&event["data"]["quota"], kind, resume_at)))
+        paused.is_some_and(|paused| match kind {
+            // 等网没有「等到几点」：停下时正说着就算
+            "network" => paused.events.last().is_some_and(|event| event["data"]["quota"]["kind"] == kind),
+            _ => paused.events.iter().any(|event| same(&event["data"]["quota"], kind, resume_at)),
+        })
     };
     let mut on_event = |mut event: Event| {
         if matches!(&event, Event::Quota { kind, resume_at, .. } if waited(kind, resume_at)) {

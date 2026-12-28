@@ -63,6 +63,7 @@ mod import;
 mod instance;
 mod ledger;
 mod limits;
+mod lively;
 mod mcp;
 mod mcp_auth;
 mod memory;

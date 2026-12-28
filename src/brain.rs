@@ -47,7 +47,8 @@ pub enum Event {
     /// 顺带说一句（重试、压了上下文……）
     Notice(String),
     /// 2026-11-26 额度用完 / 余额不足，在等它恢复（同 Friday 的「等额度」）：发出去还是 notice（text 给人看），数据里多带
-    /// quota {kind: usage / balance, resumeAt}——看会话动静的（Friday 助手的状态板）据此标「等额度」，不当成卡住
+    /// quota {kind: usage / balance, resumeAt}——看会话动静的（Friday 助手的状态板）据此标「等额度」，不当成卡住。
+    /// 2026-12-28 kind 是 network 的在等网（用成过的服务连不上了）：通了就接着做，resumeAt 是几时开始等的
     Quota { text: String, kind: String, resume_at: String },
     /// 别处执行的工具的活动（Friday 的 Claude Code 能力：Claude Code 自己的智能体跑的工具，流里 chunk 顶层的 x_friday.tool）：
     /// 只显示、不执行；同一个 id 先 running，再 success / failed / waiting（等用户确认，用户回「允许」就放行）
@@ -619,6 +620,13 @@ enum Request {
         first: Option<i64>,
         /// 这段请求带着图、接口收了
         images: bool,
+        /// 回答到一半断了：pass 当成被长度截断的，下一段接着写
+        cut: Option<Cut>,
+    },
+    /// 用成过的服务现在连不上（base 是问哪里）：等通了接着做，不算进重试次数
+    Away {
+        base: String,
+        message: String,
     },
     Retry,
     /// 被限流（HTTP 429）：等多久、要不要转成等额度由 run 按累计等了多久定（同 Friday），不算进重试次数。reset：服务说的多久后恢复（秒）
@@ -634,6 +642,24 @@ enum Request {
         resume_at: Option<chrono::DateTime<chrono::Utc>>,
         message: String,
     },
+}
+
+/// 回答到一半怎么断的
+struct Cut {
+    message: String,
+    /// 连接好好地关上了，只是没有结束标记
+    clean: bool,
+}
+
+/// 哪个模型的回答有结束标记（[DONE]、结束原因）：见过的是 true；false 是认定它从来不给的——没有标记也算说完了，不当成断了
+static MARKS: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
+
+fn marks(engine: &str) -> Option<bool> {
+    MARKS.lock().unwrap().as_ref()?.get(engine).copied()
+}
+
+fn note_marks(engine: &str, marks: bool) {
+    MARKS.lock().unwrap().get_or_insert_default().insert(engine.to_string(), marks);
 }
 
 /// 记下这次请求的用量（usage.rs，同 Friday 的顺手记），推 usage 事件给能力（edith-friday 转成 Friday 的 serviceUsage）
@@ -957,6 +983,11 @@ fn request(
         _ => Went::Failed,
     };
     lane.leave(went, header("X-Friday-Parallel").and_then(|n| n.trim().parse().ok()));
+    // 出了字以后断的：同没有结束标记的，出来的照收
+    let (outcome, broken) = match outcome {
+        Err(Failure::Network(message)) if first.is_some() => (Ok(false), Some(message)),
+        outcome => (outcome, None),
+    };
     let retry = |message: String, delay: f64, on: &mut dyn FnMut(Event)| {
         if attempt >= MAX_ATTEMPTS {
             return Request::Failed(message);
@@ -964,6 +995,16 @@ fn request(
         on(Event::Notice(format!("{message}——{delay:.0} 秒后重试（第 {attempt} 次）")));
         wait(delay, cancel);
         Request::Retry
+    };
+    // 没连上、断了，手上什么也没有：用成过的服务现在问都问不到，等它；问得到的照旧重试几次。Friday 的能力（自己起的）不等
+    let lost = |message: String, on: &mut dyn FnMut(Event)| {
+        let known = !model.base_url.starts_with("power:") && crate::usage::worked(&model.base_url, &model.secret_name);
+        // 顶上来的：原来那家还问得到，就是它自己那边停了，换别的（standin::give_up）
+        let alone = || standin::first(model).is_none_or(|other| !http::reachable(&other.base_url, stop));
+        if known && !http::reachable(&base, stop) && alone() && !stop() {
+            return Request::Away { base: base.clone(), message };
+        }
+        retry(message, chat_request::retry_delay(attempt, None), on)
     };
     let now = chrono::Utc::now();
     let resume = |seconds: Option<f64>| seconds.map(|seconds| now + chrono::Duration::milliseconds((seconds * 1000.0).round() as i64));
@@ -986,37 +1027,52 @@ fn request(
                 }
                 None => {}
             }
-            let result = parser.result();
-            let empty = Map::new();
-            let object = result.as_object().unwrap_or(&empty);
+            let mut object = parser.result().as_object().cloned().unwrap_or_default();
             // 智谱：太长了不报错，一个字不出就停
             if first.is_none() && object.get("finishReason").and_then(Value::as_str) == Some("model_context_window_exceeded") {
                 return shorten(brain, (0, 0), attempt, on);
             }
+            let mut cut = None;
+            let marked = saw_done || finished || object.get("finishReason").is_some_and(Value::is_string);
+            let ended = marked || broken.is_none() && marks(&engine_id) == Some(false);
+            if marked {
+                note_marks(&engine_id, true);
+            }
             if !cancel.load(Ordering::Relaxed)
                 && let Some((transient, message)) = chat_stream::interrupted(
                     object.get("finishReason").and_then(Value::as_str),
-                    saw_done || finished || object.get("loop").is_some_and(|found| !found.is_null()),
+                    ended || object.get("loop").is_some_and(|found| !found.is_null()),
                 )
             {
-                // 一个字都还没出来就断了：重发；出了一半的照收（模型下一段会接着做）
-                if !transient {
+                let clean = broken.is_none();
+                let message = broken.unwrap_or(message);
+                // 被拦下的；Claude Code 自己的智能体做到哪了接不回来
+                if !transient || is_agent_power(model) && first.is_some() {
                     return Request::Failed(message);
                 }
-                if first.is_none() {
-                    return retry(message, chat_request::retry_delay(attempt, None), on);
+                // 断在参数中间的工具当没调（接着写的时候重新调）；前面说完整的照做
+                let mut called = false;
+                if let Some(calls) = object.get_mut("toolCalls").and_then(Value::as_array_mut) {
+                    calls.retain(|call| call["arguments"].as_str().is_some_and(|text| chat_stream::arguments_object(text).is_some()));
+                    called = !calls.is_empty();
                 }
-                on(Event::Notice(message));
+                let said = object.get("content").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty());
+                // 还没说出什么（只想了一会儿）就断了：重发；说了一半的照收，下一段从断的地方接着写
+                if !said && !called {
+                    return lost(message, on);
+                }
+                on(Event::Notice(format!("{message}——从断的地方接着写")));
+                object.insert("finishReason".into(), json!("length"));
+                cut = Some(Cut { message, clean });
             }
             // 还没回话就被停下的，不知道成没成
             if !headers.is_empty() {
                 let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
                 note_usage(model, context, recovered);
             }
-            Request::Done { pass: engine_loop::pass_from(object), started, finished: now_ms(), first, images: !images.is_empty() }
+            Request::Done { pass: engine_loop::pass_from(&object), started, finished: now_ms(), first, images: !images.is_empty(), cut }
         }
-        Err(Failure::Network(message)) if first.is_none() => retry(message, chat_request::retry_delay(attempt, None), on),
-        Err(failure @ Failure::Network(_)) => Request::Failed(failure.message()),
+        Err(Failure::Network(message)) => lost(message, on),
         Err(Failure::Status { status, body: reply, retry_after }) => {
             let status_code = status as i64;
             *fault = Some(json!({ "model": model.model, "url": asked, "status": status, "body": raw(&reply) }));
@@ -1091,19 +1147,9 @@ fn out_of_quota(
     let now = chrono::Utc::now();
     crate::usage::note_quota(&model.base_url, &model.secret_name, kind_name(kind), resume_at, now);
     note_usage(model, context, true);
-    // 用户在会话上改选了、又不是这个、也没歇着的
     let mut chosen = context.prefs.engine.clone();
-    let mut picked = || {
-        let wanted = context.prefs.now(&context.session).engine;
-        if wanted == chosen {
-            return None;
-        }
-        chosen = wanted;
-        let other = Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)?;
-        crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
-    };
     let mut elsewhere = |on: &mut dyn FnMut(Event)| {
-        let other = picked();
+        let other = picked(&mut chosen, model, context);
         let said = other.as_ref().map(|other| format!("改用 {} 接着做", other.model));
         let other = other.or_else(|| standin::find(model))?;
         on(Event::Notice(said.unwrap_or_else(|| standin::switched(model, kind, resume_at, &other))));
@@ -1155,6 +1201,58 @@ fn out_of_quota(
         if let Some(other) = elsewhere(on) {
             return Some(other);
         }
+    }
+}
+
+/// 用户在会话上改选了、又不是这个、也没歇着的。chosen：上回看的时候选的
+fn picked(chosen: &mut Option<String>, model: &Model, context: &Context) -> Option<Model> {
+    let wanted = context.prefs.now(&context.session).engine;
+    if wanted == *chosen {
+        return None;
+    }
+    *chosen = wanted;
+    let other = Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)?;
+    crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
+}
+
+/// 用成过的服务连不上了（没网、它那边停了）：隔一会儿问一声，通了接着做。多久都等，同等额度：界面上看得到，能叫现在再试、改选别的模型
+/// （返回改选的那个），大脑没了也接得着
+fn out_of_reach(
+    model: &Model,
+    context: &Context,
+    base: &str,
+    message: &str,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(Event),
+) -> Option<Model> {
+    let since = chrono::Utc::now().to_rfc3339();
+    let waiting = standin::wait(&context.session, context.me.as_ref().map(|me| me.id.as_str()));
+    on(Event::Quota { text: format!("{message}——等连上了自己接着做"), kind: "network".into(), resume_at: since.clone() });
+    let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
+    let _held = context.hold(json!({ "type": "quota", "data": { "kind": "network", "resumeAt": since, "key": key } }));
+    let mut chosen = context.prefs.engine.clone();
+    let mut pause = 2.0;
+    loop {
+        let until = std::time::Instant::now() + Duration::from_secs_f64(pause);
+        while std::time::Instant::now() < until {
+            wait(0.5, cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if waiting.nudged() {
+                on(Event::Notice("现在再试一次".into()));
+                return None;
+            }
+            if let Some(other) = picked(&mut chosen, model, context) {
+                on(Event::Notice(format!("改用 {} 接着做", other.model)));
+                return Some(other);
+            }
+        }
+        if http::reachable(base, || cancel.load(Ordering::Relaxed) || waiting.nudged()) {
+            on(Event::Notice("连上了，接着做".into()));
+            return None;
+        }
+        pause = f64::min(pause * 1.5, 20.0);
     }
 }
 
@@ -1343,6 +1441,8 @@ pub fn carry_on(
     // 2026-11-26 这一轮带图用了能不能看图还没确认的模型、接口收了图（做完时等核对的结果，images_dropped）
     let mut unverified = false;
     let mut stuck = Stuck::default();
+    // 断在一半、被长度截断的：前面写了的（最后说的是两半拼起来）；上一段是不是没有结束标记
+    let (mut half, mut unmarked) = (String::new(), false);
     // 做手上这几个工具，结果接回去；返回的是到此为止了。given：接着做的，前面几个给的图
     let mut act = |brain: &mut Loop,
                    settings: &mut Settings,
@@ -1466,16 +1566,16 @@ pub fn carry_on(
         let (mut rate_limits, mut throttled) = (0, 0.0);
         let mut empty = 0;
         let mut fault = None;
-        let (pass, started, finished, first) = loop {
+        let (mut pass, started, finished, first, mut cut) = loop {
             match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, &mut fault, cancel, on) {
-                Request::Done { pass, started, finished, first, images } => {
+                Request::Done { pass, started, finished, first, images, cut } => {
                     // 能不能看图还没确认、接口收了图：在后台发一张小图核对它是不是真看到了（不挡这一轮）
                     if images && vision::needs_probe(&model) {
                         vision::confirm(&model);
                         unverified = true;
                     }
                     if !silent(&pass) || cancel.load(Ordering::Relaxed) || is_agent_power(&model) {
-                        break (pass, started, finished, first);
+                        break (pass, started, finished, first, cut);
                     }
                     // 这一轮前面说过话的（干完活了没别的要说）就到这；一句没说过的再问两次，还是空的才算出错。空话不记进历史
                     if !answer.is_empty() {
@@ -1516,6 +1616,11 @@ pub fn carry_on(
                         attempt = 1;
                     }
                 }
+                Request::Away { base, message } => {
+                    let other = out_of_reach(&model, context, &base, &message, cancel, on);
+                    change(&mut brain, &mut settings, &mut model, other, context);
+                    attempt = 1;
+                }
                 Request::Quota { kind, resume_at, message } => {
                     let other = out_of_quota(&model, context, kind, resume_at, &message, &mut quota_waits, cancel, on);
                     change(&mut brain, &mut settings, &mut model, other, context);
@@ -1547,9 +1652,18 @@ pub fn carry_on(
                 return finish(&brain, &model, answer, None, true);
             }
         };
-        if !pass.content.trim().is_empty() {
-            answer = pass.content.clone();
+        // 接着写的也没有结束标记、这个模型又从来没给过：它就是不给，不是断了
+        let clean = cut.as_ref().is_some_and(|cut| cut.clean);
+        if clean && unmarked && marks(&model.engine_id()) != Some(true) {
+            note_marks(&model.engine_id(), false);
+            pass.finish_reason = None;
+            cut = None;
         }
+        unmarked = clean;
+        if !pass.content.trim().is_empty() {
+            answer = format!("{half}{}", pass.content);
+        }
+        half = if pass.finish_reason.as_deref() == Some("length") && pass.tool_calls.is_empty() { answer.clone() } else { String::new() };
         on(counted(&model, brain.pass_done(pass, started, finished, first, 1_000_000)));
         let decision = brain.decide(!cancel.load(Ordering::Relaxed), None);
         for chunk in decision["chunks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -1565,7 +1679,9 @@ pub fn carry_on(
                 {
                     continue;
                 }
-                return finish(&brain, &model, answer, None, cancel.load(Ordering::Relaxed));
+                // 接着写了几次还是断：没说完，不能当成做完了
+                let stopped = cancel.load(Ordering::Relaxed);
+                return finish(&brain, &model, answer, cut.map(|cut| cut.message).filter(|_| !stopped), stopped);
             }
         }
         if let Some(turn) = act(&mut brain, &mut settings, &model, &answer, &decision["calls"], None, on, interject) {

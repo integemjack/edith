@@ -2629,6 +2629,147 @@ fn waiting_for_quota_outlives_the_brain() {
     assert!(talk.len() == 2 && talk[1].contains("我是 EDITH"), "{talk:?}");
 }
 
+/// 断网了不算没做成：用成过的服务连不上，等它，通了接着做；等的时候大脑没了也接得着；叫停就停。从没用成过的（多半地址不对）照旧报错
+#[test]
+fn a_lost_network_is_waited_for() {
+    let (work, home) = scratch("offline");
+    let log = home.join("requests.jsonl");
+    let mut model = fake_model(&log);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let say = |desk: &mut Desk, text: &str| desk.ask("sense", json!({ "session": id, "text": text, "kind": "user" })).unwrap();
+    say(&mut desk, "只聊天");
+    desk.next("用成过", done_in(&id));
+    model.cut();
+    let offline = |message: &Value| message["params"]["data"]["quota"]["kind"] == "network";
+    say(&mut desk, "只聊天");
+    let told = desk.next("说没网", offline)["params"]["data"].clone();
+    let text = told["text"].as_str().unwrap();
+    assert!(text.contains(&format!("连不上 127.0.0.1:{}", model.port)) && text.ends_with("等连上了自己接着做"), "{text}");
+    // 叫现在再试：还是没有，接着等
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    desk.next("还是没有", offline);
+    until_paused(&home, &format!("{id}.going"));
+    kill_brains(&home);
+    let going = walk(&home).into_iter().find(|path| path.ends_with(format!("{id}.going"))).unwrap();
+    let mut last = Value::Null;
+    assert!(wait_until(10, || {
+        let text = std::fs::read_to_string(&going).unwrap_or_default();
+        last = text.lines().last().and_then(|line| serde_json::from_str(line).ok()).unwrap_or_default();
+        !last.is_null()
+    }));
+    let rests = &last["paused"]["quota"];
+    // 不用等到几点：edith-friday 一看见就把大脑叫起来
+    let at = chrono::DateTime::parse_from_rfc3339(rests["resumeAt"].as_str().unwrap()).unwrap();
+    assert!(rests["kind"] == "network" && at <= chrono::Utc::now(), "{rests}");
+    desk = Desk::attach(&home, model.port, &work);
+    let since = Instant::now();
+    while desk.ask("sessions.list", json!({})).unwrap()[0]["working"] != true {
+        assert!(since.elapsed() < SLOW, "起来了没接着等");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    model.back(&log);
+    desk.rest(&id);
+    let talk = desk.talk(&id);
+    assert!(talk.len() == 4 && talk[3].contains("我是 EDITH"), "{talk:?}");
+    // 等着的时候叫停
+    model.cut();
+    desk.events.clear();
+    say(&mut desk, "只聊天");
+    desk.next("说没网", offline);
+    desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+    let done = desk.next("停了", done_in(&id));
+    assert!(done["params"]["data"]["stopped"] == true, "{done}");
+    // 没用成过的
+    let _ = std::fs::remove_file(home.join("service-usage.json"));
+    let mut wrong = Desk::attach_with(&home, 1, work.parent().unwrap(), |_| {});
+    let other = wrong.ask("sessions.create", json!({ "cwd": work.parent() })).unwrap()["id"].as_str().unwrap().to_string();
+    wrong.ask("sense", json!({ "session": other, "text": "只聊天", "kind": "user" })).unwrap();
+    let said = wrong.next("照旧重试", |message| message["params"]["type"] == "notice")["params"]["data"].clone();
+    assert!(said["quota"].is_null() && said["text"].as_str().unwrap().contains("第 1 次"), "{said}");
+}
+
+/// 派出去的也一样：没网了等着，界面上看得出，通了接着做完、交回
+#[test]
+fn a_helper_waits_for_the_network() {
+    let (work, home) = scratch("offline-helper");
+    let log = home.join("requests.jsonl");
+    let mut model = fake_model(&log);
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let wait =
+        if cfg!(windows) { "while (!(Test-Path go)) { Start-Sleep -Milliseconds 100 }" } else { "until [ -e go ]; do sleep 0.1; done" };
+    let tasks = json!([{ "task": chore("子任务", &[wait]), "name": "等的" }]);
+    desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {tasks}"), "kind": "user" })).unwrap();
+    desk.next("派完", done_in(&id));
+    desk.next("它动手了", |message| message["params"]["type"] == "agent.event" && message["params"]["data"]["type"] == "tool");
+    model.cut();
+    std::fs::write(work.join("go"), "").unwrap();
+    desk.next("说它没网", |message| message["params"]["type"] == "agent" && message["params"]["data"]["activity"]["of"] == "network");
+    let rows = desk.ask("sessions.list", json!({})).unwrap();
+    assert_eq!((&rows[0]["resting"][0]["kind"], rows[0]["resting"].as_array().unwrap().len()), (&json!("network"), 1), "{rows}");
+    model.back(&log);
+    desk.all_back(&id);
+    let talk = desk.talk(&id);
+    assert!(
+        talk.iter().any(|text| text.contains("「等的」") && text.contains("交回结果")) && talk.last().unwrap() == "验收通过",
+        "{talk:?}"
+    );
+}
+
+/// 答到一半断了：说了的照收，从断的地方接着写；工具断在参数中间的重新调；还没说话的重来
+#[test]
+fn a_torn_answer_is_continued() {
+    let (work, home) = scratch("torn");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let cuts = |times: u32| std::fs::write(format!("{}.cuts", log.display()), times.to_string()).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let mut turn = |text: &str| {
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        let before = requests(&home).len();
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user" })).unwrap();
+        let done = desk.next("做完", done_in(&id))["params"]["data"].clone();
+        (done, desk.history(&id), requests(&home).len() - before)
+    };
+    for text in ["断线测试", "断线测试 没标记"] {
+        cuts(1);
+        let (done, history, asked) = turn(text);
+        assert_eq!((&done["error"], &done["answer"], asked), (&Value::Null, &json!("前半句，后半句。"), 2), "{text}：{done}");
+        assert_eq!(history.iter().filter(|one| one["role"] == "assistant").count(), 2, "{history:?}");
+    }
+    cuts(1);
+    let (done, history, asked) = turn("断线测试 只想");
+    assert_eq!((&done["error"], &done["answer"], asked), (&Value::Null, &json!("整句。"), 2), "{done}");
+    assert_eq!(history.len(), 2, "{history:?}");
+    // 断在工具的参数中间：没说过话，整个重来
+    cuts(1);
+    let (done, history, asked) = turn("断线测试 调工具");
+    assert_eq!((&done["error"], asked), (&Value::Null, 3), "{done}");
+    assert_eq!(std::fs::read_to_string(work.join("cut.txt")).unwrap(), "整的\n");
+    assert_eq!(history.iter().filter(|one| one["tool_calls"].is_array()).count(), 1, "{history:?}");
+    // 老是断：没说完，不当成做完了
+    cuts(50);
+    let (done, ..) = turn("断线测试 没标记");
+    assert!(done["error"].as_str().is_some_and(|error| !error.is_empty()), "{done}");
+    // 从来不给结束标记的（换个名字：上面那个见过标记）：头一回多问一句，认出来以后不当成断了
+    drop(desk);
+    kill_brains(&home);
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env("EDITH_MODEL", "plain");
+    });
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        let before = requests(&home).len();
+        desk.ask("sense", json!({ "session": id, "text": "断线测试 总没标记", "kind": "user" })).unwrap();
+        let done = desk.next("做完", done_in(&id));
+        assert_eq!(done["params"]["data"]["error"], Value::Null, "{done}");
+        asked.push(requests(&home).len() - before);
+    }
+    assert_eq!(asked, [2, 1]);
+}
+
 /// 叫它去做的一件事：命令一条条跑（一起做）
 fn chore(what: &str, commands: &[&str]) -> String {
     let one = |command: &&str| json!({ "name": "run_shell", "arguments": { "command": command, "timeout_seconds": 600 } });
@@ -3608,7 +3749,7 @@ fn helpers_get_the_model_that_fits_the_work() {
 fn a_used_up_model_steps_aside() {
     let (work, home) = scratch("used-up");
     let log = home.join("requests.jsonl");
-    let model = fake_model(&log);
+    let mut model = fake_model(&log);
     let engine = |id: &str, host: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://{host}:{}/v1", model.port), "model": name, "apiKeySecret": "none" });
     let engines = [engine("main", "127.0.0.1", "used-up"), engine("other", "localhost", "spare")];
     std::fs::write(home.join("config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
@@ -3725,6 +3866,14 @@ fn a_used_up_model_steps_aside() {
         desk.until("做完", ends);
     }
     assert_eq!(models()[14..], ["used-up", "spare"]);
+    // 顶上来的断网了：不算它用不了，通了接着用它
+    model.cut();
+    desk.events.clear();
+    desk.ask("sense", json!({ "session": id, "text": "只聊天", "kind": "user" })).unwrap();
+    desk.next("说没网", |message| message["params"]["data"]["quota"]["kind"] == "network");
+    model.back(&log);
+    desk.next("做完", ends);
+    assert_eq!(models()[16..], ["spare"]);
     assert!(desk.ask("models.fallback", json!({ "mode": "别的" })).is_err());
 }
 
