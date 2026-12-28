@@ -25,9 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # arm64 的 Mac 机器常常排不到，在 Intel 的上面编；测试跑 x64 那份，arm64 的推送前在本机跑（cargo test --release）
+          # arm64 的 Mac 机器常常排不到，在 Intel 的上面编。那台起个程序要几秒，整套测试得二十多分钟：只跑 only 里的，整套推送前在本机跑（cargo test --release）
           - { key: macos-arm64, os: macos-15-intel, target: aarch64-apple-darwin }
-          - { key: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin, test: true }
+          - { key: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin, test: true, only: "--bins --test smoke" }
           - { key: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc, test: true }
           - { key: windows-x86, os: windows-2022, target: i686-pc-windows-msvc, test: true }
           - { key: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc, test: true }
@@ -89,7 +89,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ matrix.key }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ steps.core.outputs.sha }}
+          key: cargo-${{ matrix.key }}-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ steps.core.outputs.sha }}
           restore-keys: cargo-${{ matrix.key }}-
 
       # zig 编的（musl 静态）测试在这台机器原生的 glibc 目标上跑，打出来的程序再跑一下 --version
@@ -97,7 +97,7 @@ jobs:
         if: matrix.test
         shell: bash
         run: |
-          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release --no-fail-fast; else cargo test --locked --release --no-fail-fast --target "$TARGET"; fi
+          if [ -n "${{ matrix.zig }}" ]; then cargo test --locked --release --no-fail-fast; else cargo test --locked --release --no-fail-fast --target "$TARGET" ${{ matrix.only }}; fi
 
       - name: Build
         shell: bash
