@@ -3457,6 +3457,36 @@ fn broken_helpers_go_on_by_themselves() {
     desk.all_back(&id);
     assert_eq!(went_on(&desk.history(&id)), 0);
 
+    // 断了一个、另一个还在等批准：不等它，这就接着派；断了几回的不再接，等的那个一直等着
+    let id = make(&mut desk);
+    std::fs::write(work.join("c.txt"), "x").unwrap();
+    hand_out(&mut desk, &id, "清理的", &remove("c.txt"));
+    desk.next("来问", asks);
+    hand_out(&mut desk, &id, "慢的", slow);
+    let again = json!([{ "task": chore("子任务", &[slow]), "name": "再来" }]);
+    std::fs::write(home.join("requests.jsonl.again"), format!("按活派活 {again}")).unwrap();
+    for round in 1..=3 {
+        kill_brains(&home);
+        desk = desk_that_asks(&home, model.port, &work);
+        let sent = |desk: &mut Desk| desk.agents(&id).iter().filter(|agent| agent["name"].as_str().unwrap().starts_with("再来")).count();
+        if round < 3 {
+            assert!(wait_until(30, || sent(&mut desk) == round), "第 {round} 回没接着派：{:?}", desk.agents(&id));
+            desk.rest(&id);
+        }
+        let asked = desk.next("一直在问", asks);
+        assert_eq!((asked["params"]["agent"].is_string(), went_on(&desk.history(&id))), (true, round.min(2)));
+        if round == 3 {
+            desk.decide(&asked, "allow");
+        }
+    }
+    desk.next("验收", done_in(&id));
+    desk.all_back(&id);
+    let history = desk.history(&id);
+    let lost = told(&history, "派出去的没做完");
+    assert!(lost.len() == 3 && lost.iter().all(|note| note.contains("别重新派") && !note.contains("「清理的」")), "{lost:?}");
+    assert!(told(&history, "交回结果").len() == 1 && !work.join("c.txt").exists(), "{history:?}");
+    std::fs::remove_file(home.join("requests.jsonl.again")).unwrap();
+
     // 交回的排在断了的那一轮后面：接着轮到它，说一声前面那件没做完
     let id = make(&mut desk);
     hand_out(&mut desk, &id, "快的", if cfg!(windows) { "Start-Sleep 2" } else { "sleep 2" });

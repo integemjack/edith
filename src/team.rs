@@ -181,8 +181,8 @@ fn pending(session: &str, change: isize) {
     *count = (*count as isize + change).max(0) as usize;
 }
 
-/// 上一个大脑派出去、没交回就没了的这几个：补进历史的一句
-pub fn lost(session: &str, ids: &[String]) -> Option<String> {
+/// 上一个大脑派出去、没交回就没了的这几个：补进历史的一句。others：还有别的在接着做
+pub fn lost(session: &str, ids: &[String], others: bool) -> Option<String> {
     let known = stored(session, &[], usize::MAX);
     // 发给别的会话、还没回话的
     let asked = ids.iter().filter_map(|id| id.strip_prefix(crate::between::TICKET)?.split(':').next()).map(|id| {
@@ -203,7 +203,8 @@ pub fn lost(session: &str, ids: &[String]) -> Option<String> {
         })
         .chain(asked)
         .collect();
-    (!lines.is_empty()).then(|| text("edith.team.lost", &[("agents", lines.join("\n"))]))
+    let others = if others { text("edith.team.lost-others", &[]) } else { String::new() };
+    (!lines.is_empty()).then(|| text("edith.team.lost", &[("agents", lines.join("\n")), ("others", others)]))
 }
 
 /// 停下这个会话派出去的全部子智能体、工作流（用户停下这一轮时）

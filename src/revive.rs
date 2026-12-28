@@ -100,9 +100,13 @@ impl Group {
     }
 }
 
-/// 上一个大脑派出去、没交回的这几个（ids 是账上的）派的时候记的
+/// 上一个大脑派出去、没交回的这几个（ids 是账上的）派的时候记的：断在半路的先，停在那儿等的不算它断过；断过几回的按最多的
 pub fn about(session: &str, ids: &[String]) -> Option<Value> {
-    ids.iter().find_map(|id| crate::draft::about(&going(session).join(id), None))
+    let kept = ids.iter().rev().filter_map(|id| {
+        let path = going(session).join(id);
+        Some((crate::draft::waits(&path).is_none(), crate::draft::about(&path, None)?))
+    });
+    kept.max_by_key(|(broken, about)| (*broken, about["cuts"].as_u64())).map(|(_, about)| about)
 }
 
 /// 上一个大脑派出去、没交回的这几个：有停在那儿等人的认领回来（ids 是账上的）

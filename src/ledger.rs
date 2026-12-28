@@ -108,7 +108,7 @@ fn read(session: &str) -> Option<(Value, File)> {
 /// 上一个大脑留下的：要接进历史的几条、和留下的那份（存好了再 discard）
 pub fn left(session: &str) -> Option<(Vec<Value>, File)> {
     let (kept, file) = read(session)?;
-    let lost = crate::team::lost(session, &ids(&kept));
+    let lost = crate::team::lost(session, &ids(&kept), false);
     crate::team::forget(session);
     let mut messages: Vec<Value> = lost.map(|note| json!({ "role": "user", "content": note })).into_iter().collect();
     messages.extend(kept["next"].as_array().into_iter().flatten().cloned());

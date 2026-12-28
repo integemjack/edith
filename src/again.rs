@@ -6,7 +6,7 @@
 //! - 别的会话交来、还欠着回话的（between.rs）跟着接回来，回话照样送得回去。
 //!
 //! 做到一半断了的（它自己的那一轮、派出去的），不知道那一步做没做：由用户点「接着做」；开着「自动继续」（next.rs）的自己接，
-//! 先叫模型看看现在是什么样（[`CUT`]）。同一件事连着断了 [`CUTS`] 回的不再接，别是它把大脑弄没的。
+//! 先叫模型看看现在是什么样（[`CUT`]），派出去的断了几个、还有几个停在那儿等的，也不等那几个。同一件事连着断了 [`CUTS`] 回的不再接，别是它把大脑弄没的。
 //! 助手自己的（藏着的那段，owner 是「#…」）只接派出去的，它自己那一轮、排着的归 edith-friday 管；客人的会话有它们的主人管，不接。
 
 use std::sync::Arc;
@@ -213,10 +213,12 @@ fn claim(id: String) -> Option<Left> {
         }
     }
     let team = crate::team::claim(&id, &out);
-    // 它自己说完了、派出去的还有停着能接的（或者别的会话还欠着回话）：等它们交回，不用另开一轮
+    // 它自己说完了、派出去的都停着接得上（别的会话还欠着回话）：等它们交回，不用另开一轮。有断了的不等别的，这就接着派
+    let back: Vec<String> = team.iter().flat_map(|group| group.ids()).collect();
     if words.is_empty()
         && !sessions::holds(&sessions::going(&id))
-        && (!team.is_empty() || out.iter().any(|one| crate::between::awaited(one)))
+        && !out.is_empty()
+        && out.iter().all(|one| back.contains(one) || crate::between::awaited(one))
     {
         cut = None;
     }
@@ -232,7 +234,7 @@ fn resume(left: Left) {
         if paused.is_none() && words.is_empty() && out.is_empty() && cut.is_none() {
             return; // 没有接得着的：放开，谁先读这段会话谁收进历史
         }
-        lost = crate::team::lost(&id, &gone);
+        lost = crate::team::lost(&id, &gone, !out.is_empty());
         messages = ledger.words.iter().map(|word| word.0.clone()).collect();
         ledger.take(&id, out);
     }
