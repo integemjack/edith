@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use friday_core::agents;
@@ -588,21 +588,9 @@ fn meta(agent: &Agent) -> Value {
     })
 }
 
-/// 一条条说的（publish、record）拿读的，给整份的拿写的：抄好了还没发出去，正好有一个做完，后到的那份就把「做完了」盖掉
-static STEADY: RwLock<()> = RwLock::new(());
-
-/// 要给整份了：拿着的时候它们不变，发出去了再放。没有在干的不用拿（以前的可能很多，读盘要一会儿）
-pub fn steady(session: Option<&str>) -> Option<RwLockWriteGuard<'static, ()>> {
-    let live = |agent: &Arc<Agent>| {
-        session.is_none_or(|session| agent.session == session) && matches!(*agent.state.lock().unwrap(), State::Waiting | State::Running)
-    };
-    let live = AGENTS.lock().unwrap().values().any(live);
-    live.then(|| STEADY.write().unwrap())
-}
-
 /// 状态变了：存运行记录（界面重新打开时读）、推 agent 事件。先存：说了做完的，这就没了也查得到
 fn publish(agent: &Agent) {
-    let _steady = STEADY.read().unwrap();
+    let _steady = mind::telling();
     let _one = agent.telling.lock().unwrap();
     let turn = agent.turn.lock().unwrap().clone();
     let data = meta(agent);
@@ -612,7 +600,7 @@ fn publish(agent: &Agent) {
     let dir = home::project_dir().join("agents").join(&agent.session);
     let _ = std::fs::create_dir_all(&dir);
     let _ = home::write_json(&dir.join(format!("{}.json", agent.id)), &stored);
-    mind::emit(&agent.session, &turn, "agent", data);
+    mind::tell(&agent.session, &turn, "agent", data);
 }
 
 /// 它干活时的一步：记进运行记录、推 agent.event；开始 / 用完一个工具时状态也推一下
@@ -622,7 +610,7 @@ fn record(agent: &Agent, event: &Event) {
         *usage = mind::whole_turn(&usage, last);
         return;
     }
-    let steady = STEADY.read().unwrap();
+    let steady = mind::telling();
     let now = mind::now_ms();
     let lasted = |piece: &Value| json!(now - piece["at"].as_i64().unwrap_or(now));
     let (kind, data) = {
@@ -679,7 +667,7 @@ fn record(agent: &Agent, event: &Event) {
         }
     };
     let turn = agent.turn.lock().unwrap().clone();
-    mind::emit(&agent.session, &turn, "agent.event", json!({ "agent": agent.id, "type": kind, "data": data }));
+    mind::tell(&agent.session, &turn, "agent.event", json!({ "agent": agent.id, "type": kind, "data": data }));
     drop(steady);
     match event {
         Event::Tool { name, .. } => {
@@ -700,10 +688,16 @@ fn record(agent: &Agent, event: &Event) {
 }
 
 /// agents.list：在跑的（和这个进程里跑过的）子 Agent，带运行记录。session：只要这段会话的，以前的进程跑过的（存着的运行记录）也算上
-/// 做完的只给最近 last 个（没做完的都给）：用得久的会话派过很多，不全读一遍
-pub fn list(session: Option<&str>, last: usize) -> Vec<Value> {
-    let mut agents: Vec<Arc<Agent>> =
-        AGENTS.lock().unwrap().values().filter(|agent| session.is_none_or(|session| agent.session == session)).cloned().collect();
+/// 做完的只给最近 last 个（没做完的都给）：用得久的会话派过很多，不全读一遍。
+/// 存着的读好了才拿 steady（读盘要一会儿），held 发出去了再放
+pub fn list(session: Option<&str>, last: usize, held: &mut Option<mind::Steady>) -> Vec<Value> {
+    let known = || -> Vec<Arc<Agent>> {
+        let all = AGENTS.lock().unwrap();
+        all.values().filter(|agent| session.is_none_or(|session| agent.session == session)).cloned().collect()
+    };
+    let mut all = session.map(|session| stored(session, &known(), last)).unwrap_or_default();
+    *held = Some(mind::steady());
+    let mut agents = known();
     agents.sort_by(|a, b| a.started.lock().unwrap().cmp(&b.started.lock().unwrap()));
     let mut room = last;
     let mut here: Vec<Value> = agents
@@ -722,7 +716,9 @@ pub fn list(session: Option<&str>, last: usize) -> Vec<Value> {
         })
         .collect();
     here.reverse();
-    let mut all = session.map(|session| stored(session, &agents, room)).unwrap_or_default();
+    // 读盘的这一会儿派出去的
+    all.retain(|old| !agents.iter().any(|agent| old["id"] == agent.id.as_str()));
+    all.drain(..all.len().saturating_sub(room));
     all.extend(here);
     all
 }

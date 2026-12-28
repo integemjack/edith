@@ -3356,6 +3356,73 @@ fn the_whole_list_never_lags_behind_what_was_told() {
     assert!(truth.values().all(|one| *one == ("\"done\"".into(), 3)), "{truth:?}");
 }
 
+/// 会话列表也是：抄好了还没发出去，正好一轮做完、派出去的都了结了，后到的那份不能把已经说过的盖掉
+#[test]
+fn the_list_of_sessions_never_lags_behind_what_was_told() {
+    let (work, home) = scratch("steady-sessions");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    // 段数多，抄一份要一会儿
+    let ids: Vec<String> =
+        (0..200).map(|_| desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string()).collect();
+    let id = ids[0].clone();
+    let slow: Vec<Value> = (0..4).map(|n| json!({ "task": "子任务：慢慢做完", "name": format!("第{n}个") })).collect();
+    // 派出去的停掉：不会再开一轮，只说一声到此为止
+    let rounds: Vec<String> = (0..40).map(|n| if n % 10 == 9 { format!("按活派活 {}", json!(slow)) } else { "只聊天".into() }).collect();
+    let mut n = 1_000_000;
+    let (mut ended, mut late, mut lists) = (std::collections::HashSet::new(), Vec::new(), 0);
+    desk.write(request(n, "sessions.list", json!({})));
+    for text in &rounds {
+        desk.next += 1;
+        desk.write(request(desk.next, "sense", json!({ "session": id, "text": text, "kind": "user", "mode": "auto" })));
+        // 这一轮说过开始了、说过到此为止了；列表里没有它
+        let (mut begun, mut over, mut missing, since) = (false, false, false, Instant::now());
+        // 说完了的再看一份：还没发出去的那份在后面
+        let mut last = n;
+        while !over || n < last + 2 {
+            assert!(since.elapsed() < SLOW, "没做完：{text}");
+            let Ok(message) = desk.messages.recv_timeout(Duration::from_secs(30)) else { continue };
+            if message["id"] == n {
+                lists += 1;
+                let row = message["result"].as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap().clone();
+                let turn = row["turn"]["id"].as_str().unwrap_or("").to_string();
+                if ended.contains(&turn) {
+                    late.push(format!("{turn} 说过做完了，还写着在干"));
+                }
+                if over && (row["more"] == true || row["team"].is_number()) {
+                    late.push(format!("说过到此为止了，还写着 {} 个在外面", row["team"]));
+                }
+                missing = turn.is_empty();
+                n += 1;
+                desk.write(request(n, "sessions.list", json!({})));
+                continue;
+            }
+            let (params, data) = (&message["params"], &message["params"]["data"]);
+            let turn = params["turn"].as_str().unwrap_or("").to_string();
+            match params["type"].as_str() {
+                Some("turn.started") => (begun, missing) = (true, false),
+                // 说过开始了，列表里没有，后面它又还在写
+                Some("text" | "tool" | "result") if begun && missing => late.push(format!("{turn} 在干，写着没有")),
+                Some("done") => {
+                    ended.insert(turn);
+                    over = data["more"] != true;
+                    if !over {
+                        desk.next += 1;
+                        desk.write(request(desk.next, "sessions.stop", json!({ "id": id })));
+                    }
+                }
+                Some("rest") => over = true,
+                _ => {}
+            }
+            if !over {
+                last = n;
+            }
+        }
+    }
+    assert!(lists > 80, "只要到 {lists} 份");
+    assert!(late.is_empty(), "{lists} 份里有 {} 份旧的：{:?}", late.len(), &late[..late.len().min(5)]);
+}
+
 /// 三层都接得回来；往下派的打回了、正在改的也是；上面那个停了，下面的跟着停、不再问
 #[test]
 fn every_level_below_outlives_the_brain() {

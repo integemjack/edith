@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use friday_core::prompts;
 use serde_json::{Value, json};
@@ -486,7 +486,28 @@ fn forget(session: &str) {
     live.iter().for_each(|live| again::expect(session, &live.waiting, false));
 }
 
+/// 一件件说的拿读的，给整份的（sessions.list、agents.list）拿写的：抄好了还没发出去，正好有一个做完，后到的那份就把「做完了」盖掉
+static STEADY: RwLock<()> = RwLock::new(());
+pub type Steady = RwLockWriteGuard<'static, ()>;
+
+/// 要给整份了：拿着的时候没人说话，抄完、发出去了再放。读盘的先读好再拿；拿着的时候自己不能说话（emit）
+pub fn steady() -> Steady {
+    STEADY.write().unwrap()
+}
+
+/// 改和说要连着的（tell）：拿着它改、说
+pub fn telling() -> RwLockReadGuard<'static, ()> {
+    STEADY.read().unwrap()
+}
+
+/// 说一件事。那件事先改好了再来说：整份的可以早一点知道，不能比说过的还旧
 pub fn emit(session: &str, turn: &str, kind: &'static str, data: Value) {
+    let _steady = telling();
+    tell(session, turn, kind, data);
+}
+
+/// 同 emit，已经拿着 telling 的（再拿一次，有人在等着给整份时会锁死）
+pub fn tell(session: &str, turn: &str, kind: &'static str, data: Value) {
     let n = remember(session, turn, kind, &data);
     let envelope = Envelope { session: session.to_string(), turn: turn.to_string(), kind, data, n };
     // 先把收听者拿出来再调，调的时候不拿着锁（收听者里登记 / 退订也不会死锁）

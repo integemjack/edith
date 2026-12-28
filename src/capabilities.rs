@@ -773,13 +773,15 @@ fn read_loop(reader: Box<dyn Read + Send>, current: Arc<Mutex<Weak<Capability>>>
             Message::Request { id, method, params } => {
                 let (id, method, params) = (id.clone(), method.to_string(), params.clone());
                 std::thread::spawn(move || {
-                    let _steady = (method == "agents.list").then(|| crate::team::steady(params["session"].as_str()));
-                    let handled = home::guarded(|| capability.handle(&method, &params));
+                    // 给整份的：抄的时候起，发出去了才放
+                    let mut held = None;
+                    let handled = home::guarded(|| capability.handle(&method, &params, &mut held));
                     let reply = match handled.unwrap_or_else(|message| Err((protocol::INTERNAL_ERROR, message))) {
                         Ok(result) => protocol::result(&id, result),
                         Err((code, message)) => protocol::error(&id, code, &message),
                     };
                     capability.send(&reply);
+                    drop(held);
                 });
             }
             Message::Notification { method, params } => capability.handle_notification(method, params),
@@ -995,13 +997,13 @@ impl Capability {
         kids
     }
 
-    fn handle(&self, method: &str, params: &Value) -> Result<Value, Failure> {
-        let reply = self.perform(method, params)?;
+    fn handle(&self, method: &str, params: &Value, held: &mut Option<mind::Steady>) -> Result<Value, Failure> {
+        let reply = self.perform(method, params, held)?;
         self.tell(method, params, &reply);
         Ok(reply)
     }
 
-    fn perform(&self, method: &str, params: &Value) -> Result<Value, Failure> {
+    fn perform(&self, method: &str, params: &Value, held: &mut Option<mind::Steady>) -> Result<Value, Failure> {
         if !self.ready && method != "ping" {
             return Err((protocol::NOT_INITIALIZED, "还没握手：等 EDITH 的 initialize、回了话再发".into()));
         }
@@ -1177,7 +1179,9 @@ impl Capability {
                 let pinned: HashSet<String> = crate::desk::pinned().into_iter().collect();
                 // 锁到回话为止：两条同时来也不会对着旧的比
                 let mut listed = self.listed.lock().unwrap();
-                let all = sessions::rows()
+                let rows = sessions::rows();
+                *held = Some(mind::steady());
+                let all = rows
                     .into_iter()
                     .filter(|session| (self.full() && session.owner != sessions::ARCHIVED) || session.owner == self.name)
                     .map(|session| Listed { live: live(&session.id), pinned: pinned.contains(&session.id.to_lowercase()), session });
@@ -1399,7 +1403,7 @@ impl Capability {
                     return Err((protocol::NOT_PERMITTED, "没有权限：只能看自己名下会话的子 Agent".into()));
                 }
                 let last = params.get("last").and_then(Value::as_u64).map_or(usize::MAX, |last| last as usize);
-                let agents = crate::team::list(session, last);
+                let agents = crate::team::list(session, last, held);
                 Ok(Value::Array(agents.into_iter().filter(|agent| self.owns(agent["session"].as_str().unwrap_or(""))).collect()))
             }
             "agents.stop" | "agents.send" | "agents.dequeue" => {
