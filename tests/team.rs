@@ -80,8 +80,9 @@ fn delegated_work_comes_back_for_review() {
     let ban =
         r#"{"items": [{"id": "m1", "kind": "preference", "text": "不许碰生产库", "project": "", "source": "said", "state": "active"}]}"#;
     std::fs::write(home.join("memory.json"), ban).unwrap();
-    // 主智能体派到后台、这一轮先结束；子智能体做完交回，主智能体再干一轮验收（命令行等它们都交回再退出）
-    let output = edith(&home, model.port, &work, &["派活测试"]);
+    // 主智能体派到后台、这一轮先结束；子智能体做完交回，主智能体再干一轮验收（命令行等它们都交回再退出）。
+    // 子智能体做慢一点：机器忙时它赶在这一轮结束前交回，就并进这一轮了
+    let output = edith(&home, model.port, &work, &["派活测试，慢一点"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("已在后台派出子 Agent「小助手」"), "{}", text(&output));
