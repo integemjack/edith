@@ -2,8 +2,8 @@
 //! 歇着的、不支持工具的、没有密钥的、设置里不让自动换的不算；包月的先、按量的后。换不了、设置成等的就等它恢复（brain::out_of_quota）。
 //! 原来那个恢复了，下一轮自己用回它。
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -106,51 +106,46 @@ fn name<'a>(model: &'a Model, other: &Model) -> &'a str {
 
 // MARK: - 在等的
 
-/// 会话 → 在等额度的有几个（主智能体、子智能体）、用户叫了几次「现在再试」
-static WAITING: Mutex<Option<HashMap<String, (usize, u64)>>> = Mutex::new(None);
+/// 在等额度、等网的：主智能体、子智能体各一条
+static WAITING: Mutex<Vec<Arc<One>>> = Mutex::new(Vec::new());
 
-/// 在等额度（丢掉就是不等了）
-pub struct Waiting {
+struct One {
     session: String,
     /// 等着的是哪个子智能体
     agent: Option<String>,
-    nudges: u64,
+    /// 用户叫它现在再试
+    nudged: AtomicBool,
 }
 
+/// 在等额度（丢掉就是不等了）
+pub struct Waiting(Arc<One>);
+
 pub fn wait(session: &str, agent: Option<&str>) -> Waiting {
-    let mut all = WAITING.lock().unwrap();
-    let entry = all.get_or_insert_default().entry(session.to_string()).or_default();
-    entry.0 += 1;
-    Waiting { session: session.to_string(), agent: agent.map(str::to_string), nudges: entry.1 }
+    let one = Arc::new(One { session: session.to_string(), agent: agent.map(str::to_string), nudged: AtomicBool::new(false) });
+    WAITING.lock().unwrap().push(one.clone());
+    Waiting(one)
 }
 
 impl Waiting {
     /// 用户叫现在再试
     pub fn nudged(&self) -> bool {
-        WAITING.lock().unwrap().as_ref().and_then(|all| all.get(&self.session)).is_some_and(|entry| entry.1 != self.nudges)
+        self.0.nudged.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        {
-            let mut all = WAITING.lock().unwrap();
-            let all = all.get_or_insert_default();
-            if let Some(entry) = all.get_mut(&self.session) {
-                entry.0 -= 1;
-                if entry.0 == 0 {
-                    all.remove(&self.session);
-                }
-            }
-        }
+        WAITING.lock().unwrap().retain(|one| !Arc::ptr_eq(one, &self.0));
         // 界面上不再写着在等
-        if let Some(agent) = &self.agent {
+        if let Some(agent) = &self.0.agent {
             crate::team::queued(agent, false);
         }
     }
 }
 
-/// `sessions.retry`：这段会话里在等额度的马上再试；没有在等的回 false
-pub fn nudge(session: &str) -> bool {
-    WAITING.lock().unwrap().as_mut().and_then(|all| all.get_mut(session)).map(|entry| entry.1 += 1).is_some()
+/// `sessions.retry`：这段会话里在等额度的马上再试，给了 agent 的只叫那一个；没有在等的回 false
+pub fn nudge(session: &str, agent: Option<&str>) -> bool {
+    let all = WAITING.lock().unwrap();
+    let ours = all.iter().filter(|one| one.session == session && (agent.is_none() || one.agent.as_deref() == agent));
+    ours.map(|one| one.nudged.store(true, Ordering::Relaxed)).count() > 0
 }

@@ -3573,6 +3573,58 @@ fn a_helper_that_waits_for_quota_outlives_the_brain() {
     );
 }
 
+/// 几个都在等额度：点名叫一个再试，只有它去试，别的不动；额度真回来了，叫了一个，别的自己也接着做
+#[test]
+fn one_waiting_helper_is_told_to_try_again() {
+    let (work, home) = scratch("retry-one");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let engine = |id: &str, name: &str| json!({ "id": id, "title": id, "baseURL": format!("http://127.0.0.1:{}/v1", model.port), "model": name, "apiKeySecret": "none" });
+    // 派出去的用另一家：不然这一家用完了，主智能体也收不了结果
+    let mut poor = engine("poor", "used-up");
+    poor["baseURL"] = json!(format!("http://localhost:{}/v1", model.port));
+    let config =
+        json!({ "defaultEngine": "main", "engines": [engine("main", "fake"), poor], "subAgentEngineID": "poor", "quotaFallback": "wait" });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    let mut desk = Desk::attach_with(&home, model.port, &work, |command| {
+        command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL");
+    });
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let tasks = json!([{ "task": "只聊天甲", "name": "甲" }, { "task": "只聊天乙", "name": "乙" }]);
+    desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {tasks}"), "kind": "user" })).unwrap();
+    // 各去问了几回
+    let tried = || {
+        let all = requests(&home);
+        // 任务后面附着用户的原话，两个的名字都在里面：自己的那个多一遍
+        let said = |one: &Value, task: &str| one["messages"].to_string().matches(task).count();
+        let of = |mine: &str, other: &str| all.iter().filter(|one| one["model"] == "used-up" && said(one, mine) > said(one, other)).count();
+        (of("只聊天甲", "只聊天乙"), of("只聊天乙", "只聊天甲"))
+    };
+    let resting = |desk: &mut Desk, name: &str| desk.agent(&id, name)["activity"]["kind"] == "quota";
+    desk.next("派完", done_in(&id));
+    assert!(wait_until(30, || resting(&mut desk, "甲") && resting(&mut desk, "乙")), "{:?}", desk.agents(&id));
+    let (one, other) = (desk.agent(&id, "甲")["id"].clone(), desk.agent(&id, "乙"));
+    let before = tried();
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id, "agent": one })).unwrap()["retrying"], true);
+    assert!(wait_until(30, || tried().0 == before.0 + 1 && resting(&mut desk, "甲")), "{:?}", tried());
+    // 乙没去问，等到几点也没变
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((tried(), desk.agent(&id, "乙")["activity"].clone()), ((before.0 + 1, before.1), other["activity"].clone()));
+    for wrong in [json!({ "id": id, "agent": "没有的" }), json!({ "id": "没有的", "agent": one })] {
+        assert_eq!(desk.ask("sessions.retry", wrong).unwrap()["retrying"], false);
+    }
+    // 一起叫的：两个都去
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    assert!(wait_until(30, || tried() == (before.0 + 2, before.1 + 1)), "{:?}", tried());
+    assert!(wait_until(30, || resting(&mut desk, "甲") && resting(&mut desk, "乙")), "{:?}", desk.agents(&id));
+    // 充了值，只叫了甲
+    std::fs::write(format!("{}.charged", log.display()), "").unwrap();
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id, "agent": one })).unwrap()["retrying"], true);
+    desk.all_back(&id);
+    assert_eq!((desk.agent(&id, "甲")["state"].clone(), desk.agent(&id, "乙")["state"].clone()), (json!("done"), json!("done")));
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id, "agent": one })).unwrap()["retrying"], false, "做完了");
+}
+
 /// 做到一半断了的不自己接；排着的话马上轮到，告诉模型先把断了的做完。隔了一天的只记下
 #[test]
 fn waiting_words_outlive_the_brain() {
