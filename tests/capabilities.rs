@@ -2840,7 +2840,7 @@ struct Net {
     home: std::path::PathBuf,
     work: std::path::PathBuf,
     /// 不在「网」上的另一个模型
-    spare: common::FakeModel,
+    _spare: common::FakeModel,
 }
 
 impl Net {
@@ -2857,7 +2857,7 @@ impl Net {
         std::fs::write(home.join("config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
         let mut desk = Net::open(home, model.port, work, model.port);
         let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
-        Net { model, desk, id, log, home: home.into(), work: work.into(), spare }
+        Net { model, desk, id, log, home: home.into(), work: work.into(), _spare: spare }
     }
 
     fn open(home: &Path, model: u16, work: &Path, web: u16) -> Desk {
@@ -2931,7 +2931,8 @@ impl Net {
     fn results(&mut self) -> Vec<String> {
         let id = self.id.clone();
         let history = self.desk.history(&id);
-        let last = history.iter().rposition(|one| one["role"] == "user").unwrap();
+        let said = |one: &Value| one["role"] == "user" && !one["content"].as_str().is_some_and(|text| text.starts_with("（系统提示）"));
+        let last = history.iter().rposition(said).unwrap();
         history[last..].iter().filter(|one| one["role"] == "tool").map(|one| one["content"].as_str().unwrap().to_string()).collect()
     }
 
@@ -2939,6 +2940,71 @@ impl Net {
         let path = format!("{}.posted", self.log.display());
         std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_string).collect()
     }
+}
+
+/// 命令断网没做成（推送、装依赖）：网通了模型才读到，补一句断过网，它再做一次。又断了、大脑没了再起来，也只补一句；派出去的也是
+#[test]
+fn a_command_that_met_no_network_is_tried_again() {
+    let (work, home) = scratch("command-away");
+    let mut net = Net::new(&work, &home);
+    let push = if cfg!(windows) {
+        "if (Test-Path online) { '推上去了' } else { '没连上'; exit 128 }"
+    } else {
+        "if [ -e online ]; then echo 推上去了; else echo 没连上; exit 128; fi"
+    };
+    let push = json!([{ "name": "run_shell", "arguments": { "command": push } }]);
+    let online = work.join("online");
+    // 用成过一次才算数
+    let id = net.id.clone();
+    net.desk.ask("sense", json!({ "session": id, "text": "只聊天", "kind": "user" })).unwrap();
+    net.desk.next("聊完", done_in(&id));
+    let redone = |net: &mut Net| {
+        let history = net.desk.history(&net.id.clone());
+        let last = history.iter().rposition(|one| one["content"].as_str().is_some_and(|text| text.contains("一起做"))).unwrap();
+        let note = |one: &&Value| one["role"] == "user" && one["content"].as_str().unwrap().starts_with("（系统提示）");
+        let tools: Vec<&str> =
+            history[last..].iter().filter(|one| one["role"] == "tool").map(|one| one["content"].as_str().unwrap()).collect();
+        assert!(tools.len() == 3 && tools[1].contains("没连上") && tools[2].contains("推上去了"), "没再做一次：{tools:?}");
+        assert_eq!(history[last..].iter().filter(note).count(), 1, "补的不是一句：{history:?}");
+    };
+    net.cut_under(push.clone());
+    net.offline();
+    // 叫它现在再试，还是没有
+    net.desk.ask("sessions.retry", json!({ "id": id })).unwrap();
+    net.offline();
+    std::fs::write(&online, "").unwrap();
+    net.model.back(&net.log);
+    net.desk.next("做完", done_in(&id));
+    redone(&mut net);
+    // 等着的时候大脑没了，起来时网已经通了
+    std::fs::remove_file(&online).unwrap();
+    net.cut_under(push.clone());
+    net.offline();
+    until_paused(&home, &id);
+    kill_brains(&home);
+    std::fs::write(&online, "").unwrap();
+    net.model.back(&net.log);
+    net.desk = net.attach(net.model.port);
+    net.desk.rest(&id);
+    redone(&mut net);
+    // 派出去的
+    std::fs::remove_file(&online).unwrap();
+    let top = net.desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let steps = json!([net.gate(), push[0]]);
+    let tasks = json!([{ "task": format!("子任务：一起做 {steps}"), "name": "推的" }]);
+    net.desk.ask("sense", json!({ "session": top, "text": format!("按活派活 {tasks}"), "kind": "user", "mode": "full" })).unwrap();
+    net.desk.next("派完", done_in(&top));
+    net.desk.next("它动手了", |message| message["params"]["type"] == "agent.event" && message["params"]["data"]["type"] == "tool");
+    net.model.cut();
+    std::fs::write(work.join("go"), "").unwrap();
+    net.desk
+        .next("说它没网", |message| message["params"]["type"] == "agent" && message["params"]["data"]["activity"]["of"] == "network");
+    std::fs::write(&online, "").unwrap();
+    net.model.back(&net.log);
+    net.desk.all_back(&top);
+    let agent = net.desk.agent(&top, "推的");
+    let ran: Vec<&str> = agent["transcript"].as_array().unwrap().iter().filter_map(|piece| piece["result"].as_str()).collect();
+    assert!(ran.len() == 3 && ran[1].contains("没连上") && ran[2].contains("推上去了"), "{ran:?}");
 }
 
 /// 服务一直说自己忙：等它缓过来接着做，大脑没了也接得着；别的都答、就这一段老是不行的，不一直等；没答过的模型照旧算没做成

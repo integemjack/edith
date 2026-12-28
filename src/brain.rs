@@ -1302,6 +1302,16 @@ fn offline(model: &Model, stop: &dyn Fn() -> bool) -> bool {
     known && !http::reachable(&model.base_url, stop) && alone() && !stop()
 }
 
+/// 断网前刚做完的几步里有自己会上网的（命令、能力和 MCP 的工具；搜网页、看网页没网时自己等过了）：给模型补的一句。
+/// 它读得到就是网通了，可结果里写的还是那时候的「连不上」，光看这个多半就去跟用户说做不了
+fn offline_note(messages: &[Value]) -> Option<Value> {
+    let note = json!({ "role": "user", "content": prompts::text("edith.back-online", &args(&[]), None) });
+    let since = messages.iter().rposition(|message| message["role"] == "assistant")?;
+    let outside = |name: &str| name == "run_shell" || name.contains("__");
+    let went = messages[since..].iter().any(|one| one["role"] == "tool" && one["name"].as_str().is_some_and(outside));
+    (went && !messages[since..].contains(&note)).then_some(note)
+}
+
 /// 等服务什么
 enum Lack<'a> {
     /// 连不上了（没网、它那边停了）：问哪里
@@ -1747,6 +1757,11 @@ pub fn carry_on(
                     }
                 }
                 Request::Away { base, message } => {
+                    // 等之前就补上：等着的时候大脑没了，接着做的也读得到
+                    if let Some(note) = offline_note(brain.appended()).filter(|_| include_tools) {
+                        brain.append(vec![note]);
+                        keep(&brain);
+                    }
                     let other = out_of_service(&model, context, Lack::Line(&base), &message, cancel, on);
                     change(&mut brain, &mut settings, &mut model, other, context);
                     attempt = 1;
@@ -1828,8 +1843,24 @@ pub fn carry_on(
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_PREFIX, Prefs, inline_images};
-    use serde_json::json;
+    use super::{IMAGE_PREFIX, Prefs, inline_images, offline_note};
+    use serde_json::{Value, json};
+
+    /// 断过网：刚做完的几步里有会上网的才补一句，补过了不再补；早先的那几步模型已经看过了，不算
+    #[test]
+    fn says_the_line_was_down_only_after_what_goes_out() {
+        let call = || json!({ "role": "assistant", "content": "", "tool_calls": [] });
+        let tool = |name: &str| json!({ "role": "tool", "tool_call_id": "a", "name": name, "content": "没连上" });
+        let user = |text: &str| json!({ "role": "user", "content": text });
+        let said = |messages: &[Value]| offline_note(messages).is_some();
+        assert!(said(&[user("推"), call(), tool("read_file"), tool("run_shell")]));
+        assert!(said(&[call(), tool("friday__run_in_terminal"), user("补一句")]));
+        assert!(!said(&[user("推")]) && !said(&[call(), tool("read_file"), tool("web_search")]));
+        assert!(!said(&[call(), tool("run_shell"), call(), tool("read_file")]));
+        let noted = [call(), tool("run_shell")];
+        let note = offline_note(&noted).unwrap();
+        assert!(!said(&[&noted[..], &[note]].concat()));
+    }
 
     /// 坏图、没了的图换成一句话：不然整个请求被打回来，这段会话之后每句都失败
     #[test]

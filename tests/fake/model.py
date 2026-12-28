@@ -162,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
         tools = [m for m in messages if m["role"] == "tool"]
         # 跟在工具结果后面补图的那条（「［工具图片］…」）不算用户的话
         def said(m):
-            return m["role"] == "user" and not m["content"].startswith("［工具图片］")
+            return m["role"] == "user" and not m["content"].startswith(("［工具图片］", "（系统提示）上面这几步"))
         last_user = [m for m in messages if said(m)][-1]["content"]
         # 断在半路、自己接着做的那一轮：旁边放了 .again 的，当成交来的是里面写的
         if "接着做完上一轮" in last_user and os.path.exists(LOG + ".again"):
@@ -243,6 +243,10 @@ class Handler(BaseHTTPRequestHandler):
             return chunk({"role": "assistant", "content": text, "tool_calls": [
                 {"index": i, "id": f"both_{i}", "type": "function", "function": {"name": one["name"], "arguments": json.dumps(one["arguments"], ensure_ascii=False)}}
                 for i, one in enumerate(todo)]}, "tool_calls")
+        # 断过网、网通了追来一句：写着「没连上」的那步照原样再做一次
+        if (messages[-1].get("content") or "").startswith("（系统提示）上面这几步") and tools_since and "没连上" in tools_since[-1]["content"]:
+            made = [one for m in messages for one in m.get("tool_calls") or [] if one["id"] == tools_since[-1]["tool_call_id"]][-1]
+            return self.stream([call(made["function"]["name"], json.loads(made["function"]["arguments"]))])
         if "你是 EDITH 派出的临时子 Agent" in system:
             # 子智能体：打回的改好；工作流的第二步把前一步的结果带上；别的照格式交回
             if "子任务：再往下派" in last_user and not tools_since:
