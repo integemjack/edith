@@ -15,6 +15,16 @@ const IDLE: i32 = 30;
 const EVERY: i32 = 10;
 const TIMES: i32 = 3;
 
+thread_local! {
+    /// 这个线程上最近一次去连，根本没连上
+    static UNMET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 最近一次去连是不是根本没连上（问过就清掉）
+pub fn unmet() -> bool {
+    UNMET.take()
+}
+
 /// 同 ureq 自己的那一串，只换了连 TCP 的
 pub fn connector() -> impl Connector {
     ().chain(ConnectProxyConnector::default()).chain(Tcp).chain(RustlsConnector::default())
@@ -40,6 +50,7 @@ impl<In: Transport> Connector<In> for Tcp {
             left = left.map(|left| left.saturating_sub(begun.elapsed()));
             match tried {
                 Ok(stream) => {
+                    UNMET.set(false);
                     stream.set_nodelay(details.config.no_delay())?;
                     keep_alive(&stream);
                     let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
@@ -49,6 +60,7 @@ impl<In: Transport> Connector<In> for Tcp {
                 Err(error) => last = Error::Io(error),
             }
         }
+        UNMET.set(true);
         Err(last)
     }
 }

@@ -16,6 +16,7 @@ use friday_core::tool_files;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::http;
 use crate::tools::Outcome;
 
 /// 结果页按浏览器来的请求给：带 EDITH 字样的 UA 常被当成爬虫给空页或验证码
@@ -149,6 +150,8 @@ struct EngineResult {
     engine: &'static str,
     hits: Vec<Hit>,
     failure: Option<String>,
+    /// 连不上：它什么也没答
+    away: bool,
 }
 
 fn has_han(text: &str) -> bool {
@@ -344,7 +347,7 @@ fn parse_baidu(html: &str) -> Vec<Hit> {
 }
 
 fn fetch_engine(engine: &'static str, query: &str, range: &str, language: &str) -> EngineResult {
-    let failed = |failure: String| EngineResult { engine, hits: Vec::new(), failure: Some(failure) };
+    let failed = |failure: String| EngineResult { engine, hits: Vec::new(), failure: Some(failure), away: false };
     let url = request_url(engine, query, range, language);
     let accept_language = if language.starts_with("en") { "en-US,en;q=0.9" } else { "zh-CN,zh;q=0.9,en;q=0.8" };
     let request = || AGENT.get(&url).header("Accept", "text/html,application/xhtml+xml").header("Accept-Language", accept_language).call();
@@ -355,7 +358,7 @@ fn fetch_engine(engine: &'static str, query: &str, range: &str, language: &str) 
     });
     let mut response = match retried {
         Ok(response) => response,
-        Err(error) => return failed(error.to_string()),
+        Err(error) => return EngineResult { away: true, ..failed(http::cut_off(&error.to_string())) },
     };
     // DuckDuckGo 限流时回 202 + 验证页；百度跳安全验证
     let status = response.status().as_u16();
@@ -372,7 +375,7 @@ fn fetch_engine(engine: &'static str, query: &str, range: &str, language: &str) 
         _ => parse_baidu(&html),
     };
     let failure = (hits.is_empty() && html.len() > 20000).then(|| "没解析出结果（页面可能改版了）".to_string());
-    EngineResult { engine, hits, failure }
+    EngineResult { engine, hits, failure, away: false }
 }
 
 fn dedupe_key(url: &str) -> String {
@@ -458,7 +461,12 @@ fn searxng(base: &str, query: &str, range: &str, language: &str) -> EngineResult
     if !language.is_empty() {
         url.push_str(&format!("&language={language}"));
     }
-    let outcome = AGENT.get(&url).call().map_err(|error| error.to_string()).and_then(|mut response| {
+    let mut away = false;
+    let asked = AGENT.get(&url).call().map_err(|error| {
+        away = true;
+        http::cut_off(&error.to_string())
+    });
+    let outcome = asked.and_then(|mut response| {
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
         if status != 200 {
@@ -483,8 +491,9 @@ fn searxng(base: &str, query: &str, range: &str, language: &str) -> EngineResult
                 })
                 .collect(),
             failure: None,
+            away,
         },
-        Err(failure) => EngineResult { engine: "SearXNG", hits: Vec::new(), failure: Some(failure) },
+        Err(failure) => EngineResult { engine: "SearXNG", hits: Vec::new(), failure: Some(failure), away },
     }
 }
 
@@ -498,7 +507,7 @@ pub fn search(query: &str, range: &str, language: &str, count: usize) -> Outcome
     let configured =
         crate::home::read_json(&crate::home::dir().join("config.json")).and_then(|config| config["searxng"].as_str().map(str::to_string));
     if let Some(base) = configured.filter(|base| !base.is_empty()) {
-        return format(&[searxng(&base, query, range, language)], query, count);
+        return told(&[searxng(&base, query, range, language)], query, count);
     }
     // 几家一起查
     let handles: Vec<_> = engines(query, language)
@@ -509,7 +518,15 @@ pub fn search(query: &str, range: &str, language: &str, count: usize) -> Outcome
         })
         .collect();
     let results: Vec<EngineResult> = handles.into_iter().filter_map(|handle| handle.join().ok()).collect();
-    format(&results, query, count)
+    told(&results, query, count)
+}
+
+/// 一家都连不上：多半没有网，记下来
+fn told(results: &[EngineResult], query: &str, count: usize) -> Outcome {
+    if results.iter().all(|result| result.away) {
+        crate::tools::note_away("搜不了网页".into());
+    }
+    format(results, query, count)
 }
 
 // MARK: - 看
@@ -681,6 +698,11 @@ pub fn fetch(url: &str, offset: Option<i64>, private_ok: bool) -> Outcome {
     }
     let mut current = url.to_string();
     let mut hops = 0;
+    // 看网页再看一次不要紧：没有网的话等通了再打开
+    let lost = |url: &str, how: &str, error: &str| {
+        crate::tools::note_away(format!("打不开 {}", http::host(url)));
+        Outcome { ok: false, text: format!("{how} {url}：{}", http::cut_off(error)) }
+    };
     let mut response = loop {
         if !private_ok && crate::approval::private_url(&current) {
             return Outcome { ok: false, text: format!("不许访问本机 / 内网地址：{current}") };
@@ -688,7 +710,7 @@ pub fn fetch(url: &str, offset: Option<i64>, private_ok: bool) -> Outcome {
         let mut response =
             match PAGE_AGENT.get(&current).header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8").call() {
                 Ok(response) => response,
-                Err(error) => return Outcome { ok: false, text: format!("打不开 {current}：{error}") },
+                Err(error) => return lost(&current, "打不开", &error.to_string()),
             };
         let location = response.headers().get("location").and_then(|value| value.to_str().ok()).map(str::to_string);
         match location {
@@ -705,7 +727,7 @@ pub fn fetch(url: &str, offset: Option<i64>, private_ok: bool) -> Outcome {
     let content_type = response.headers().get("content-type").and_then(|value| value.to_str().ok()).unwrap_or("").to_lowercase();
     let bytes = match response.body_mut().with_config().limit(10 * 1024 * 1024).read_to_vec() {
         Ok(bytes) => bytes,
-        Err(error) => return Outcome { ok: false, text: format!("没读完 {url}：{error}") },
+        Err(error) => return lost(url, "没读完", &error.to_string()),
     };
     if content_type.contains("pdf") || bytes.starts_with(b"%PDF") {
         return Outcome {

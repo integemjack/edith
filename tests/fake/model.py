@@ -1,5 +1,6 @@
 """假的 OpenAI 兼容流式模型：按历史里已有几条工具结果决定下一步（写文件 → 跑命令核对 → 交付），把收到的请求记到 requests.jsonl。
-GET 是假的网页：/bing、/ddg、/baidu 是三家搜索的结果页（web_search 的测试），/page 是一个 GBK 编码的中文网页（fetch_url）"""
+GET 是假的网页：/bing、/ddg、/baidu 是三家搜索的结果页（web_search 的测试），/page 是一个 GBK 编码的中文网页（fetch_url）；
+/mcp 是一个 MCP 服务（Streamable HTTP）：look 只看，post 发一条（记到 .posted），发「吞掉」的收下以后不答、整个断网"""
 import json
 import os
 import re
@@ -100,8 +101,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def mcp(self, asked):
+        if "id" not in asked:
+            self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers(); return
+        said = asked.get("params", {}).get("arguments", {}).get("text", "")
+        if asked["method"] == "tools/call" and asked["params"]["name"] == "post":
+            with open(LOG + ".posted", "a", encoding="utf-8") as f:
+                f.write(said + "\n")
+            if said == "吞掉":
+                os._exit(0)
+        text = {"type": "object", "properties": {"text": {"type": "string"}}}
+        result = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "net", "version": "1"}},
+            "tools/list": {"tools": [{"name": "look", "description": "看一眼", "annotations": {"readOnlyHint": True}, "inputSchema": text},
+                                     {"name": "post", "description": "发一条", "inputSchema": text}]},
+            "tools/call": {"content": [{"type": "text", "text": "网上答的：" + said}]}}.get(asked["method"], {})
+        payload = json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}, ensure_ascii=False).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
+        self.end_headers(); self.wfile.write(payload)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/mcp":
+            return self.mcp(body)
         # 几个一起来的一个一个写：Windows 上同时往后添会互相盖掉
         with WRITING, open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(body, ensure_ascii=False) + "\n")

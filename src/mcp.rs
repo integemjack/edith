@@ -471,7 +471,8 @@ pub fn ensure(name: &str, cancel: &AtomicBool) -> Result<(), String> {
     if limb.is_some_and(|limb| limb.hash == config_hash(&config) && limb.usable(cancel)) {
         return Ok(());
     }
-    attach(name, config, cancel).map(|_| ())
+    // 连不上的，没有网就等通了再连一次
+    attach(name, config, cancel).map(|_| ()).inspect_err(|_| crate::tools::note_away(format!("连不上 MCP 服务「{name}」")))
 }
 
 /// 退出前：都断开
@@ -530,6 +531,7 @@ pub fn attach(name: &str, config: Value, cancel: &AtomicBool) -> Result<Arc<Limb
     let tools = match unless_stopped(cancel, || mcp_client::close(client_id), || connect(&client, object)) {
         Ok(tools) => tools,
         Err(message) => {
+            let message = message.trim_end_matches(UNSENT).to_string();
             let message = if cancel.load(Ordering::Relaxed) { STOPPED.to_string() } else { with_said(client_id, message) };
             close(client_id);
             return Err(message);
@@ -549,6 +551,8 @@ pub fn attach(name: &str, config: Value, cancel: &AtomicBool) -> Result<Arc<Limb
 }
 
 const STOPPED: &str = "停下了，没有等它";
+/// http_post 交回的话后面带着它：还没发过去就没成
+const UNSENT: &str = "（还没发过去）";
 
 /// 握手、取工具清单
 fn connect(client: &Arc<mcp_client::Client>, object: &Map<String, Value>) -> Result<Vec<Value>, String> {
@@ -672,6 +676,9 @@ pub fn is_read_only(full_name: &str) -> bool {
 /// 调 MCP 服务的工具（名字不是它们的返回 None）：服务还没起就先起
 pub fn call(full_name: &str, arguments: &Map<String, Value>, cancel: &AtomicBool) -> Option<Outcome> {
     let (server, tool) = find(full_name)?;
+    // 没做成像是因为没有网的：只看不改的、还没发过去的才再做一次，别的不知道那边做了没有
+    let harmless = read_only(&tool);
+    let away = || crate::tools::note_away(format!("MCP 服务「{server}」没做成"));
     let tool = tool.get("name").and_then(Value::as_str).unwrap_or("");
     let mut again = true;
     loop {
@@ -691,6 +698,10 @@ pub fn call(full_name: &str, arguments: &Map<String, Value>, cancel: &AtomicBool
         let failure = match result {
             Ok(result) => {
                 let failed = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                // 本机起的那种自己去上网，没上成只会说没做成
+                if failed && harmless {
+                    away();
+                }
                 let text = content_text(&result);
                 let text = friday_core::tool_files::truncate(if text.is_empty() { "（没有内容）" } else { &text });
                 return Some(Outcome { ok: !failed, text });
@@ -709,8 +720,12 @@ pub fn call(full_name: &str, arguments: &Map<String, Value>, cancel: &AtomicBool
             detach(&server);
             continue;
         }
+        let said = failure.message.trim_end_matches(UNSENT);
+        if harmless || said != failure.message {
+            away();
+        }
         return Some(Outcome {
-            ok: false, text: format!("MCP 服务「{server}」出错：{}", with_said(limb.client_id, failure.message))
+            ok: false, text: format!("MCP 服务「{server}」出错：{}", with_said(limb.client_id, said.to_string()))
         });
     }
 }
@@ -788,6 +803,7 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
     // 配置里自己写了令牌的照它的；登录过的带上登录来的
     let own = headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
     let send = |token: Option<&str>| {
+        crate::lively::unmet();
         let mut request = crate::http::agent().post(url);
         for (key, value) in &headers {
             request = request.header(*key, *value);
@@ -808,7 +824,10 @@ fn http_post(client_id: u64, post: u64, data: &Value) {
     }
     let mut response = match sent {
         Ok(response) => response,
-        Err(error) => return finish(Some(&crate::http::cut_off(&error.to_string())), false),
+        Err(error) => {
+            let mark = if crate::http::unsent(&error) { UNSENT } else { "" };
+            return finish(Some(&format!("{}{mark}", crate::http::cut_off(&error.to_string()))), false);
+        }
     };
     let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
     let (content_type, session) = (header("content-type"), header("mcp-session-id"));

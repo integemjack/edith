@@ -2697,6 +2697,250 @@ fn a_lost_network_is_waited_for() {
     assert!(said["quota"].is_null() && said["text"].as_str().unwrap().contains("第 1 次"), "{said}");
 }
 
+/// 工具要上网、偏偏这会儿没网：搜网页、看网页、连 MCP 服务都等通了再做，不算没做成；发过去了、不知道那边做了没有的不再发一遍
+#[test]
+fn a_tool_waits_for_the_network() {
+    let (work, home) = scratch("offline-tool");
+    let mut net = Net::new(&work, &home);
+    let id = net.id.clone();
+    net.run(json!([net.load(&["net", "limb"])]));
+    let port = net.model.port;
+    let page = json!({ "url": format!("http://127.0.0.1:{port}/page") });
+    let steps = [
+        (json!({ "name": "web_search", "arguments": { "query": "rust" } }), "没有网，搜不了网页", "Bing 的结果"),
+        (json!({ "name": "fetch_url", "arguments": page }), "没有网，打不开 127.0.0.1", "正文段落"),
+        (json!({ "name": "net__look", "arguments": { "text": "一" } }), "没有网，MCP 服务「net」没做成", "网上答的：一"),
+        (json!({ "name": "net__post", "arguments": { "text": "二" } }), "没有网，MCP 服务「net」没做成", "网上答的：二"),
+        (
+            json!({ "name": "limb__echo", "arguments": { "text": format!("上网 {port}") } }),
+            "没有网，MCP 服务「limb」没做成",
+            "四肢回声：上网",
+        ),
+        (net.load(&["late"]), "没有网，连不上 MCP 服务「late」", "late__look"),
+    ];
+    for (step, told, got) in steps {
+        net.cut_under(json!([step]));
+        let said = net.offline();
+        assert!(said.starts_with(told) && said.ends_with("——等连上了自己接着做"), "{said}");
+        net.model.back(&net.log);
+        net.desk.rest(&id);
+        let result = net.results().pop().unwrap();
+        assert!(result.contains(got), "{told}：{result}");
+    }
+    assert_eq!(net.posted(), ["二"]);
+    // 收下了、没答就断了：不知道做了没有，照旧交给模型看着办，不再发一遍
+    net.cut_under(json!([{ "name": "net__post", "arguments": { "text": "吞掉" } }]));
+    let said = net.offline();
+    assert!(said.starts_with("连不上 127.0.0.1"), "等的是模型：{said}");
+    net.model.back(&net.log);
+    net.desk.rest(&id);
+    assert!(net.results().pop().unwrap().contains("MCP 服务「net」出错"), "{:?}", net.results());
+    assert_eq!(net.posted(), ["二", "吞掉"]);
+}
+
+/// 等着的时候：叫现在再试、大脑没了、改选还答得了的模型、叫停，都照样管用
+#[test]
+fn a_waiting_tool_can_be_told() {
+    let (work, home) = scratch("offline-tool-told");
+    let mut net = Net::new(&work, &home);
+    let id = net.id.clone();
+    net.run(json!([net.load(&["net"])]));
+    let look = |text: &str| json!([{ "name": "net__look", "arguments": { "text": text } }]);
+    net.cut_under(look("一"));
+    net.offline();
+    assert_eq!(net.desk.ask("sessions.retry", json!({ "id": id })).unwrap()["retrying"], true);
+    net.offline();
+    // 大脑没了：起来接着等，前面做完的不再做，说过的不再说
+    until_paused(&home, &format!("{id}.going"));
+    kill_brains(&home);
+    net.desk = net.attach(net.model.port);
+    let since = Instant::now();
+    while net.desk.ask("sessions.list", json!({})).unwrap()[0]["working"] != true {
+        assert!(since.elapsed() < SLOW, "起来了没接着等");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    net.model.back(&net.log);
+    net.desk.rest(&id);
+    let results = net.results();
+    assert!(results.len() == 2 && results[1].contains("网上答的：一"), "{results:?}");
+    let events = net.desk.events.iter().filter(|event| event["params"]["data"]["quota"].is_object()).count();
+    assert_eq!(events, 0, "说过的又说一遍");
+    // 改选了还答得了的：这一步就算没做成，由它接着说
+    net.cut_under(look("二"));
+    net.offline();
+    net.desk.ask("sessions.prefs", json!({ "id": id, "engine": "spare" })).unwrap();
+    net.desk.next("用另一个做完", done_in(&id));
+    assert!(net.results()[1].contains("MCP 服务「net」出错"), "{:?}", net.results());
+    assert!(std::fs::read_to_string(home.join("spare.jsonl")).unwrap().contains("出错"), "没用它接着说");
+    net.desk.ask("sessions.prefs", json!({ "id": id, "engine": "main" })).unwrap();
+    net.model.back(&net.log);
+    // 叫停
+    net.desk.events.clear();
+    net.cut_under(look("三"));
+    net.offline();
+    net.desk.ask("sessions.stop", json!({ "id": id })).unwrap();
+    assert_eq!(net.desk.next("停了", done_in(&id))["params"]["data"]["stopped"], true);
+    let history = net.desk.history(&id);
+    let told = history.iter().rev().find(|message| message["role"] == "tool").unwrap();
+    assert!(told["content"].as_str().unwrap().starts_with("（用户停下了"), "停下的写成没做成：{told}");
+}
+
+/// 不是没有网（模型还问得到）：地址错了、搜索引擎打不开的，照旧当场说没做成
+#[test]
+fn a_dead_address_is_not_waited_for() {
+    let (work, home) = scratch("dead-address");
+    let mut net = Net::new(&work, &home);
+    kill_brains(&home);
+    net.desk = net.attach(1);
+    let add = json!({ "name": "gone", "what": "http://127.0.0.1:1/mcp" });
+    net.desk.ask("mcp.add", add).unwrap();
+    net.run(json!([
+        net.load(&["limb", "gone"]),
+        { "name": "web_search", "arguments": { "query": "rust" } },
+        { "name": "fetch_url", "arguments": { "url": "http://127.0.0.1:1/" } },
+        { "name": "limb__echo", "arguments": { "text": "上网 1" } },
+    ]));
+    let results = net.results();
+    let wanted = ["MCP 服务「gone」连不上：那边没在跑，或者端口不对", "Bing（那边没在跑", "打不开 http://127.0.0.1:1/：", "fetch failed"];
+    for (result, wanted) in results.iter().zip(wanted) {
+        assert!(result.contains(wanted) && !result.contains("还没发过去"), "少了 {wanted}：{result}");
+    }
+    assert!(!net.desk.events.iter().any(|event| event["params"]["data"]["quota"].is_object()), "{:?}", net.desk.events);
+}
+
+/// 派出去的也一样
+#[test]
+fn a_helpers_tool_waits_for_the_network() {
+    let (work, home) = scratch("offline-tool-helper");
+    let mut net = Net::new(&work, &home);
+    let id = net.id.clone();
+    let steps = json!([net.gate(), { "name": "web_search", "arguments": { "query": "rust" } }]);
+    let tasks = json!([{ "task": format!("子任务：一起做 {steps}"), "name": "搜的" }]);
+    net.desk.ask("sense", json!({ "session": id, "text": format!("按活派活 {tasks}"), "kind": "user" })).unwrap();
+    net.desk.next("派完", done_in(&id));
+    net.desk.next("它动手了", |message| message["params"]["type"] == "agent.event" && message["params"]["data"]["type"] == "tool");
+    net.model.cut();
+    std::fs::write(work.join("go"), "").unwrap();
+    net.desk
+        .next("说它没网", |message| message["params"]["type"] == "agent" && message["params"]["data"]["activity"]["of"] == "network");
+    net.model.back(&net.log);
+    net.desk.all_back(&id);
+    let agent = net.desk.agent(&id, "搜的");
+    let found = agent["transcript"].as_array().unwrap().iter().filter(|piece| piece["name"] == "web_search").collect::<Vec<_>>();
+    assert!(found.len() == 1 && found[0]["result"].as_str().unwrap().contains("Bing 的结果"), "{agent}");
+    assert_eq!(net.desk.talk(&id).last().unwrap(), "验收通过");
+}
+
+/// 模型、搜索引擎、网页、MCP 服务（net）都在一处的「网」：一断都断。limb 是在这台上跑、自己去上网的 MCP 服务
+struct Net {
+    model: common::FakeModel,
+    desk: Desk,
+    id: String,
+    log: std::path::PathBuf,
+    home: std::path::PathBuf,
+    work: std::path::PathBuf,
+    /// 不在「网」上的另一个模型
+    spare: common::FakeModel,
+}
+
+impl Net {
+    fn new(work: &Path, home: &Path) -> Net {
+        let log = home.join("requests.jsonl");
+        let model = fake_model(&log);
+        let at = format!("http://127.0.0.1:{}/mcp", model.port);
+        let limb = json!({ "command": python(), "args": ["-u", fake("limb.py")] });
+        let servers = json!({ "net": { "url": at }, "late": { "url": at }, "limb": limb });
+        std::fs::write(home.join("mcp.json"), json!({ "mcpServers": servers }).to_string()).unwrap();
+        let spare = fake_model(&home.join("spare.jsonl"));
+        let engine = |id: &str, port: u16| json!({ "id": id, "title": id, "model": id, "baseURL": format!("http://127.0.0.1:{port}/v1") });
+        let engines = [engine("main", model.port), engine("spare", spare.port)];
+        std::fs::write(home.join("config.json"), json!({ "defaultEngine": "main", "engines": engines }).to_string()).unwrap();
+        let mut desk = Net::open(home, model.port, work, model.port);
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        Net { model, desk, id, log, home: home.into(), work: work.into(), spare }
+    }
+
+    fn open(home: &Path, model: u16, work: &Path, web: u16) -> Desk {
+        Desk::attach_with(home, model, work, |command| {
+            for (name, page) in [("EDITH_BING_URL", "bing"), ("EDITH_DDG_URL", "ddg"), ("EDITH_BAIDU_URL", "baidu")] {
+                command.env(name, format!("http://127.0.0.1:{web}/{page}"));
+            }
+            command.env_remove("EDITH_MODEL").env_remove("EDITH_BASE_URL");
+        })
+    }
+
+    /// web：搜索引擎在哪个端口上
+    fn attach(&self, web: u16) -> Desk {
+        Net::open(&self.home, self.model.port, &self.work, web)
+    }
+
+    fn load(&self, names: &[&str]) -> Value {
+        json!({ "name": "load_tools", "arguments": { "names": names } })
+    }
+
+    /// 等到有 go 这个文件
+    fn gate(&self) -> Value {
+        let _ = std::fs::remove_file(self.work.join("go"));
+        let wait =
+            if cfg!(windows) { "while (!(Test-Path go)) { Start-Sleep -Milliseconds 100 }" } else { "until [ -e go ]; do sleep 0.1; done" };
+        json!({ "name": "run_shell", "arguments": { "command": wait } })
+    }
+
+    fn say(&mut self, steps: &Value) {
+        let text = format!("一起做 {steps}");
+        self.desk.ask("sense", json!({ "session": self.id, "text": text, "kind": "user", "mode": "full" })).unwrap();
+    }
+
+    fn run(&mut self, steps: Value) {
+        self.say(&steps);
+        let id = self.id.clone();
+        self.next("做完", done_in(&id));
+    }
+
+    /// 先跑着一条命令，这时候断网，再做这几步（要问的都点批准）
+    fn cut_under(&mut self, steps: Value) {
+        self.desk.events.clear();
+        let mut all = vec![self.gate()];
+        all.extend(steps.as_array().unwrap().iter().cloned());
+        self.say(&json!(all));
+        self.desk.next("跑着命令", |message| message["params"]["type"] == "tool");
+        if !steps.to_string().contains("吞掉") {
+            self.model.cut();
+        }
+        std::fs::write(self.work.join("go"), "").unwrap();
+    }
+
+    /// 等到想要的；看本机网页的要问一声，都批准
+    fn next(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let message = self.desk.next(what, |message| wanted(message) || message["method"] == "approve");
+            if message["method"] != "approve" {
+                return message;
+            }
+            self.desk.decide(&message, "approve");
+        }
+    }
+
+    /// 等它说没有网，回它怎么说的
+    fn offline(&mut self) -> String {
+        let told = self.next("说没网", |message| message["params"]["data"]["quota"]["kind"] == "network");
+        told["params"]["data"]["text"].as_str().unwrap().to_string()
+    }
+
+    /// 最后一句以后各步的结果
+    fn results(&mut self) -> Vec<String> {
+        let id = self.id.clone();
+        let history = self.desk.history(&id);
+        let last = history.iter().rposition(|one| one["role"] == "user").unwrap();
+        history[last..].iter().filter(|one| one["role"] == "tool").map(|one| one["content"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn posted(&self) -> Vec<String> {
+        let path = format!("{}.posted", self.log.display());
+        std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+}
+
 /// 服务一直说自己忙：等它缓过来接着做，大脑没了也接得着；别的都答、就这一段老是不行的，不一直等；没答过的模型照旧算没做成
 #[test]
 fn a_busy_service_is_waited_for() {

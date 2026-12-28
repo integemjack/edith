@@ -477,10 +477,20 @@ fn hook_text(key: &str, name: &str, value: &str) -> String {
 }
 
 /// 用一个工具：调用前后有能力管的钩子（PreToolUse / PostToolUse）就跑
-fn execute(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, cancel: &AtomicBool, context: &Context) -> Outcome {
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    call: &str,
+    name: &str,
+    arguments: &Map<String, Value>,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    context: &Context,
+    model: &Model,
+    on: &mut dyn FnMut(Event),
+) -> Outcome {
     // 合并给模型的工具（merge.rs）换回内部的细分工具：之后权限、批准、钩子、执行都按它
     let name = &crate::merge::internal(name, arguments);
-    let mut outcome = run_tool(call, name, arguments, cwd, cancel, context);
+    let mut outcome = run_tool(call, name, arguments, cwd, cancel, context, model, on);
     if outcome.ran && !cancel.load(Ordering::Relaxed) && capabilities::has_hook("PostToolUse") {
         let fields = json!({
             "tool_name": name,
@@ -509,7 +519,17 @@ struct Ran {
 }
 
 /// 用一个工具：自带的、能力的动作；名字写走样的按 Friday 的别名表认回来
-fn run_tool(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, cancel: &AtomicBool, context: &Context) -> Ran {
+#[allow(clippy::too_many_arguments)]
+fn run_tool(
+    call: &str,
+    name: &str,
+    arguments: &Map<String, Value>,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    context: &Context,
+    model: &Model,
+    on: &mut dyn FnMut(Event),
+) -> Ran {
     let refused = |text: String| Ran { outcome: Outcome { ok: false, text }, ran: false, input: None };
     if crate::home::disabled_tools().iter().any(|disabled| disabled == name) {
         return refused(format!("{name} 在设置里关掉了"));
@@ -548,7 +568,19 @@ fn run_tool(call: &str, name: &str, arguments: &Map<String, Value>, cwd: &Path, 
         Ok(private_ok) => private_ok,
         Err(text) => return refused(text),
     };
-    ran.outcome = dispatch(call, name, &canonical, arguments, cwd, cancel, context, private_ok);
+    let mut asks = model.clone();
+    ran.outcome = loop {
+        tools::take_away();
+        let outcome = dispatch(call, name, &canonical, arguments, cwd, cancel, context, private_ok);
+        // 要上网的没做成，这会儿模型也问不到：没有网，等通了再做一次。模型还答得了的（在这台上、在内网）照旧交给它看着办
+        let Some(what) = tools::take_away().filter(|_| offline(&asks, &|| cancel.load(Ordering::Relaxed))) else { break outcome };
+        let base = asks.base_url.clone();
+        let other = out_of_service(&asks, context, Lack::Line(&base), &format!("没有网，{what}"), cancel, on);
+        if cancel.load(Ordering::Relaxed) {
+            break Outcome { ok: false, text: format!("（用户停下了，没等到网络：{what}）") };
+        }
+        asks = other.unwrap_or(asks);
+    };
     ran.outcome.text = crate::secrets::take(&ran.outcome.text, &format!("工具 {name} 的结果")).0;
     ran
 }
@@ -1022,10 +1054,7 @@ fn request(
     };
     // 没连上、断了，手上什么也没有：用成过的服务现在问都问不到，等它；问得到的照旧重试几次。Friday 的能力（自己起的）不等
     let lost = |message: String, on: &mut dyn FnMut(Event)| {
-        let known = !model.base_url.starts_with("power:") && crate::usage::worked(&model.base_url, &model.secret_name);
-        // 顶上来的：原来那家还问得到，就是它自己那边停了，换别的（standin::give_up）
-        let alone = || standin::first(model).is_none_or(|other| !http::reachable(&other.base_url, stop));
-        if known && !http::reachable(&base, stop) && alone() && !stop() {
+        if offline(model, &stop) {
             return Request::Away { base: base.clone(), message };
         }
         again(false, message, chat_request::retry_delay(attempt, None), on)
@@ -1263,6 +1292,14 @@ fn picked(chosen: &mut Option<String>, model: &Model, context: &Context) -> Opti
     *chosen = wanted;
     let other = Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)?;
     crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
+}
+
+/// 用成过的服务现在问都问不到：没有网，或者它那边停了。Friday 的能力（自己起的）不算
+fn offline(model: &Model, stop: &dyn Fn() -> bool) -> bool {
+    let known = !model.base_url.starts_with("power:") && crate::usage::worked(&model.base_url, &model.secret_name);
+    // 顶上来的：原来那家还问得到，就是它自己那边停了，换别的（standin::give_up）
+    let alone = || standin::first(model).is_none_or(|other| !http::reachable(&other.base_url, stop));
+    known && !http::reachable(&model.base_url, stop) && alone() && !stop()
 }
 
 /// 等服务什么
@@ -1575,7 +1612,7 @@ pub fn carry_on(
                 // v2.86 看这段会话较早的原文：存档 + 这一轮还没存的
                 crate::history::run(&arguments, context, brain.appended())
             } else {
-                execute(&id, &name, &arguments, cwd, cancel, context)
+                execute(&id, &name, &arguments, cwd, cancel, context, model, on)
             };
             let lines = crate::tools::take_lines();
             images.extend(crate::tools::take_images());

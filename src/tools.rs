@@ -73,6 +73,19 @@ thread_local! {
     static VISION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// 这一步没做成像是因为没有网，再做一次也不会做成两遍（搜网页、看网页、连 MCP 服务）：做不了的是什么。brain 看是不是真没网，是就等通了再做
+    static AWAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn note_away(what: String) {
+    AWAY.set(Some(what));
+}
+
+pub fn take_away() -> Option<String> {
+    AWAY.take()
+}
+
 /// brain 调这一步的工具前设：模型看不看得到图
 pub fn set_vision(vision: bool) {
     VISION.with(|cell| cell.set(vision));

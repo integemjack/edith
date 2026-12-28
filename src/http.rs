@@ -88,8 +88,12 @@ fn reason(status: u16, said: &str) -> &'static str {
 
 /// 连不上、断了：哪台、怎么回事 + 原话
 pub fn network(url: &str, error: &str) -> String {
-    let host = url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url);
-    format!("连不上 {host}：{}", cut_off(error))
+    format!("连不上 {}：{}", host(url), cut_off(error))
+}
+
+/// 网址里的那台（带着端口）
+pub fn host(url: &str) -> &str {
+    url.split("://").last().and_then(|rest| rest.split('/').next()).unwrap_or(url)
 }
 
 pub fn cut_off(error: &str) -> String {
@@ -104,6 +108,16 @@ pub fn cut_off(error: &str) -> String {
         _ => return error.to_string(),
     };
     format!("{why}（{error}）")
+}
+
+/// 没成，而且一个字都没发过去：再发一次不会做成两遍。发之前先 `lively::unmet()` 清一下
+pub fn unsent(error: &ureq::Error) -> bool {
+    use ureq::{Error, Timeout};
+    let never = matches!(
+        error,
+        Error::HostNotFound | Error::ConnectionFailed | Error::ConnectProxyFailed(_) | Error::Timeout(Timeout::Resolve | Timeout::Connect)
+    );
+    crate::lively::unmet() || never
 }
 
 /// 现在连得上那边吗：不管回的什么，回了就算。stop：不问了（算连不上）
