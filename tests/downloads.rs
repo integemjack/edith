@@ -1,4 +1,5 @@
 //! edith tools：从（本地的假）edith.tools 索引下载工具——核对 SHA-256、解开、装上；能力要用的程序本机没有就自己下
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

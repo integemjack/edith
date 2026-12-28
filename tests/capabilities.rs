@@ -1,4 +1,5 @@
 //! 能力协议端到端（docs/CAPABILITY-PROTOCOL.md）：假模型 + 假能力（tests/fake/cap.py，大脑起它、它连进套接字）
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

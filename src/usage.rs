@@ -32,6 +32,12 @@ fn iso(date: DateTime<Utc>) -> String {
     date.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// 时间只记到秒。同一秒里用完了又成了（反过来也是），后来的要排在后面：不然成了的看着像在用完之前，别的等着的就白等到服务说的那个钟点
+fn no_earlier(now: DateTime<Utc>, than: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    // 差得多的是钟被人拨过，不管
+    than.filter(|than| (0..=5000).contains(&(*than - now).num_milliseconds())).unwrap_or(now)
+}
+
 fn parse(text: Option<&str>) -> Option<DateTime<Utc>> {
     text.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|date| date.with_timezone(&Utc))
 }
@@ -131,7 +137,8 @@ fn note_success_at(
     update(path, &observed_key(base_url, secret_name), |entry| {
         let quota = parse(entry.get("quotaAt").and_then(Value::as_str));
         let ok = parse(entry.get("okAt").and_then(Value::as_str));
-        recovered = quota.is_some_and(|quota| ok.is_none_or(|ok| ok < quota));
+        recovered = quota.is_some_and(|quota| ok.is_none_or(|ok| ok <= quota));
+        let now = no_earlier(now, quota.map(|quota| quota + chrono::Duration::seconds(1)));
         entry.insert("okAt".into(), json!(iso(now)));
         if !entry.get("models").is_some_and(Value::is_object) {
             entry.insert("models".into(), json!({}));
@@ -171,6 +178,7 @@ fn note_quota_at(
     now: DateTime<Utc>,
 ) {
     update(path, &observed_key(base_url, secret_name), |entry| {
+        let now = no_earlier(now, parse(entry.get("okAt").and_then(Value::as_str)));
         entry.insert("quotaAt".into(), json!(iso(now)));
         entry.insert("quotaKind".into(), json!(kind));
         match resume_at {
@@ -207,10 +215,15 @@ fn resting_at(path: &std::path::Path, base_url: &str, secret_name: &str, now: Da
     (until > now).then_some(Rest { kind, known, until })
 }
 
-/// since 之后这家又有请求成功了，或者 edith-friday 查到恢复了（充了值、提前重置）
-pub fn recovered(base_url: &str, secret_name: &str, since: DateTime<Utc>) -> bool {
-    let file = home::read_json(&path()).unwrap_or_default();
-    parse(file["services"][observed_key(base_url, secret_name)]["okAt"].as_str()).is_some_and(|ok| ok > since)
+/// 用完之后这家又有请求成功了，或者 edith-friday 查到恢复了（充了值、提前重置）
+pub fn recovered(base_url: &str, secret_name: &str) -> bool {
+    recovered_at(&path(), base_url, secret_name)
+}
+
+fn recovered_at(path: &std::path::Path, base_url: &str, secret_name: &str) -> bool {
+    let file = home::read_json(path).unwrap_or_default();
+    let entry = &file["services"][observed_key(base_url, secret_name)];
+    parse(entry["okAt"].as_str()).zip(parse(entry["quotaAt"].as_str())).is_some_and(|(ok, quota)| ok > quota)
 }
 
 #[cfg(test)]
@@ -257,6 +270,31 @@ mod tests {
         assert_eq!(entry["okAt"], "2026-11-10T10:00:03Z");
         assert_eq!(entry["models"], json!({ "m": "2026-11-10T10:00:03Z" }));
         assert_eq!(entry["limits"][0]["remaining"], 42.0, "没给限流头的那次不清掉上一次记的");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 都在同一秒里：谁后来听谁的，在等的也看得到
+    #[test]
+    fn the_later_one_counts_within_a_second() {
+        let home = std::env::temp_dir().join(format!("edith-usage-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("service-usage.json");
+        let second = friday_core::quota::utc(2026, 12, 28, 7, 31, 39);
+        let at = |ms: i64| second + chrono::Duration::milliseconds(ms);
+        let out = |ms: i64| note_quota_at(&file, "https://x/v1", "K", "usage", Some(second + chrono::Duration::hours(1)), at(ms));
+        let works = |ms: i64| note_success_at(&file, "https://x/v1", "K", "m", &|_| None, at(ms));
+        let resting = || resting_at(&file, "https://x/v1", "K", at(999)).is_some();
+        let seen = || recovered_at(&file, "https://x/v1", "K");
+        assert!(!seen(), "没用完过");
+        out(147);
+        assert!(resting() && !seen());
+        assert!(works(830), "用完之后头一次成功");
+        assert!(!resting() && seen(), "0.147 秒起在等的，看得到 0.83 秒成了");
+        assert!(!works(850));
+        out(900);
+        assert!(resting() && !seen(), "又用完了：不白试一次");
+        assert!(works(950) && !resting() && seen());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -1,4 +1,5 @@
 //! 端到端：假模型（tests/fake/model.py，OpenAI 兼容的流式接口）+ 假能力（tests/fake/cap.py）跑 edith 命令行
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

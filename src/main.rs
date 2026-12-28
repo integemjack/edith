@@ -3,6 +3,7 @@
 //! 大脑只有一个接口——本机套接字，所有能力都从它连进来、都是一级能力；共用的工具在 integemjack/edith.tools。
 //! 按目录工作（`edith .`）：数据在 <目录>/.edith；目录不加锁——这个目录已经有大脑在干活时，新起的大脑自动开一个
 //! git worktree 去那里干（worktree.rs，`--here` 不开）；想接到一个正在跑的大脑上用 `edith attach`。
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 /// 后台的大脑往日志里打字：标准库的写不进去（盘满了）就 panic，正在做的那一轮跟着没了。这里的写不进就算了
 macro_rules! say {

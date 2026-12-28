@@ -1,5 +1,6 @@
 //! 一个目录一个大脑（同 Claude Code）：会话在 ~/.edith/projects/<路径>/、-c 接着最近的、-r 接着指定的、
 //! -w 开 git worktree（没改东西退出时清掉）、目录不加锁可以开几个、三层能力配置、先读后改、在跑的大脑的登记
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

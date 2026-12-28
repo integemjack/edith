@@ -1,4 +1,5 @@
 //! 交付检查、子智能体、工作流：假模型（tests/fake/model.py）按剧本走
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

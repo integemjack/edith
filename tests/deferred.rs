@@ -1,4 +1,5 @@
 //! 按需加载：工具定义只给一直要用的，MCP / 能力 / 派子智能体的其余工具先只列名字、load_tools 取回才给；MCP 服务用到时才起；技能只列名字和用途
+#![allow(clippy::disallowed_methods)]
 
 mod common;
 

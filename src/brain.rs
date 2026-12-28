@@ -1244,7 +1244,7 @@ fn out_of_quota(
             on(Event::Notice("现在再试一次".into()));
             return None;
         }
-        if crate::usage::recovered(&model.base_url, &model.secret_name, now) {
+        if crate::usage::recovered(&model.base_url, &model.secret_name) {
             on(Event::Notice("额度恢复了，接着做".into()));
             return None;
         }
