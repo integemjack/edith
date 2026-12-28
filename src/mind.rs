@@ -1010,8 +1010,8 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
     };
     let waited = |kind: &str, resume_at: &str| {
         paused.is_some_and(|paused| match kind {
-            // 等网没有「等到几点」：停下时正说着就算
-            "network" => paused.events.last().is_some_and(|event| event["data"]["quota"]["kind"] == kind),
+            // 等网、等服务缓过来没有「等到几点」：停下时正说着就算
+            "network" | "busy" => paused.events.last().is_some_and(|event| event["data"]["quota"]["kind"] == kind),
             _ => paused.events.iter().any(|event| same(&event["data"]["quota"], kind, resume_at)),
         })
     };

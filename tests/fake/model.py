@@ -105,6 +105,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/responses"):
             return self.responses_api(body)
         messages = body["messages"]
+        # 旁边有 .busy：服务忙，写着回什么状态码；带「只」的，最短的那句（EDITH 问它缓过来没有）照答，带「偏」的反过来；带「流」的先回 200、再在流里说，只一次
+        if os.path.exists(LOG + ".busy"):
+            how = open(LOG + ".busy", encoding="utf-8").read()
+            if "流" in how:
+                os.remove(LOG + ".busy")
+                return self.stream([{"error": {"message": "The server had an error while processing your request.", "type": "server_error"}}])
+            tiny = messages[-1].get("content") == "只回一个字：好"
+            if not ("只" in how and tiny or "偏" in how and not tiny):
+                payload = json.dumps({"error": {"message": "忙不过来"}}, ensure_ascii=False).encode()
+                self.send_response(int(how.split()[0])); self.send_header("Content-Type", "application/json"); self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+                return
         has_image = any(isinstance(m.get("content"), list) and any(part.get("type") == "image_url" for part in m["content"]) for m in messages)
         # 看图核对（EDITH 发的写着四位数的小图）：照图读出数字；「丢图测试」的接口悄悄丢了图，模型只好说看不到；纯文字对照回 OK
         probe = [part for m in messages if isinstance(m.get("content"), list) for part in m["content"]]
@@ -157,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 break
         # 「断线测试」：说到一半连接断了，一共断几次写在旁边的 .cuts 里（没写就一次），之后从断的地方接着写；带「调工具」的断在工具参数中间；
-        # 带「只想」的还没说话就断；带「没标记」的好好关上、只是没有结束标记（带「总」的从来不给）
+        # 带「只想」的还没说话就断；带「没标记」的好好关上、只是没有结束标记（带「总」的从来不给）；带「忙」的说自己忙不过来
         if "断线测试" in json.dumps(messages, ensure_ascii=False):
             return self.torn(json.dumps([m for m in messages if m["role"] == "user"], ensure_ascii=False), messages)
         # 名字是 used-up 开头的模型：旁边没有 .charged 时说余额 / 几小时的上限用完了，一小时后恢复（换一个接着做、等恢复用）
@@ -408,6 +420,8 @@ class Handler(BaseHTTPRequestHandler):
             elif "只想" not in said:
                 put({"content": "后半句" if carrying else "前半句，"})
             time.sleep(0.2)
+            if "忙" in said:
+                return self.finish_with([{"error": {"message": "Overloaded", "type": "overloaded_error"}}])
             if "没标记" not in said:
                 # 不好好关：对面收到的是「连接被重置」
                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))

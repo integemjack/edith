@@ -628,6 +628,11 @@ enum Request {
         base: String,
         message: String,
     },
+    /// 服务连着几次都说自己不行：等它缓过来接着做。its：说的就是它一时忙（502、503、529、忙不过来），不会是这段请求的问题
+    Busy {
+        its: bool,
+        message: String,
+    },
     Retry,
     /// 被限流（HTTP 429）：等多久、要不要转成等额度由 run 按累计等了多久定（同 Friday），不算进重试次数。reset：服务说的多久后恢复（秒）
     RateLimited {
@@ -930,6 +935,7 @@ fn request(
     let mut parser = Parser::for_engine(show_reasoning, true, &engine_id);
     let mut first: Option<i64> = None;
     let mut stream_error: Option<StreamError> = None;
+    let mut tripped = false;
     let mut in_reasoning = false;
     let mut finished = false;
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -965,6 +971,7 @@ fn request(
             });
         }
         if let Some(error) = feed.error {
+            tripped = stumbled(&chunk);
             stream_error = Some(error);
             return false;
         }
@@ -983,14 +990,31 @@ fn request(
         _ => Went::Failed,
     };
     lane.leave(went, header("X-Friday-Parallel").and_then(|n| n.trim().parse().ok()));
-    // 出了字以后断的：同没有结束标记的，出来的照收
-    let (outcome, broken) = match outcome {
-        Err(Failure::Network(message)) if first.is_some() => (Ok(false), Some(message)),
-        outcome => (outcome, None),
+    // 在流里说自己出错了：同忙不过来，过一会儿重发（装不下的除外，那要压短）
+    let too_long = |message: &str| chat_request::context_overflow(400, &json!({ "error": { "message": message } }).to_string());
+    if let Some(StreamError::Failed { message }) = &stream_error
+        && tripped
+        && too_long(message).is_none()
+    {
+        stream_error = Some(StreamError::RateLimit { message: message.clone() });
+    }
+    // 出了字以后断的、说自己不行的：同没有结束标记的，出来的照收
+    let (outcome, broken) = match (outcome, &stream_error) {
+        (Err(Failure::Network(message)), _) if first.is_some() => (Ok(false), Some(message)),
+        (Ok(_), Some(StreamError::RateLimit { message })) if first.is_some() && !is_agent_power(model) => {
+            let message = message.clone();
+            stream_error = None;
+            (Ok(false), Some(message))
+        }
+        (outcome, _) => (outcome, None),
     };
-    let retry = |message: String, delay: f64, on: &mut dyn FnMut(Event)| {
+    // its：是它自己一时忙。答过话的模型几次都不行，就等它缓过来；没答过的（多半名字写错了）、顶上来的（换别的）算没做成
+    let again = |its: bool, message: String, delay: f64, on: &mut dyn FnMut(Event)| {
         if attempt >= MAX_ATTEMPTS {
-            return Request::Failed(message);
+            let patient = model.stands_for.is_none()
+                && !model.base_url.starts_with("power:")
+                && crate::usage::answered(&model.base_url, &model.secret_name, &model.model, None);
+            return if patient { Request::Busy { its, message } } else { Request::Failed(message) };
         }
         on(Event::Notice(format!("{message}——{delay:.0} 秒后重试（第 {attempt} 次）")));
         wait(delay, cancel);
@@ -1004,14 +1028,16 @@ fn request(
         if known && !http::reachable(&base, stop) && alone() && !stop() {
             return Request::Away { base: base.clone(), message };
         }
-        retry(message, chat_request::retry_delay(attempt, None), on)
+        again(false, message, chat_request::retry_delay(attempt, None), on)
     };
     let now = chrono::Utc::now();
     let resume = |seconds: Option<f64>| seconds.map(|seconds| now + chrono::Duration::milliseconds((seconds * 1000.0).round() as i64));
     match outcome {
         Ok(saw_done) => {
             match stream_error {
-                Some(StreamError::RateLimit { message }) => return retry(message, chat_request::retry_delay(attempt, None), on),
+                Some(StreamError::RateLimit { message }) => {
+                    return again(!tripped, message, chat_request::retry_delay(attempt, None), on);
+                }
                 Some(StreamError::Quota { limit, reset, message }) => {
                     return match wait_kind(limit) {
                         Some(kind) => Request::Quota { kind, resume_at: resume(reset), message },
@@ -1019,8 +1045,7 @@ fn request(
                     };
                 }
                 Some(StreamError::Failed { message }) => {
-                    let said = json!({ "error": { "message": message } }).to_string();
-                    return match chat_request::context_overflow(400, &said).filter(|_| first.is_none()) {
+                    return match too_long(&message).filter(|_| first.is_none()) {
                         Some(found) => shorten(brain, found, attempt, on),
                         None => Request::Failed(message),
                     };
@@ -1067,7 +1092,7 @@ fn request(
             }
             // 还没回话就被停下的，不知道成没成
             if !headers.is_empty() {
-                let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &header, now);
+                let recovered = crate::usage::note_success(&model.base_url, &model.secret_name, &model.model, &header, now);
                 note_usage(model, context, recovered);
             }
             Request::Done { pass: engine_loop::pass_from(&object), started, finished: now_ms(), first, images: !images.is_empty(), cut }
@@ -1124,11 +1149,34 @@ fn request(
                 _ => {}
             }
             if status == 429 || status >= 500 {
-                return retry(format!("服务繁忙（HTTP {status}）"), chat_request::retry_delay(attempt, retry_after), on);
+                let its = matches!(status, 429 | 502 | 503 | 529);
+                return again(its, format!("服务繁忙（HTTP {status}）"), chat_request::retry_delay(attempt, retry_after), on);
             }
             Request::Failed(Failure::Status { status, body: reply, retry_after }.message())
         }
     }
+}
+
+/// 流里的报错是服务自己出了错（不是这段请求不对）：OpenAI 的 server_error、智谱的 500 / 1234（网络错误）……
+fn stumbled(chunk: &Value) -> bool {
+    let error = [&chunk["error"], &chunk["response"]["error"]].into_iter().find(|error| error.is_object()).unwrap_or(chunk);
+    let says = |value: &Value| match value {
+        Value::String(text) => {
+            matches!(
+                text.as_str(),
+                "server_error"
+                    | "api_error"
+                    | "internal_error"
+                    | "internal_server_error"
+                    | "timeout_error"
+                    | "service_unavailable"
+                    | "service_unavailable_error"
+                    | "1234"
+            ) || text.len() == 3 && text.starts_with('5') && text.parse::<u16>().is_ok()
+        }
+        value => value.as_i64().is_some_and(|code| (500..600).contains(&code) || code == 1234),
+    };
+    says(&error["type"]) || says(&error["code"])
 }
 
 /// 额度用完 / 余额不足（同 Friday）：记下来，能换别的模型就换（返回换上的那个，见 standin.rs）；换不了就等它恢复，返回 None 是照原来的再试。
@@ -1215,23 +1263,40 @@ fn picked(chosen: &mut Option<String>, model: &Model, context: &Context) -> Opti
     crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
 }
 
-/// 用成过的服务连不上了（没网、它那边停了）：隔一会儿问一声，通了接着做。多久都等，同等额度：界面上看得到，能叫现在再试、改选别的模型
+/// 等服务什么
+enum Lack<'a> {
+    /// 连不上了（没网、它那边停了）：问哪里
+    Line(&'a str),
+    /// 连得上，它说自己不行：小请求答得了几回、这段还是不行
+    Strength(&'a mut i64),
+}
+
+/// 用过的服务连不上了、不行了：隔一会儿问一声，好了接着做。多久都等，同等额度：界面上看得到，能叫现在再试、改选别的模型
 /// （返回改选的那个），大脑没了也接得着
-fn out_of_reach(
+fn out_of_service(
     model: &Model,
     context: &Context,
-    base: &str,
+    mut lack: Lack,
     message: &str,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Event),
 ) -> Option<Model> {
-    let since = chrono::Utc::now().to_rfc3339();
+    let since = chrono::Utc::now();
+    // 忙的时候问得稀一些：每问一次它都要答一句
+    let (kind, text, over, mut pause, most) = match lack {
+        Lack::Line(_) => ("network", "等连上了自己接着做", "连上了，接着做", 2.0, 20.0),
+        Lack::Strength(_) => ("busy", "等它缓过来自己接着做", "缓过来了，接着做", 30.0, 120.0),
+    };
+    if let Some(test) = std::env::var("EDITH_QUOTA_WAIT_MAX").ok().and_then(|value| value.parse::<f64>().ok()) {
+        pause = f64::min(pause, test);
+    }
     let waiting = standin::wait(&context.session, context.me.as_ref().map(|me| me.id.as_str()));
-    on(Event::Quota { text: format!("{message}——等连上了自己接着做"), kind: "network".into(), resume_at: since.clone() });
+    let resume_at = since.to_rfc3339();
+    on(Event::Quota { text: format!("{message}——{text}"), kind: kind.into(), resume_at: resume_at.clone() });
     let key = crate::usage::observed_key(&model.base_url, &model.secret_name);
-    let _held = context.hold(json!({ "type": "quota", "data": { "kind": "network", "resumeAt": since, "key": key } }));
+    let _held = context.hold(json!({ "type": "quota", "data": { "kind": kind, "resumeAt": resume_at, "key": key } }));
     let mut chosen = context.prefs.engine.clone();
-    let mut pause = 2.0;
+    let mut asked = 0;
     loop {
         let until = std::time::Instant::now() + Duration::from_secs_f64(pause);
         while std::time::Instant::now() < until {
@@ -1248,11 +1313,28 @@ fn out_of_reach(
                 return Some(other);
             }
         }
-        if http::reachable(base, || cancel.load(Ordering::Relaxed) || waiting.nudged()) {
-            on(Event::Notice("连上了，接着做".into()));
+        let stop = || cancel.load(Ordering::Relaxed) || waiting.nudged();
+        let well = match &mut lack {
+            Lack::Line(base) => http::reachable(base, stop),
+            Lack::Strength(times) => {
+                let one = model.clone();
+                // 别的会话刚用成了，不用再问
+                let well = crate::usage::answered(&model.base_url, &model.secret_name, &model.model, Some(since))
+                    || http::unless(stop, move || vision::awake(&one));
+                **times += i64::from(well);
+                well
+            }
+        };
+        if well {
+            on(Event::Notice(over.into()));
             return None;
         }
-        pause = f64::min(pause * 1.5, 20.0);
+        // 最短的那句不一定准（有的服务偏不答）：问了几回都没答，拿这一段真的试一次
+        asked += 1;
+        if asked == 4 && kind == "busy" {
+            return None;
+        }
+        pause = f64::min(pause * 1.5, most);
     }
 }
 
@@ -1566,8 +1648,15 @@ pub fn carry_on(
         let (mut rate_limits, mut throttled) = (0, 0.0);
         let mut empty = 0;
         let mut fault = None;
+        // 服务说自己不行、小请求又答得了：这样几回了
+        let mut well = 0;
         let (mut pass, started, finished, first, mut cut) = loop {
-            match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, &mut fault, cancel, on) {
+            let asked = match request(&mut brain, &model, context, include_tools, show_reasoning, attempt, &mut fault, cancel, on) {
+                // 别的都答，就这一段老是不行：不是它忙
+                Request::Busy { its: false, message } if well >= 3 => Request::Failed(message),
+                asked => asked,
+            };
+            match asked {
                 Request::Done { pass, started, finished, first, images, cut } => {
                     // 能不能看图还没确认、接口收了图：在后台发一张小图核对它是不是真看到了（不挡这一轮）
                     if images && vision::needs_probe(&model) {
@@ -1617,9 +1706,15 @@ pub fn carry_on(
                     }
                 }
                 Request::Away { base, message } => {
-                    let other = out_of_reach(&model, context, &base, &message, cancel, on);
+                    let other = out_of_service(&model, context, Lack::Line(&base), &message, cancel, on);
                     change(&mut brain, &mut settings, &mut model, other, context);
                     attempt = 1;
+                }
+                Request::Busy { message, .. } => {
+                    let other = out_of_service(&model, context, Lack::Strength(&mut well), &message, cancel, on);
+                    // 等过了还不行就接着等，不用再从头试六次
+                    attempt = if other.is_some() { 1 } else { MAX_ATTEMPTS - 1 };
+                    change(&mut brain, &mut settings, &mut model, other, context);
                 }
                 Request::Quota { kind, resume_at, message } => {
                     let other = out_of_quota(&model, context, kind, resume_at, &message, &mut quota_waits, cancel, on);

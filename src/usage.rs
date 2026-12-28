@@ -113,15 +113,16 @@ fn update(path: &std::path::Path, key: &str, change: impl FnOnce(&mut Map<String
     updated
 }
 
-/// 一次请求成功了：记下成功时间和响应头里的限流余量。返回 true = 这是额度用完之后头一次成功（恢复了）
-pub fn note_success(base_url: &str, secret_name: &str, header: &dyn Fn(&str) -> Option<String>, now: DateTime<Utc>) -> bool {
-    note_success_at(&path(), base_url, secret_name, header, now)
+/// 一次请求成功了：记下成功时间（这家的、这个模型的）和响应头里的限流余量。返回 true = 这是额度用完之后头一次成功（恢复了）
+pub fn note_success(base_url: &str, secret_name: &str, model: &str, header: &dyn Fn(&str) -> Option<String>, now: DateTime<Utc>) -> bool {
+    note_success_at(&path(), base_url, secret_name, model, header, now)
 }
 
 fn note_success_at(
     path: &std::path::Path,
     base_url: &str,
     secret_name: &str,
+    model: &str,
     header: &dyn Fn(&str) -> Option<String>,
     now: DateTime<Utc>,
 ) -> bool {
@@ -132,6 +133,10 @@ fn note_success_at(
         let ok = parse(entry.get("okAt").and_then(Value::as_str));
         recovered = quota.is_some_and(|quota| ok.is_none_or(|ok| ok < quota));
         entry.insert("okAt".into(), json!(iso(now)));
+        if !entry.get("models").is_some_and(Value::is_object) {
+            entry.insert("models".into(), json!({}));
+        }
+        entry["models"][model] = json!(iso(now));
         if !windows.is_empty() {
             entry.insert("limits".into(), Value::Array(windows));
             entry.insert("limitsAt".into(), json!(iso(now)));
@@ -143,6 +148,13 @@ fn note_success_at(
 /// 用成过的：地址、密钥都对，现在连不上是一时的
 pub fn worked(base_url: &str, secret_name: &str) -> bool {
     home::read_json(&path()).is_some_and(|file| file["services"][observed_key(base_url, secret_name)]["okAt"].is_string())
+}
+
+/// 这家的这个模型答过的（since：在那之后）：名字没写错，现在不答是它那边一时不行
+pub fn answered(base_url: &str, secret_name: &str, model: &str, since: Option<DateTime<Utc>>) -> bool {
+    let file = home::read_json(&path()).unwrap_or_default();
+    parse(file["services"][observed_key(base_url, secret_name)]["models"][model].as_str())
+        .is_some_and(|at| since.is_none_or(|since| at > since))
 }
 
 /// 额度用完 / 余额不足了：kind 是 usage / balance，resume_at 是服务说的恢复时间（没说为 None）
@@ -227,10 +239,10 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let file = home.join("service-usage.json");
         let none = |_: &str| None;
-        assert!(!note_success_at(&file, "https://x/v1", "K", &none, now), "从没用完过不算恢复");
+        assert!(!note_success_at(&file, "https://x/v1", "K", "m", &none, now), "从没用完过不算恢复");
         note_quota_at(&file, "https://x/v1", "K", "usage", Some(now + chrono::Duration::hours(1)), now + chrono::Duration::seconds(1));
-        assert!(note_success_at(&file, "https://x/v1/", "K", &headers, now + chrono::Duration::seconds(2)), "用完之后头一次成功");
-        assert!(!note_success_at(&file, "https://x/v1", "K", &none, now + chrono::Duration::seconds(3)));
+        assert!(note_success_at(&file, "https://x/v1/", "K", "m", &headers, now + chrono::Duration::seconds(2)), "用完之后头一次成功");
+        assert!(!note_success_at(&file, "https://x/v1", "K", "m", &none, now + chrono::Duration::seconds(3)));
         let rest = |seconds: i64| resting_at(&file, "https://x/v1", "K", now + chrono::Duration::seconds(seconds));
         assert_eq!(rest(3), None, "恢复了");
         note_quota_at(&file, "https://x/v1", "K", "balance", None, now + chrono::Duration::seconds(4));
@@ -243,6 +255,7 @@ mod tests {
         let entry = &file["services"]["https://x/v1|K"];
         assert_eq!((entry["quotaKind"].as_str(), entry["resumeAt"].as_str()), (Some("usage"), Some("2026-11-10T11:00:00Z")));
         assert_eq!(entry["okAt"], "2026-11-10T10:00:03Z");
+        assert_eq!(entry["models"], json!({ "m": "2026-11-10T10:00:03Z" }));
         assert_eq!(entry["limits"][0]["remaining"], 42.0, "没给限流头的那次不清掉上一次记的");
         let _ = std::fs::remove_dir_all(&home);
     }

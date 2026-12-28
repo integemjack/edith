@@ -155,6 +155,15 @@ pub fn run(model: &Model, code: &str) -> Verdict {
     }
 }
 
+/// 模型现在答得了话吗：发一句最短的问。它说自己不行（5xx、忙不过来）、没连上是答不了；别的（限流、没额度）也是缓过来了，照各自的走
+pub fn awake(model: &Model) -> bool {
+    match ask(model, "只回一个字：好", None) {
+        Ok(_) | Err(Asked::Refused(_)) => true,
+        Err(Asked::Status { status, .. }) => status < 500,
+        Err(Asked::Other(_)) => false,
+    }
+}
+
 enum Asked {
     /// 接口说不收图
     Refused(String),

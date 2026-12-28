@@ -2689,6 +2689,73 @@ fn a_lost_network_is_waited_for() {
     assert!(said["quota"].is_null() && said["text"].as_str().unwrap().contains("第 1 次"), "{said}");
 }
 
+/// 服务一直说自己忙：等它缓过来接着做，大脑没了也接得着；别的都答、就这一段老是不行的，不一直等；没答过的模型照旧算没做成
+#[test]
+fn a_busy_service_is_waited_for() {
+    let (work, home) = scratch("busy");
+    let log = home.join("requests.jsonl");
+    let model = fake_model(&log);
+    let state = std::path::PathBuf::from(format!("{}.busy", log.display()));
+    let quick = |command: &mut std::process::Command| {
+        command.env("EDITH_QUOTA_WAIT_MAX", "0.5");
+    };
+    let mut desk = Desk::attach_with(&home, model.port, &work, quick);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let say = |desk: &mut Desk, text: &str| {
+        desk.events.clear();
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user" })).unwrap();
+    };
+    let failed = |desk: &mut Desk| desk.next("做完", done_in(&id))["params"]["data"]["error"].as_str().unwrap_or("").to_string();
+    // 没答过的
+    std::fs::write(&state, "503").unwrap();
+    say(&mut desk, "只聊天");
+    assert!(failed(&mut desk).contains("HTTP 503"));
+    assert_eq!(requests(&home).len(), 6);
+    std::fs::remove_file(&state).unwrap();
+    say(&mut desk, "只聊天");
+    assert_eq!(failed(&mut desk), "");
+    // 在流里说自己出错：过一会儿重发
+    std::fs::write(&state, "流").unwrap();
+    say(&mut desk, "只聊天");
+    let told = desk.next("说一声", |message| message["params"]["type"] == "notice");
+    assert!(told["params"]["data"]["text"].as_str().unwrap().contains("第 1 次"), "{told}");
+    assert_eq!(failed(&mut desk), "");
+    // 一直忙：等着，叫现在再试也还是忙
+    std::fs::write(&state, "503").unwrap();
+    let busy = |message: &Value| message["params"]["data"]["quota"]["kind"] == "busy";
+    say(&mut desk, "只聊天");
+    let told = desk.next("说在等", busy)["params"]["data"].clone();
+    assert_eq!(told["text"], "服务繁忙（HTTP 503）——等它缓过来自己接着做");
+    desk.ask("sessions.retry", json!({ "id": id })).unwrap();
+    desk.next("还是忙", busy);
+    let before = requests(&home).len();
+    assert!(wait_until(20, || requests(&home).len() > before + 1), "没再问它");
+    assert_eq!(requests(&home).last().unwrap()["messages"].as_array().unwrap().last().unwrap()["content"], "只回一个字：好");
+    until_paused(&home, &format!("{id}.going"));
+    kill_brains(&home);
+    desk = Desk::attach_with(&home, model.port, &work, quick);
+    let since = Instant::now();
+    while desk.ask("sessions.list", json!({})).unwrap()[0]["working"] != true {
+        assert!(since.elapsed() < SLOW, "起来了没接着等");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_file(&state).unwrap();
+    desk.rest(&id);
+    assert!(desk.talk(&id).last().unwrap().contains("我是 EDITH"));
+    // 偏不答最短的那句：过一阵拿这一段真的试一次
+    std::fs::write(&state, "503").unwrap();
+    say(&mut desk, "只聊天");
+    desk.next("说在等", busy);
+    std::fs::write(&state, "503 偏").unwrap();
+    assert_eq!(failed(&mut desk), "");
+    // 最短的那句它答，这一段老是不行：试几回就算没做成
+    std::fs::write(&state, "500 只").unwrap();
+    let before = requests(&home).len();
+    say(&mut desk, "只聊天");
+    assert!(failed(&mut desk).contains("HTTP 500"));
+    assert_eq!(requests(&home).len() - before, 6 + 3 * 3);
+}
+
 /// 派出去的也一样：没网了等着，界面上看得出，通了接着做完、交回
 #[test]
 fn a_helper_waits_for_the_network() {
@@ -2732,7 +2799,7 @@ fn a_torn_answer_is_continued() {
         let done = desk.next("做完", done_in(&id))["params"]["data"].clone();
         (done, desk.history(&id), requests(&home).len() - before)
     };
-    for text in ["断线测试", "断线测试 没标记"] {
+    for text in ["断线测试", "断线测试 没标记", "断线测试 忙"] {
         cuts(1);
         let (done, history, asked) = turn(text);
         assert_eq!((&done["error"], &done["answer"], asked), (&Value::Null, &json!("前半句，后半句。"), 2), "{text}：{done}");

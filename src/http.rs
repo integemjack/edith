@@ -108,15 +108,19 @@ pub fn cut_off(error: &str) -> String {
 
 /// 现在连得上那边吗：不管回的什么，回了就算。stop：不问了（算连不上）
 pub fn reachable(url: &str, stop: impl Fn() -> bool) -> bool {
-    let (give, take) = std::sync::mpsc::channel();
     let url = url.to_string();
+    unless(stop, move || agent().get(&url).config().timeout_global(Some(Duration::from_secs(10))).build().call().is_ok())
+}
+
+/// 另开一个线程去问；stop 了就不等它（算没有）
+pub fn unless(stop: impl Fn() -> bool, ask: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (give, take) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let answered = agent().get(&url).config().timeout_global(Some(Duration::from_secs(10))).build().call().is_ok();
-        let _ = give.send(answered);
+        let _ = give.send(ask());
     });
     loop {
         match take.recv_timeout(Duration::from_millis(100)) {
-            Ok(answered) => return answered,
+            Ok(answer) => return answer,
             Err(RecvTimeoutError::Timeout) if !stop() => {}
             Err(_) => return false,
         }
