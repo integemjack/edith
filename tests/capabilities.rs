@@ -2293,6 +2293,27 @@ fn done_in(id: &str) -> impl Fn(&Value) -> bool {
     move |message| message["params"]["type"] == "done" && message["params"]["session"] == id
 }
 
+/// 选了「完全」的，本机 / 内网的网页也直接打开；「自动」的还是先问
+#[test]
+fn full_access_opens_addresses_without_asking() {
+    let (work, home) = scratch("addresses");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let text = format!(r#"调用工具 fetch_url 参数 {{"url":"http://127.0.0.1:{}/page"}}"#, model.port);
+    for mode in ["full", "auto"] {
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user", "mode": mode })).unwrap();
+        if mode == "auto" {
+            let asked = desk.next("来问", |message| message["method"] == "approve");
+            assert!(asked["params"]["summary"].as_str().unwrap().starts_with("访问本机 / 内网地址"), "{asked}");
+            desk.decide(&asked, "allow");
+        }
+        let done = desk.next("做完", done_in(&id));
+        assert!(!desk.events.iter().any(|message| message["method"] == "approve"), "{mode}");
+        assert!(done["params"]["data"]["answer"].as_str().unwrap().contains("正文段落"), "{done}");
+    }
+}
+
 /// 「这个会话里都行」：放开的是点的那一类、只在这段会话里；别的界面知道，看得到、收得回；大脑重启了也算
 #[test]
 fn what_was_allowed_for_the_session_lasts() {

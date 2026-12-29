@@ -4,7 +4,7 @@
 //! - 写文件、改文件、跑命令；能力的动作、MCP 的工具（没说自己只读的）；
 //! - 读工作目录外的、或敏感的文件（`~/.ssh`、`.env`、密钥、`~/.edith` 等）——「只读」也能把这些带出去；
 //! - 打开新网站（fetch_url；同一个会话里批过的网站不再问）——网址本身就能把数据带出去；
-//! - 访问本机 / 内网地址（防 SSRF）：权限不全的连接交来的那一轮直接不许。
+//! - 访问本机 / 内网地址（防 SSRF）：权限不全的连接交来的那一轮直接不许；选了完全权限的不问，跳转过去的也照开。
 //!
 //! 谁来批：这一轮是终端里打的，问终端；是能力交来的、它声明了 `approves` 又是全权的，问它；不然问终端或别的能批准的全权能力
 //! （`edith attach` 接上来的终端就是一个）。权限不全的连接（中转的远程设备）自己不能批自己的。没人能批就不做。
@@ -534,8 +534,11 @@ pub fn check(
     if !forced && auto() {
         return Ok(!guest);
     }
-    if !forced && !guest && !need.private_network && !need.sensitive && mode_allows(name, arguments, context.mode().as_deref(), need.stop) {
-        return Ok(false);
+    // 完全权限的，本机 / 内网也照开（跳转过去的也是）；敏感的文件照样问
+    let mode = context.mode();
+    let full = mode.as_deref() == Some("full");
+    if !forced && !guest && (full || !need.private_network) && !need.sensitive && mode_allows(name, arguments, mode.as_deref(), need.stop) {
+        return Ok(full);
     }
     // 用户这一轮打的命令（allowed-tools）放开了的
     if !forced
@@ -816,6 +819,38 @@ mod tests {
         assert!(
             !mode_allows("friday__browser_act", &list, Some("auto"), true) && mode_allows("friday__browser_act", &list, Some("full"), true)
         );
+    }
+
+    /// 网址照选的权限来：完全的什么地址都不问，跳到内网的也照开；别的模式本机 / 内网要问，客人的、deny 拦着的照旧不行
+    #[test]
+    fn addresses_follow_the_mode() {
+        let _home = crate::home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-addresses-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), json!({ "permissions": { "mode": "ask", "deny": ["fetch_url(10.0.0.9)"] } }).to_string())
+            .unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        // 没人能批、已经让停了：要问的当场就是没做
+        let go = |mode: &str, name: &str, arguments: Value, tools: Tools, need: Option<Value>| {
+            let context =
+                Context { prefs: crate::brain::Prefs { mode: Some(mode.into()), ..Default::default() }, tools, ..Default::default() };
+            let verdict = Verdict { need: need.and_then(|need| need_from(name, &need)), ..Default::default() };
+            check("call_1", name, arguments.as_object().unwrap(), Path::new("."), &context, &AtomicBool::new(true), &verdict)
+        };
+        let open = |mode: &str, url: &str| go(mode, "fetch_url", json!({ "url": url }), Tools::All, None);
+        let (near, far) = ("http://127.0.0.1:1/", "https://93.184.216.34/");
+        assert_eq!((open("full", near), open("full", far)), (Ok(true), Ok(true)));
+        assert_eq!(open("auto", far), Ok(false));
+        assert!(open("auto", near).unwrap_err().contains("访问本机 / 内网地址") && open("plan", far).is_err());
+        assert!(open("full", "http://10.0.0.9/").unwrap_err().contains("permissions.deny"));
+        assert!(go("full", "fetch_url", json!({ "url": near }), Tools::Read, None).unwrap_err().contains("权限不全"));
+        assert!(go("full", "fetch_url", json!({ "url": far }), Tools::Read, None).is_err(), "客人的照样问");
+        // 浏览器里打开的一样；敏感的文件完全的也问
+        let need = Some(json!({ "target": "localhost", "summary": "在浏览器里打开本机地址", "privateNetwork": true }));
+        let browse = |mode: &str| go(mode, "friday__browser_navigate", json!({ "url": near }), Tools::All, need.clone());
+        assert!(browse("full").is_ok() && browse("auto").is_err());
+        assert!(go("full", "read_file", json!({ "path": home.join(".env") }), Tools::All, None).is_err());
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

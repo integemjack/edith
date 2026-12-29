@@ -178,7 +178,7 @@ EDITH                                  能力
 | `from` | 否 | 说话的是谁（聊天渠道里的用户名、哪台设备……）。全权的连接说 `kind: "user"` 又带了 `from`：是**助手替用户转达的**（Friday 的助手发给会话的，`from` 是落款，如「助手」「Friday 个人助理 · SChat」）——交给模型时前面加一行说明（`edith.relayed`：「」里是用户原话，其余是助手的理解和建议、用户没点过头，不能当成用户已经拍板；同 Friday 的 relayNote）。落款以「· 用户已确认」结尾的是助手写的那句用户在卡片上点了「是 / 开始」才发的（`edith.confirmed`：用户看过、点了同意，可以当成用户的决定；Friday 仓库 qt/docs/ASSISTANT.md §19）；以「· 原话」结尾的是直达的用户原话，不加说明 |
 | `urgency` | 否 | 急缓（[§4.3](#43-急缓urgency)），默认 `queue` |
 | `session` | 否 | 交给哪个会话：会话 id（写开头几位也行，要唯一）、`"focus"`（默认）、`"new"`（在焦点会话的工作目录新开一个；没有焦点——`run --idle` 起的——在大脑的工作目录） |
-| `mode` | 否 | 这一轮的权限模式（同 Friday）：`auto` 删除类、改系统的才问；`plan` 先给计划、照 EDITH 的规则问；`full` 都不问。读敏感的文件、访问本机 / 内网什么模式都问。不写照 EDITH 的规则（[§6.5](#65-approve请求)） |
+| `mode` | 否 | 这一轮的权限模式（同 Friday）：`auto` 删除类、改系统的才问；`plan` 先给计划、照 EDITH 的规则问；`full` 都不问，访问本机 / 内网也不问（别的模式都问）。读敏感的文件什么模式都问。不写照 EDITH 的规则（[§6.5](#65-approve请求)） |
 | `thinking` | 否 | 思考档位：`off` / `low` / `medium` / `high` / `xhigh` / `max`（后两样只有 Claude 自己的接口分得出，别的按 high 发；`ultra` 也按 high）；不写照 `config.json` |
 | `engine` | 否 | 用哪个模型：`config.json` 的 `engines` 里的 id（[EDITH.md](EDITH.md#模型)）；不写用会话上选过的，没选过用默认的（`kind` 是 `user`、没给 `toolRounds` 时这段会话就定在它上面） |
 | `team` | 否 | 工作方式：`workflow`（工作流；Friday 的 `ultra` 也认）或 `default`（原来的，需要时派子智能体）；不写照 `edith --workflow`，没有就是原来的（[EDITH.md](EDITH.md#子智能体与工作流)） |
@@ -508,7 +508,7 @@ EDITH 不发自己的工具、截断了不追「接着写」、不做交付追�
 - `additionalContext`：PreToolUse 以外的接在工具结果 / 用户这段话后面交给模型。
 - `need`（PreToolUse，EDITH 加的）：能力替**自己的动作**说要不要批准、怎么问——`false` 不用批准；
   `{target, summary, rule, privateNetwork?, sensitive?, stop?}`：问用户时显示 `summary`，答「都行」记 `rule`（如 `friday__browser_navigate(example.com)`，按网站记），
-  `privateNetwork` 是访问本机 / 内网（客人的一轮不许），`sensitive` 什么权限模式都问，`stop` 自动模式下也问（点付款、往密码框输入）。
+  `privateNetwork` 是访问本机 / 内网（`full` 以外都问，客人的一轮不许），`sensitive` 什么权限模式都问，`stop` 自动模式下也问（点付款、往密码框输入）。
 
 钩子最多等 11 分钟；没回上的当没意见。
 

@@ -149,7 +149,7 @@ impl Drop for Hold {
 /// 这一轮按什么来（sense 带来的，只认全权的连接；没给的照 EDITH 自己的规则和 config.json）
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Prefs {
-    /// 权限模式（同 Friday）：auto = 删除类、改系统的才问；plan = 先给计划、照 EDITH 的规则问；full = 都不问。读敏感的、访问本机 / 内网什么模式都问
+    /// 权限模式（同 Friday）：auto = 删除类、改系统的才问；plan = 先给计划、照 EDITH 的规则问；full = 都不问。读敏感的什么模式都问，访问本机 / 内网 full 以外都问
     pub mode: Option<String>,
     /// 思考档位：off / low / medium / high / ultra（按 high 发）
     pub thinking: Option<String>,
