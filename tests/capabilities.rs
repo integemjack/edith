@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use common::{command, edith, fake, fake_model, fake_server, python, scratch, text};
+use common::{alive, command, edith, fake, fake_model, fake_server, kill, python, registry, scratch, text};
 use serde_json::{Value, json};
 
 /// 写 capabilities.json：假能力，script 是它握手后按时发的消息
@@ -2238,14 +2238,28 @@ fn the_same_words_are_said_once() {
 
 /// 正开着的大脑都杀掉（断电、被系统结束）
 fn kill_brains(home: &Path) {
+    for entry in registry(home) {
+        assert!(kill(&entry["pid"]), "{entry}");
+    }
     let entries = std::fs::read_dir(home.join("instances")).unwrap().flatten().map(|entry| entry.path());
     for path in entries.filter(|path| path.extension().is_some_and(|kind| kind == "json")) {
-        let entry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let pid = entry["pid"].to_string();
-        let kill = if cfg!(windows) { ("taskkill", ["/F", "/PID", &pid].to_vec()) } else { ("kill", ["-9", &pid].to_vec()) };
-        assert!(std::process::Command::new(kill.0).args(kill.1).status().unwrap().success());
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
     }
+}
+
+/// 测试完了手上还有活的大脑：模型没了它会一直等，跟着假模型收掉
+#[test]
+fn a_test_leaves_no_brain_behind() {
+    let (work, home) = scratch("behind");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].clone();
+    desk.ask("sense", json!({ "session": id, "text": "慢很久", "kind": "user" })).unwrap();
+    let brains = registry(&home);
+    assert_eq!(brains.len(), 1);
+    drop(desk);
+    drop(model);
+    assert!(wait_until(3, || !alive(&brains[0]["pid"])), "它还在");
 }
 
 impl Desk {

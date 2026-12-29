@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{command, edith, fake, fake_model, python, scratch, session_files, text};
+use common::{command, edith, fake, fake_model, kill, python, registry, scratch, session_files, text};
 use serde_json::{Value, json};
 
 fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
@@ -20,17 +20,6 @@ fn wait_until(seconds: u64, mut condition: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     false
-}
-
-fn registry(home: &Path) -> Vec<Value> {
-    std::fs::read_dir(home.join("instances"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        // 登记先写临时文件再改名：只认 .json
-        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
-        .filter_map(|entry| serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok())
-        .collect()
 }
 
 /// 这个目录唯一的会话（id、历史里用户说了几句）
@@ -254,32 +243,10 @@ impl Bridge {
     }
 }
 
-/// 直接杀掉，不给它收尾
-fn kill(pid: &Value) {
-    let pid = pid.to_string();
-    let _ = if cfg!(windows) {
-        std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output()
-    } else {
-        std::process::Command::new("kill").args(["-9", &pid]).output()
-    };
-}
-
-/// 桥起的大脑脱离了测试进程：按登记的进程号结束
-struct Brains(std::path::PathBuf);
-
-impl Drop for Brains {
-    fn drop(&mut self) {
-        for entry in registry(&self.0) {
-            kill(&entry["pid"]);
-        }
-    }
-}
-
 #[test]
 fn stdio_starts_one_detached_brain_and_shares_it() {
     let (work, home) = scratch("stdio");
     let model = fake_model(&home.join("requests.jsonl"));
-    let _brains = Brains(home.clone());
     std::fs::create_dir_all(work.join(".edith")).unwrap();
     let inner = work.join("src/deep");
     std::fs::create_dir_all(&inner).unwrap();
@@ -333,7 +300,6 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
 fn stdio_moves_to_another_directory() {
     let (work, home) = scratch("stdio-moves");
     let model = fake_model(&home.join("requests.jsonl"));
-    let _brains = Brains(home.clone());
     let there = work.join("那 边");
     for dir in [&work, &there] {
         std::fs::create_dir_all(dir.join(".edith")).unwrap();
@@ -369,7 +335,6 @@ fn stdio_moves_to_another_directory() {
 fn a_turn_cut_short_is_kept() {
     let (work, home) = scratch("cut");
     let model = fake_model(&home.join("requests.jsonl"));
-    let _brains = Brains(home.clone());
     let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     first.shake();
     first.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": "慢慢说", "kind": "user", "session": "new" } }));
@@ -404,7 +369,6 @@ fn a_turn_cut_short_is_kept() {
 fn work_sent_out_is_not_silently_lost() {
     let (work, home) = scratch("lost");
     let model = fake_model(&home.join("requests.jsonl"));
-    let _brains = Brains(home.clone());
     let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     first.shake();
     let say = |text: &str, session: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "sense", "params": { "text": text, "kind": "user", "session": session } });
@@ -451,7 +415,6 @@ fn work_sent_out_is_not_silently_lost() {
 fn words_waiting_their_turn_survive() {
     let (work, home) = scratch("waiting");
     let model = fake_model(&home.join("requests.jsonl"));
-    let _brains = Brains(home.clone());
     let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
     first.shake();
     let say = |id: u64, text: &str, session: &str, urgency: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "sense", "params": { "text": text, "kind": "user", "session": session, "urgency": urgency } });

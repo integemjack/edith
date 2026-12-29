@@ -17,20 +17,59 @@ pub fn fake(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fake").join(name)
 }
 
-/// 起假模型，读它挑的端口；测试结束时结束它
+/// 起假模型，读它挑的端口；测试结束时结束它，和用着它的大脑（自己起的脱离了测试进程，手上还有活的会一直等模型回来）
 pub struct FakeModel {
     child: Child,
     pub port: u16,
+    /// 用着它的大脑的 EDITH_HOME
+    home: Option<PathBuf>,
 }
 
 impl Drop for FakeModel {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.cut();
+        for entry in self.home.iter().flat_map(|home| registry(home)) {
+            kill(&entry["pid"]);
+        }
     }
 }
 
+/// log 放在 EDITH_HOME 里
 pub fn fake_model(log: &Path) -> FakeModel {
-    fake_server("model.py", &["0", &log.to_string_lossy()])
+    let mut model = fake_server("model.py", &["0", &log.to_string_lossy()]);
+    model.home = log.parent().map(Path::to_path_buf);
+    model
+}
+
+/// 在跑的大脑的登记
+pub fn registry(home: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_dir(home.join("instances"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        // 登记先写临时文件再改名：只认 .json
+        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|entry| serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok())
+        .collect()
+}
+
+/// 登记的这个大脑还在（没了的、号给了别的程序的不算）
+pub fn alive(pid: &serde_json::Value) -> bool {
+    let pid = pid.to_string();
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let said = Command::new("tasklist").args(["/NH", "/FI", "IMAGENAME eq edith.exe", "/FI", &filter]).output().unwrap();
+        return String::from_utf8_lossy(&said.stdout).contains(&pid);
+    }
+    let said = Command::new("ps").args(["-o", "comm=", "-p", &pid]).output().unwrap();
+    Path::new(String::from_utf8_lossy(&said.stdout).trim()).ends_with("edith")
+}
+
+/// 直接杀掉它，不给它收尾；本来就没了的回 false
+pub fn kill(pid: &serde_json::Value) -> bool {
+    let id = pid.to_string();
+    let (program, how) = if cfg!(windows) { ("taskkill", ["/F", "/PID", &id]) } else { ("kill", ["-s", "KILL", &id]) };
+    alive(pid) && Command::new(program).args(how).output().unwrap().status.success()
 }
 
 impl FakeModel {
@@ -42,7 +81,8 @@ impl FakeModel {
 
     /// 又通了：还在那个端口上
     pub fn back(&mut self, log: &Path) {
-        *self = fake_server("model.py", &[&self.port.to_string(), &log.to_string_lossy()]);
+        let mut again = fake_server("model.py", &[&self.port.to_string(), &log.to_string_lossy()]);
+        std::mem::swap(&mut self.child, &mut again.child);
     }
 }
 
@@ -57,7 +97,7 @@ pub fn fake_server(script: &str, arguments: &[&str]) -> FakeModel {
         .expect("起不了假模型（要 python3）");
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    FakeModel { port: line.trim().parse().expect("假模型没打出端口"), child }
+    FakeModel { port: line.trim().parse().expect("假模型没打出端口"), child, home: None }
 }
 
 /// 以前跑的留下的同名目录（一小时以前的）收掉：每跑一遍都留一批，攒几个星期就是十几 GB
