@@ -616,6 +616,17 @@ pub fn any_working() -> bool {
     sessions.iter().any(|session| crate::team::busy(session))
 }
 
+/// 手上的活（含派出去的子智能体）都停在那儿等着——批准、回答、密钥、额度、网，都记着的，换一个大脑接着等（again.rs）；没活也算。
+/// 还给的拿着时谁都等不到，拿着它退出就不会有做到一半的
+pub fn only_waits() -> Option<crate::draft::Standing> {
+    let standing = crate::draft::standing();
+    let sessions: Vec<(String, bool)> = SESSIONS.lock().unwrap().iter().map(|(session, state)| (session.clone(), state.working)).collect();
+    let still = |(session, working): &(String, bool)| {
+        (!working || standing.contains(&crate::sessions::going(session))) && crate::team::only_waits(session, &standing)
+    };
+    sessions.iter().all(still).then_some(standing)
+}
+
 /// 停下这个会话正在干的一轮（派出去的子智能体、工作流也停）；没在干返回 None。没轮到的也不干了：用户说的几句还给叫停的那边
 pub fn stop(session: &str) -> Option<Vec<String>> {
     let waited = awaits(session);

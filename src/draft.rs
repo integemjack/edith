@@ -12,10 +12,11 @@
 //! 派出去的子智能体也各记一份（team.rs、revive.rs），只为了停着时接得回来。它又往下派了、在等那几个的，最后一行是
 //! `{"awaits":{…}}`：样子同 paused，多一个 team（等的是哪几个）；等到了也接一行 `{"paused":null}`。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,9 +26,20 @@ use crate::mind;
 /// 回答的字攒多久写一次
 const EVERY: Duration = Duration::from_secs(1);
 
+/// 正停在那儿等着、大脑没了也接得着的那几份
+static STANDING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+pub type Standing = MutexGuard<'static, HashSet<PathBuf>>;
+
+/// 拿着的时候谁都等不到（等到了的卡在 [`Draft::go_on`]，还没记下来、没去做）：这时退出，下一个大脑照样停在那儿再问
+pub fn standing() -> Standing {
+    STANDING.lock().unwrap()
+}
+
 #[derive(Debug)]
 pub struct Draft {
     path: PathBuf,
+    /// 开头记了接着做要的（about）：停下来能接
+    lasts: bool,
     state: Mutex<State>,
 }
 
@@ -58,7 +70,7 @@ impl Draft {
     pub fn begin(path: PathBuf, start: usize, first: Value, about: Value) -> Option<Draft> {
         let file = hold(&path)?;
         file.set_len(0).ok()?;
-        let draft = Draft { path, state: Mutex::new(State::new(file, 0, 0)) };
+        let draft = Draft { path, lasts: about.is_object(), state: Mutex::new(State::new(file, 0, 0)) };
         draft.state.lock().unwrap().put(&[json!({ "start": start, "first": first, "about": about })]);
         Some(draft)
     }
@@ -114,6 +126,8 @@ impl Draft {
             paused["quota"] = live["quota"].clone();
         }
         state.put(&[json!({ "paused": paused })]);
+        drop(state);
+        self.stand();
     }
 
     /// 停下来等它派出去的这几个了
@@ -122,11 +136,21 @@ impl Draft {
         let mut awaits = state.stopped(Vec::new(), &json!({ "n": 0, "waiting": [] }));
         awaits["team"] = json!(team);
         state.put(&[json!({ "awaits": awaits })]);
+        drop(state);
+        self.stand();
+    }
+
+    fn stand(&self) {
+        if self.lasts {
+            standing().insert(self.path.clone());
+        }
     }
 
     /// 等到了：先写下来再去做，不会做了又问一遍
     pub fn go_on(&self) {
+        let mut standing = standing();
         self.state.lock().unwrap().put(&[json!({ "paused": null })]);
+        standing.remove(&self.path);
     }
 
     /// 做完、存好了（没调就没了的——没存成、中途崩了——留给下次读这段会话的接）
@@ -254,7 +278,7 @@ pub fn paused(path: PathBuf, history: &[Value]) -> Option<(Draft, Paused)> {
     let (paused, again) = halted(&String::from_utf8_lossy(&text), history)?;
     let mut state = State::new(file, paused.messages.len(), paused.events.len());
     state.put(&[again]);
-    Some((Draft { path, state: Mutex::new(state) }, paused))
+    Some((Draft { path, lasts: true, state: Mutex::new(state) }, paused))
 }
 
 /// 上一个大脑派出去的一个子智能体记的那份（team.rs）：认领来接着写。开头的 about；停在那儿的，还有停在哪
@@ -271,7 +295,7 @@ pub fn claim(path: PathBuf) -> Option<(Draft, Value, Option<Paused>)> {
     if let Some((_, again)) = &halted {
         state.put(std::slice::from_ref(again));
     }
-    Some((Draft { path, state: Mutex::new(state) }, about, halted.map(|(paused, _)| paused)))
+    Some((Draft { path, lasts: true, state: Mutex::new(state) }, about, halted.map(|(paused, _)| paused)))
 }
 
 /// 最后一行写着停在那儿、能接着做、存档还是停下时的样子；认领时再写一遍的那行（记着第几回了）
@@ -460,6 +484,41 @@ mod tests {
             over.store(true, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(lost, 0);
         });
+    }
+
+    #[test]
+    fn nobody_goes_on_while_it_is_leaving() {
+        let path = |name: &str| std::env::temp_dir().join(format!("edith-{name}-{}.going", uuid::Uuid::new_v4()));
+        let live = json!({ "n": 0, "events": [], "waiting": [{ "type": "approval" }] });
+        // 终端里打的接不回来，不算停着
+        let (mine, typed) = (path("leaving"), path("typed"));
+        let draft = std::sync::Arc::new(Draft::begin(mine.clone(), 0, json!({}), json!({ "input": {} })).unwrap());
+        let other = Draft::begin(typed.clone(), 0, json!({}), Value::Null).unwrap();
+        assert!(!standing().contains(&mine));
+        draft.pause(&live);
+        other.pause(&live);
+        let still = standing();
+        assert!(still.contains(&mine) && !still.contains(&typed));
+        // 这时点了「允许」：不往下做，盘上还是停着的，下一个大脑再问一遍
+        let (done, went) = std::sync::mpsc::channel();
+        let answered = draft.clone();
+        std::thread::spawn(move || {
+            answered.go_on();
+            done.send(()).unwrap();
+        });
+        assert!(went.recv_timeout(Duration::from_millis(300)).is_err());
+        let ends = |path: &Path| std::fs::read_to_string(path).unwrap().lines().last().unwrap().to_string();
+        if cfg!(unix) {
+            assert_ne!(ends(&mine), r#"{"paused":null}"#);
+        }
+        // 没走成的接着做
+        drop(still);
+        went.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!standing().contains(&mine));
+        if cfg!(unix) {
+            assert_eq!(ends(&mine), r#"{"paused":null}"#);
+        }
+        [&*draft, &other].iter().for_each(|draft| draft.done());
     }
 
     #[test]

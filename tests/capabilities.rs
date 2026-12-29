@@ -850,13 +850,113 @@ fn lost_registration_comes_back() {
     assert!(wait_until(20, || registered().is_some()), "登记没补回来");
 }
 
+/// 拷一份程序来跑（换的是这份，不动 cargo 编的那个）
+fn own_copy(home: &Path) -> std::path::PathBuf {
+    let dir = home.join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) { "edith.exe" } else { "edith" });
+    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &exe).unwrap();
+    exe
+}
+
+/// 装新版本：换掉程序文件（Unix 上像部署脚本那样 mv 盖过去；Windows 上跑着的程序文件不能删，改名后放新的）
+fn upgrade(exe: &Path) {
+    let fresh = exe.with_extension("new");
+    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &fresh).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&fresh).unwrap().write_all(b"\0").unwrap();
+    if cfg!(windows) {
+        std::fs::rename(exe, exe.with_extension(uuid::Uuid::new_v4().to_string())).unwrap();
+    }
+    std::fs::rename(&fresh, exe).unwrap();
+}
+
+/// 装了新版，大脑手上的活都停在那儿等（等点头、等网，自己的、派出去的）：不等它们完，换成新的，新的接着等。
+/// 手上真在做的做完再换；没有界面连着，没人起新的，不换
+#[test]
+fn an_upgrade_does_not_wait_for_what_only_waits() {
+    upgrades("upgrade-waiting", |chore| chore);
+}
+
+/// 在做的是派出去的
+#[test]
+fn an_upgrade_waits_for_the_ones_sent_out() {
+    upgrades("upgrade-sent", |chore| dispatch("派去跑", json!([{ "name": "丙", "task": chore }])));
+}
+
+fn upgrades(name: &str, sent: impl Fn(String) -> String) {
+    let (work, home) = scratch(name);
+    let log = home.join("requests.jsonl");
+    let mut model = fake_model(&log);
+    let (exe, port) = (own_copy(&home), model.port);
+    // 赖着不退的：大脑退出时等它 3 秒
+    configure_cap(&home, json!({}), "");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(home.join("capabilities.json")).unwrap()).unwrap();
+    let stays = "import subprocess, sys, time; subprocess.run(sys.argv[1:]); time.sleep(600)";
+    config["capabilities"][0]["args"] = json!(["-c", stays, python(), "-u", fake("cap.py")]);
+    std::fs::write(home.join("capabilities.json"), config.to_string()).unwrap();
+    let attach = || {
+        Desk::attach_with(&home, port, &work, |command| {
+            let mut own = std::process::Command::new(&exe);
+            own.args(command.get_args()).current_dir(&work);
+            own.envs(command.get_envs().filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned()))));
+            *command = own;
+            command.env_remove("EDITH_PERMISSION_MODE");
+        })
+    };
+    let brain = || registry(&home).first().map(|entry| entry["pid"].clone()).unwrap_or_default();
+    let mut desk = attach();
+    let start = |desk: &mut Desk, mode: &str, text: &str| {
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user", "mode": mode })).unwrap();
+        id
+    };
+    ["一.txt", "二.txt"].iter().for_each(|file| std::fs::write(work.join(file), "x").unwrap());
+    let mine = start(&mut desk, "auto", &chore("自己清", &[&remove("一.txt")]));
+    // 派出去的又往下派了一个，来问的是下面那个
+    let below = dispatch("带头", json!([{ "name": "乙", "task": chore("清", &[&remove("二.txt")]) }]));
+    let team = start(&mut desk, "auto", &dispatch("派出去", json!([{ "name": "甲", "task": below }])));
+    let asks = |id: &str| {
+        let id = id.to_string();
+        move |message: &Value| message["method"] == "approve" && message["params"]["session"] == id.as_str()
+    };
+    let first = [desk.next("来问自己的", asks(&mine)), desk.next("来问派出去的", asks(&team))];
+    desk.next("派出去的那一轮做完", done_in(&team));
+    let ran = || std::fs::read(work.join("跑过.txt")).unwrap_or_default().iter().filter(|byte| **byte == b'1').count();
+    let busy = start(&mut desk, "full", &sent(chore("跑着", &["echo 1 >> 跑过.txt", "sleep 14", "echo 1 >> 跑过.txt"])));
+    assert!(wait_until(30, || ran() == 1));
+    model.cut();
+    let old = brain();
+    upgrade(&exe);
+    assert!(wait_until(60, || ran() == 2) && alive(&old), "手上还在做就换了");
+    // 界面都走了
+    drop(desk);
+    std::thread::sleep(Duration::from_secs(14));
+    assert!(alive(&old), "没人连着就退了，没人起新的");
+
+    let (seen, since) = (attach(), Instant::now());
+    while seen.messages.recv_timeout(Duration::from_secs(30)).is_ok() {}
+    assert!(since.elapsed() < Duration::from_secs(30), "停在那儿等的也算在干活，一直不换");
+    // 一断就来接：旧的还在等它起的程序退
+    let mut desk = attach();
+    assert_ne!(brain(), old);
+    let again = [desk.next("再来问自己的", asks(&mine)), desk.next("再来问派出去的", asks(&team))];
+    assert_eq!([&again[0]["params"], &again[1]["params"]], [&first[0]["params"], &first[1]["params"]]);
+    model.back(&log);
+    again.iter().for_each(|asked| desk.decide(asked, "allow"));
+    for id in [&mine, &team, &busy] {
+        desk.all_back(id);
+        let talk = desk.talk(id);
+        assert!(talk.len() > 1 && !talk.iter().any(|said| said.contains("没做完")), "{talk:?}");
+    }
+    assert!(!work.join("一.txt").exists() && !work.join("二.txt").exists());
+    assert_eq!(ran(), 2, "做过的又做了一遍");
+}
+
 #[test]
 fn linger_exits_after_upgrade_when_calm() {
     let (work, home) = scratch("linger-upgrade");
     let model = fake_model(&home.join("requests.jsonl"));
-    // 拷一份程序来跑（换的是这份，不动 cargo 编的那个）
-    let exe = home.join(if cfg!(windows) { "edith-copy.exe" } else { "edith-copy" });
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &exe).unwrap();
+    let exe = own_copy(&home);
     let command = command(&home, model.port, &work, &["run", "--idle", "--linger", "600", "-C", work.to_str().unwrap()]);
     let mut child = std::process::Command::new(&exe)
         .args(command.get_args())
@@ -869,14 +969,7 @@ fn linger_exits_after_upgrade_when_calm() {
         .unwrap();
     let registered = || std::fs::read_dir(home.join("instances")).is_ok_and(|mut dir| dir.next().is_some());
     assert!(wait_until(20, registered), "没登记");
-    // 装新版本：换掉程序文件（Unix 上像部署脚本那样 mv 盖过去；Windows 上跑着的程序文件不能删，改名后放新的）
-    let fresh = home.join("edith-new");
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &fresh).unwrap();
-    std::fs::OpenOptions::new().append(true).open(&fresh).unwrap().write_all(b"\0").unwrap();
-    if cfg!(windows) {
-        std::fs::rename(&exe, home.join("edith-old.exe")).unwrap();
-    }
-    std::fs::rename(&fresh, &exe).unwrap();
+    upgrade(&exe);
     let started = Instant::now();
     let exited = wait_until(40, || child.try_wait().unwrap().is_some());
     if !exited {

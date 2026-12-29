@@ -17,6 +17,10 @@ fn going(session: &str) -> PathBuf {
     home::project_dir().join("agents").join(session).join("going")
 }
 
+pub(super) fn path(agent: &Agent) -> PathBuf {
+    going(&agent.session).join(&agent.id)
+}
+
 /// 从头开始，还是接着上次停下的
 pub(super) enum Start {
     New(String),
@@ -34,9 +38,8 @@ pub(super) fn note_down(agent: &Agent, group: &str, plan: Value) {
         "history": *agent.history.lock().unwrap(), "round": agent.transcript.lock().unwrap().len(),
         "request": mind::request_of(&agent.session), "cuts": mind::cuts_of(&agent.session), "group": group, "plan": plan,
     });
-    let dir = going(&agent.session);
-    let _ = std::fs::create_dir_all(&dir);
-    *agent.draft.lock().unwrap() = Draft::begin(dir.join(&agent.id), 0, json!({}), about).map(Arc::new);
+    let _ = std::fs::create_dir_all(going(&agent.session));
+    *agent.draft.lock().unwrap() = Draft::begin(path(agent), 0, json!({}), about).map(Arc::new);
 }
 
 /// 交回了：账上划掉，记的那份删掉

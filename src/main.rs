@@ -570,12 +570,14 @@ fn run(options: Options) -> Result<(), String> {
     // 闲着（没有连接、没在干活）够久了就收拾好退出
     let mut idle_since = std::time::Instant::now();
     // 程序文件换了（升级装了新版本）、手上没活一阵了：也退出，下次交话时起的就是新版本
-    // （不然客户端一直连着，这个大脑一直是旧版本，升级装上的修复都不生效）
+    // （不然客户端一直连着，这个大脑一直是旧版本，升级装上的修复都不生效）。
+    // 手上的都停在那儿等人、等额度、等网的也不等它们完（可能等一夜）：连着的界面马上起一个新的，新的接着等；没人连着就守着，不然没人叫它起来
+    let calm = || mind::only_waits().filter(|_| capabilities::visitors() > 0 || !mind::any_working());
     let mut calm_since = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let working = mind::any_working();
-        if working {
+        if calm().is_none() {
             calm_since = std::time::Instant::now();
         }
         if capabilities::visitors() > 0 || working {
@@ -587,9 +589,10 @@ fn run(options: Options) -> Result<(), String> {
         if calm_since.elapsed().as_secs() >= UPGRADE_CALM_SECONDS
             && built.is_some()
             && exe.as_deref().and_then(build_stamp) != built
-            && !mind::any_working()
+            && let Some(still) = calm()
         {
-            eprintln!("程序文件换成了新版本、手上没活：退出（下次用时起新的）");
+            eprintln!("程序文件换成了新版本、手上没有在做的：退出（下次用时起新的）");
+            std::mem::forget(still);
             shutdown(0);
         }
     }

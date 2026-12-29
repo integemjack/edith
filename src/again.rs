@@ -164,9 +164,10 @@ pub fn pick_up() {
     }
 }
 
-/// 上一个刚被结束的话，连不上它了、它锁着的还要过一会儿才放开：等一等，不然当成别人正在做，落下了
+/// 上一个刚被结束、刚让位（换了新版本）的话，连不上它了、它锁着的还要过一会儿才放开——它起的程序赖着不退的等 3 秒
+/// （capabilities::finish）：等一等，不然当成别人正在做，落下了
 fn let_go(ids: &[String]) {
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + Duration::from_secs(5);
     let held = |id: &String| crate::draft::busy(&sessions::going(id)) || crate::draft::busy(&sessions::ledger(id)) || crate::team::held(id);
     while ids.iter().any(held) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));

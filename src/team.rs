@@ -307,6 +307,13 @@ pub fn busy(session: &str) -> bool {
     out(session) > 0
 }
 
+/// 没交回的都停在那儿等着（见 mind::only_waits）
+pub fn only_waits(session: &str, standing: &HashSet<PathBuf>) -> bool {
+    let agents = AGENTS.lock().unwrap();
+    let mut running = agents.values().filter(|agent| agent.session == session && *agent.state.lock().unwrap() == State::Running).peekable();
+    !busy(session) || running.peek().is_some() && running.all(|agent| standing.contains(&revive::path(agent)))
+}
+
 /// 还有几件没交回
 pub fn out(session: &str) -> usize {
     PENDING.lock().unwrap().get(session).copied().unwrap_or(0)
