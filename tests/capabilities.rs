@@ -2262,10 +2262,7 @@ fn the_same_words_are_said_once() {
         }
     };
     // 在做：再来、再补充一遍、再来那句补充，都只算一遍
-    let slow = format!(
-        "调用工具 run_shell 参数 {}",
-        json!({ "command": if cfg!(windows) { "ping -n 3 127.0.0.1 >nul & rem 1号" } else { "sleep 1.5 # 1号" } })
-    );
+    let slow = format!("调用工具 run_shell 参数 {}", json!({ "command": "sleep 2 # 1号" }));
     desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
     let first = {
         let mut one = words(&slow, "one");
@@ -4699,10 +4696,7 @@ fn a_word_that_comes_while_it_writes_up_is_still_heard() {
 fn waiting_words_outlive_the_brain() {
     let (work, home) = scratch("words-outlive");
     let model = fake_model(&home.join("requests.jsonl"));
-    let slow = |mark: &str| {
-        let command = if cfg!(windows) { format!("ping -n 30 127.0.0.1 >nul & rem {mark}") } else { format!("sleep 30 # {mark}") };
-        format!("调用工具 run_shell 参数 {}", json!({ "command": command }))
-    };
+    let slow = |mark: &str| format!("调用工具 run_shell 参数 {}", json!({ "command": format!("sleep 30 # {mark}") }));
     let mut desk = Desk::attach(&home, model.port, &work);
     let mut ids = Vec::new();
     for mark in ["甲", "乙", "丙"] {
