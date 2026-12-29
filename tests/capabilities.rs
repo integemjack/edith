@@ -2412,6 +2412,90 @@ fn what_was_allowed_for_the_session_lasts() {
     }
 }
 
+/// 已经在等点头的：改选了权限，照新的不用问的不等了、直接做；还要问的接着等，别的会话的不动
+#[test]
+fn what_waits_follows_the_mode() {
+    let (work, home) = scratch("mode-waiting");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let mut desk = desk_that_asks(&home, model.port, &work);
+    std::fs::create_dir_all(work.join("旧的")).unwrap();
+    std::fs::write(work.join(".env"), "KEY=1").unwrap();
+    let remove = if cfg!(windows) { "Remove-Item -Recurse -Force 旧的" } else { "rm -rf 旧的" };
+    let shell = |command: &str| json!([{ "name": "run_shell", "arguments": { "command": command } }]);
+    let secret = json!([{ "name": "read_file", "arguments": { "path": ".env" } }]);
+    let each = [("甲", shell("echo 1 > 甲.txt")), ("乙", shell(remove)), ("丙", secret)];
+    let tasks: Vec<Value> = each.iter().map(|(name, todo)| json!({ "name": name, "task": format!("一起做 {todo}") })).collect();
+    let asks = |message: &Value| message["method"] == "approve";
+    let start = |desk: &mut Desk, text: String| {
+        let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+        desk.ask("sessions.prefs", json!({ "id": id, "mode": "plan" })).unwrap();
+        desk.ask("sense", json!({ "session": id, "text": text, "kind": "user", "mode": "plan" })).unwrap();
+        id
+    };
+    let other = start(&mut desk, format!("一起做 {}", shell("echo 2 > 别的.txt")));
+    let aside = desk.next("别的会话来问", asks);
+    let id = start(&mut desk, format!("按活派活 {}", json!(tasks)));
+    let asked: Vec<Value> = (0..3).map(|_| desk.next("都来问", asks)).collect();
+    let one = |what: &str| asked.iter().find(|one| one["params"]["target"].as_str().unwrap().contains(what)).unwrap()["params"].clone();
+    let (first, second, third) = (one("甲.txt"), one("旧的"), one(".env"));
+    let gone = |which: &Value| {
+        let which = which["agent"].clone();
+        move |message: &Value| message["method"] == "approve.cancel" && message["params"]["agent"] == which
+    };
+    // 「自动」：删除的、敏感的还要问
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "auto" })).unwrap();
+    let next = desk.next("放行的卡片收掉", |message| message["method"] == "approve.cancel");
+    assert!(gone(&first)(&next), "{next}");
+    // 「完全」：别的程序直接改了 friday.json、没跟大脑说的也算；敏感的照样等，deny 拦着的不放
+    let set = |permissions: Value| std::fs::write(home.join("config.json"), json!({ "permissions": permissions }).to_string()).unwrap();
+    set(json!({ "deny": [format!("run_shell({remove})")] }));
+    let path = home.join("friday.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    kept["settings"][id.to_lowercase()]["permissionMode"] = json!("full");
+    std::fs::write(&path, kept.to_string()).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(work.join("旧的").exists());
+    set(json!({}));
+    let next = desk.next("放行的卡片收掉", |message| message["method"] == "approve.cancel");
+    assert!(gone(&second)(&next), "{next}");
+    assert!(wait_until(SLOW.as_secs(), || work.join("甲.txt").exists() && !work.join("旧的").exists()));
+    std::thread::sleep(Duration::from_millis(1200));
+    let rows = desk.ask("sessions.list", json!({})).unwrap();
+    let row = |id: &str| rows.as_array().unwrap().iter().find(|row| row["id"] == *id).unwrap().clone();
+    assert_eq!(row(&id)["asking"].as_array().unwrap().len(), 1, "{rows}");
+    assert!(row(&other)["waiting"][0]["data"]["waiting"] == true && !work.join("别的.txt").exists(), "{rows}");
+    let asked = asked.iter().find(|one| one["params"]["agent"] == third["agent"]).unwrap();
+    desk.decide(asked, "deny");
+    desk.all_back(&id);
+    // 设置里加了一条不用问的，等着的也算
+    set(json!({ "allow": ["run_shell(echo 2*)"] }));
+    desk.next("做完", done_in(&other));
+    assert!(work.join("别的.txt").exists(), "{aside}");
+}
+
+/// 用户配的钩子说一定要问的：选了「完全」也问，等着时改选了还是等
+#[test]
+fn what_a_hook_asks_waits_in_any_mode() {
+    let (work, home) = scratch("hook-asks");
+    let model = fake_model(&home.join("requests.jsonl"));
+    let change = |command: &mut std::process::Command| _ = command.env_remove("EDITH_PERMISSION_MODE");
+    let mut desk = Desk::attach_saying(&home, model.port, &work, change, json!({ "hooks": ["PreToolUse"] }));
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    let run = r#"调用工具 run_shell 参数 {"command":"echo 1 > 问过.txt"}"#;
+    desk.ask("sense", json!({ "session": id, "text": run, "kind": "user", "mode": "full" })).unwrap();
+    let hook = desk.next("问钩子", |message| message["method"] == "hook");
+    let reply = json!({ "permissionDecision": "ask", "permissionDecisionReason": "先看一眼" });
+    desk.write(json!({ "jsonrpc": "2.0", "id": hook["id"], "result": reply }));
+    let asked = desk.next("来问", |message| message["method"] == "approve");
+    assert!(asked["params"]["summary"].as_str().unwrap().contains("（钩子：先看一眼）"), "{asked}");
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!work.join("问过.txt").exists());
+    desk.decide(&asked, "allow");
+    desk.next("做完", done_in(&id));
+    assert!(work.join("问过.txt").exists());
+}
+
 /// 停在那儿等批准时大脑没了：再起来还是问同一件，做过的不重做，排着的照旧排着；答题、填密钥、等额度也一样
 #[test]
 fn what_waits_for_the_person_outlives_the_brain() {
@@ -3806,6 +3890,10 @@ fn what_a_guest_asked_for_outlives_the_brain() {
     let again = desk.next("客人的再来问", asks);
     assert_eq!(again["params"], first["params"]);
     assert_eq!(elsewhere(&mut desk, &again), false);
+    // 会话上选的权限不管客人的
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(there("甲.txt"));
     desk.decide(&again, "allow");
     assert!(wait_until(30, || answers().iter().any(|answer| answer.starts_with("第二句"))), "{:?}", answers());
     assert!(!there("甲.txt"));

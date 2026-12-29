@@ -415,7 +415,7 @@ EDITH 问能批准的人：这一轮是这个能力交来的、它声明了 `app
 能批准的全权连接有几个（几个 Friday 客户端开着）就都问，等着的时候才连上来的也问，谁先答算谁的；其余的收一条 `approve.cancel`（通知 `{session, call, agent}`），把待确认收掉。
 
 回话：`{"decision": "allow" | "always" | "deny", "reason"?: "…"}`。`always`：这个会话里同类的都行，放开的是什么就是请求里的 `always` 那句（命令是这一条，网页是这个网站，写和改是这个项目里的文件），
-同一段会话里等着的同类也一起放行（它们各收一条 `approve.cancel`），以后在 `sessions.prefs` 的 `allowed` 里看得到、收得回；`deny` 的 `reason` 交给模型。
+同一段会话里等着的同类也一起放行（它们各收一条 `approve.cancel`；等着时在 `sessions.prefs` 改选了权限、照新的不用问的也是这样），以后在 `sessions.prefs` 的 `allowed` 里看得到、收得回；`deny` 的 `reason` 交给模型。
 不限时，人走开多久回来都还能点；这一轮被停下就不等了。没人能批的就不做——`edith run`（一直开着的大脑）例外：等能批准的连上来再问它，
 问着的那个断了也接着等下一个，Friday 客户端关了再打开、换一台设备连上来照样能批。命令行接上来跑的（`edith attach "…"`，多半是脚本在等它退出）
 没有能批准的界面连着时只等 10 分钟，开始等时推一条 `notice`。子智能体的时限（`deadline_seconds`）等批准时不走。

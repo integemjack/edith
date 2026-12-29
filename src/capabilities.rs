@@ -2070,12 +2070,10 @@ pub fn glance(since: Instant) -> Duration {
     Duration::from_millis(if since.elapsed().as_secs() < 5 { 100 } else { 500 })
 }
 
-/// 请能力批准（approve 请求）。who：只问这一个（交话的那个能力）；None：问全部能批准的全权能力
-pub fn ask_approval(who: Option<&str>, request: &Value, cancel: &AtomicBool) -> Option<crate::approval::Decision> {
+/// 请能力批准（approve 请求）：问全部能批准的全权能力。elsewhere：别处替用户答了、改了权限不用问了
+pub fn ask_approval(request: &Value, elsewhere: crate::approval::Elsewhere, cancel: &AtomicBool) -> Option<crate::approval::Decision> {
     use crate::approval::Decision;
-    let can = |capability: &Capability| capability.approves && capability.full() && who.is_none_or(|who| capability.name == who);
-    // 别处替用户答了（approvals.resolve）：算它的
-    let elsewhere = || crate::approval::take_answer(request);
+    let can = |capability: &Capability| capability.approves && capability.full();
     first_answer(can, "approve", request, cancel, elsewhere, |name, reply| match reply {
         Ok(result) => Decision::parse(&result),
         Err(error) => Decision::Deny(format!("「{name}」没答上：{error}")),

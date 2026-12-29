@@ -10,11 +10,13 @@
 //! （`edith attach` 接上来的终端就是一个）。权限不全的连接（中转的远程设备）自己不能批自己的。没人能批就不做。
 //!
 //! 不问：`--auto`（或环境变量 `EDITH_PERMISSION_MODE=auto`、`~/.edith/config.json` 的 `permissions.mode: "auto"`）；
-//! `permissions.allow` 里的规则；这个会话里答过「都行」的（记在会话的设置里，重启了也算；同时等着的同类一起放行）。
+//! `permissions.allow` 里的规则；这个会话里答过「都行」的（记在会话的设置里，重启了也算）。
+//! 问着的时候改了这些、改选了权限，照新的不用问了的就不等了，直接做（钩子一定要问的除外）。
 //! `permissions.deny` 的规则什么时候都挡。
 //! 规则写法：`工具名` 或 `工具名(目标)`，目标末尾 `*` 按前缀：`run_shell(git status*)`、`fetch_url(github.com)`、`write_file`（见 rule.rs）。
 //! 只认全局的 config.json：项目里的配置不能替你放开权限。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -40,14 +42,7 @@ static ALONE: LazyLock<Duration> = LazyLock::new(|| {
 
 /// 2026-11-25 正在等批准的（键 waiting_key）→ 别处替用户答的决定（approvals.resolve：Friday 助手按设置自己批、用户在聊天工具里点了批准）。
 /// 等着的那件（ask）和问审批人的循环（capabilities::ask_approval）都看它，谁先到算谁的；问着的 Friday 客户端照样收 approve.cancel
-static ANSWERED: LazyLock<Mutex<HashMap<String, Waiting>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[derive(Default)]
-struct Waiting {
-    answer: Option<Decision>,
-    /// 等的是什么：同一段会话里别的那件答了「都行」、管得到它的一起放行。钩子一定要问的不记
-    need: Option<Need>,
-}
+static ANSWERED: LazyLock<Mutex<HashMap<String, Option<Decision>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 一件待批准的键：会话 / 工具调用 / 子 Agent（主智能体的为空）
 pub fn waiting_key(session: &str, call: &str, agent: &str) -> String {
@@ -61,8 +56,8 @@ fn request_key(request: &Value) -> String {
 /// 别处替用户答一件正在等的（approvals.resolve）：答上了回 true；没在等（答过了、没这件）回 false
 pub fn resolve(session: &str, call: &str, agent: &str, decision: Decision) -> bool {
     match ANSWERED.lock().unwrap().get_mut(&waiting_key(session, call, agent)) {
-        Some(waiting) if waiting.answer.is_none() => {
-            waiting.answer = Some(decision);
+        Some(answer) if answer.is_none() => {
+            *answer = Some(decision);
             true
         }
         _ => false,
@@ -82,7 +77,7 @@ pub fn expect(session: &str, call: &str, agent: &str, on: bool) {
 
 /// 这件有没有被别处答了（拿走），或者用户没点、另外说了话。子智能体等着的不看：那句是跟主智能体说的
 pub fn take_answer(request: &Value) -> Option<Decision> {
-    let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.answer.take();
+    let answered = ANSWERED.lock().unwrap().get_mut(&request_key(request))?.take();
     answered.or_else(|| spoke(request).then_some(Decision::Instead))
 }
 
@@ -101,6 +96,9 @@ pub fn wait_for_approver() {
 pub fn lasts(origin: &str) -> bool {
     WAIT_FOR_APPROVER.load(Ordering::Relaxed) && !origin.starts_with("terminal")
 }
+
+/// 问着的时候隔一会儿看一眼：不用问他了没有
+pub type Elsewhere<'a> = &'a dyn Fn() -> Option<Decision>;
 
 /// 怎么答的
 #[derive(Debug, Clone, PartialEq)]
@@ -245,7 +243,7 @@ fn said_so(session: &str, need: &Need) -> bool {
     kept.iter().chain(&crate::desk::allowed(session)).any(|rule| rule.covers(&need.tool, &need.target, need.guarded()))
 }
 
-/// 答了「都行」：记下，正等着的同类一起放行
+/// 答了「都行」：记下。正等着的同类看到了自己放行（news）
 fn remember(context: &Context, rule: &Rule) {
     let session = context.session.as_str();
     let shown = context.tools == Tools::All && crate::sessions::owner_of(session).is_empty();
@@ -254,12 +252,21 @@ fn remember(context: &Context, rule: &Rule) {
     } else {
         SESSION_RULES.lock().unwrap().entry(session.to_string()).or_default().push(rule.clone());
     }
-    for (_, waiting) in ANSWERED.lock().unwrap().iter_mut().filter(|(key, _)| key.starts_with(&format!("{session}/"))) {
-        let same = waiting.need.as_ref().is_some_and(|need| rule.covers(&need.tool, &need.target, need.guarded()));
-        if same && waiting.answer.is_none() {
-            waiting.answer = Some(Decision::Allow);
-        }
-    }
+}
+
+/// 管要不要问的那些现在什么样：会话上选的（friday.json）、设置（config.json）、没往设置里记的「都行」
+type Rules = ([Option<(std::time::SystemTime, u64)>; 2], usize);
+
+/// 上回看过以后变了没有（seen 记着上回的）。刚写过的文件不算看过：有的盘一秒里写两回，修改时间是一样的
+fn news(session: &str, seen: &Cell<Option<Rules>>) -> bool {
+    let files = ["friday.json", "config.json"].map(|name| {
+        let file = std::fs::metadata(home::dir().join(name)).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    });
+    let settled = files.iter().flatten().all(|(at, _)| at.elapsed().is_ok_and(|age| age > Duration::from_secs(2)));
+    let kept = SESSION_RULES.lock().unwrap().get(session).map_or(0, Vec::len);
+    let now = settled.then_some((files, kept));
+    seen.replace(now) != now || now.is_none()
 }
 
 pub fn expand_home(text: &str) -> String {
@@ -487,6 +494,25 @@ pub fn free(name: &str, arguments: &Map<String, Value>, cwd: &Path, mode: Option
             || grants.iter().any(|grant| grant.allows(name, &need.target, cwd)))
 }
 
+/// 照现在选的权限、规则，不用问就能做的：里面是许不许访问本机 / 内网
+fn open(need: &Need, arguments: &Map<String, Value>, cwd: &Path, context: &Context, guest: bool) -> Option<bool> {
+    if auto() {
+        return Some(!guest);
+    }
+    // 完全权限的，本机 / 内网也照开（跳转过去的也是）；敏感的文件照样问
+    let mode = context.mode();
+    let full = mode.as_deref() == Some("full");
+    if !guest && (full || !need.private_network) && !need.sensitive && mode_allows(&need.tool, arguments, mode.as_deref(), need.stop) {
+        return Some(full);
+    }
+    // 用户这一轮打的命令（allowed-tools）放开了的
+    let granted = || context.grants.iter().any(|grant| grant.allows(&need.tool, &need.target, cwd));
+    if !guest && !need.sensitive && !need.private_network && granted() {
+        return Some(false);
+    }
+    (allowed(need) || said_so(&context.session, need)).then_some(!guest && need.private_network)
+}
+
 /// 用工具之前：要批准的去问；不许做返回原因（交给模型）。Ok 里是许不许访问本机 / 内网（fetch_url 每一跳都看）
 pub fn check(
     call: &str,
@@ -531,26 +557,8 @@ pub fn check(
     if forced && !verdict.reason.is_empty() {
         need.summary = format!("{}（钩子：{}）", need.summary, verdict.reason);
     }
-    if !forced && auto() {
-        return Ok(!guest);
-    }
-    // 完全权限的，本机 / 内网也照开（跳转过去的也是）；敏感的文件照样问
-    let mode = context.mode();
-    let full = mode.as_deref() == Some("full");
-    if !forced && !guest && (full || !need.private_network) && !need.sensitive && mode_allows(name, arguments, mode.as_deref(), need.stop) {
-        return Ok(full);
-    }
-    // 用户这一轮打的命令（allowed-tools）放开了的
-    if !forced
-        && !guest
-        && !need.sensitive
-        && !need.private_network
-        && context.grants.iter().any(|grant| grant.allows(name, &need.target, cwd))
-    {
-        return Ok(false);
-    }
-    if !forced && (allowed(&need) || said_so(&context.session, &need)) {
-        return Ok(!guest && need.private_network);
+    if !forced && let Some(near) = open(&need, arguments, cwd, context, guest) {
+        return Ok(near);
     }
     let request = json!({
         "session": context.session,
@@ -582,8 +590,17 @@ pub fn check(
     }
     approval("waiting", json!(true));
     let held = context.hold(json!({ "type": "approval", "data": about("waiting", json!(true)) }));
-    let asked = ask(&request, (!forced).then_some(&need), &context.origin, guest, cancel)
-        .or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
+    // 等着时别处替他答了；或者改选了权限、放开了规则，照新的不用问了
+    let (seen, near) = (Cell::new(None), Cell::new(need.private_network));
+    let elsewhere = || {
+        take_answer(&request).or_else(|| {
+            let look = !forced && news(&context.session, &seen) && denied(&need).is_none();
+            near.set(look.then(|| open(&need, arguments, cwd, context, guest)).flatten()?);
+            Some(Decision::Allow)
+        })
+    };
+    let asked =
+        ask(&request, &elsewhere, &context.origin, guest, cancel).or_else(|| (!guest && spoke(&request)).then_some(Decision::Instead));
     drop(held);
     match &asked {
         None => approval("waiting", json!(false)),
@@ -597,7 +614,7 @@ pub fn check(
         )
     })?;
     match decision {
-        Decision::Allow => Ok(need.private_network),
+        Decision::Allow => Ok(near.get()),
         Decision::Always => {
             remember(context, &need.always);
             Ok(need.private_network)
@@ -615,30 +632,30 @@ fn instead(summary: &str) -> String {
 }
 
 /// 问谁（见 ask_once）；一直开着的大脑没人能批时等一个连上来（问着的断了也接着等），等到这一轮被停下；命令行里跑的只等 ALONE
-fn ask(request: &Value, need: Option<&Need>, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
+fn ask(request: &Value, elsewhere: Elsewhere, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
     // 等着时别处能替用户答（approvals.resolve）；客人的不行（客人不能替自己放开审批）
     let key = request_key(request);
     if !guest {
-        ANSWERED.lock().unwrap().entry(key.clone()).or_default().need = need.cloned();
+        ANSWERED.lock().unwrap().entry(key.clone()).or_default();
     }
-    let decision = ask_waiting(request, origin, guest, cancel);
+    let decision = ask_waiting(request, elsewhere, origin, guest, cancel);
     ANSWERED.lock().unwrap().remove(&key);
     decision
 }
 
-fn ask_waiting(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
+fn ask_waiting(request: &Value, elsewhere: Elsewhere, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
     let from_terminal = origin.starts_with("terminal");
     let mut alone = Instant::now();
     let mut told = false;
     loop {
-        if let Some(decision) = take_answer(request) {
+        if let Some(decision) = elsewhere() {
             return Some(decision);
         }
         let asked = Instant::now();
-        if let Some(decision) = ask_once(request, origin, guest, cancel) {
+        if let Some(decision) = ask_once(request, elsewhere, origin, guest, cancel) {
             return Some(decision);
         }
-        if let Some(decision) = take_answer(request) {
+        if let Some(decision) = elsewhere() {
             return Some(decision);
         }
         // 刚才有人能批、断了：从这会儿算起
@@ -664,23 +681,23 @@ fn ask_waiting(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) 
 }
 
 /// 问一次：这一轮的来源能批就问它；不然终端；不然别的能批准的全权能力。都没有（或问着的断了）返回 None
-fn ask_once(request: &Value, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
+fn ask_once(request: &Value, elsewhere: Elsewhere, origin: &str, guest: bool, cancel: &AtomicBool) -> Option<Decision> {
     if origin.is_empty() && terminal_ready() {
-        return terminal(request, cancel);
+        return terminal(request, elsewhere, cancel);
     }
     // 交话的能力能批：问全部能批准的（同一台的几个 Friday 客户端都显示待确认，谁先答算谁的）
     if !guest
         && !origin.is_empty()
         && crate::capabilities::can_approve(origin)
-        && let Some(decision) = crate::capabilities::ask_approval(None, request, cancel)
+        && let Some(decision) = crate::capabilities::ask_approval(request, elsewhere, cancel)
     {
         return Some(decision);
     }
     if terminal_ready() {
-        return terminal(request, cancel);
+        return terminal(request, elsewhere, cancel);
     }
     // 别的能批准的全权能力（客人自己不能批自己的）
-    crate::capabilities::ask_approval(None, request, cancel)
+    crate::capabilities::ask_approval(request, elsewhere, cancel)
 }
 
 // MARK: - 终端里批
@@ -714,7 +731,7 @@ pub fn prompt_text(summary: &str) -> String {
     format!("\x1b[33m要批准吗：{summary}\x1b[0m\n  y 这次行 · a 这个会话里同类的都行 · n 不行（n 后面可以写原因）> ")
 }
 
-fn terminal(request: &Value, cancel: &AtomicBool) -> Option<Decision> {
+fn terminal(request: &Value, elsewhere: Elsewhere, cancel: &AtomicBool) -> Option<Decision> {
     let _turn = ONE_AT_A_TIME.lock().unwrap();
     let (sender, receiver) = mpsc::channel();
     *PENDING.lock().unwrap() = Some(sender);
@@ -732,8 +749,8 @@ fn terminal(request: &Value, cancel: &AtomicBool) -> Option<Decision> {
             eprintln!();
             return Some(Decision::Deny("没等到回答".into()));
         }
-        // 别的界面里答了、说了话
-        if let Some(decision) = take_answer(request) {
+        // 别的界面里答了、说了话，改了权限
+        if let Some(decision) = elsewhere() {
             PENDING.lock().unwrap().take();
             eprintln!();
             return Some(decision);
@@ -750,7 +767,7 @@ mod tests {
         // approvals.resolve：只有正在等的那件能被别处答；答过一次就不能再答；等着的拿走这个决定
         let request = json!({ "session": "s-resolve", "call": "call_1", "agent": null });
         assert!(!resolve("s-resolve", "call_1", "", Decision::Allow), "没在等");
-        ANSWERED.lock().unwrap().insert(request_key(&request), Waiting::default());
+        ANSWERED.lock().unwrap().insert(request_key(&request), None);
         assert!(resolve("s-resolve", "call_1", "", Decision::Deny("先别删".into())));
         assert!(!resolve("s-resolve", "call_1", "", Decision::Allow), "已经答过了");
         assert!(!resolve("s-resolve", "call_2", "", Decision::Allow), "不是这件");
@@ -850,6 +867,36 @@ mod tests {
         let browse = |mode: &str| go(mode, "friday__browser_navigate", json!({ "url": near }), Tools::All, need.clone());
         assert!(browse("full").is_ok() && browse("auto").is_err());
         assert!(go("full", "read_file", json!({ "path": home.join(".env") }), Tools::All, None).is_err());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// 等着时改了设置：看得出来；没改的过一会儿就不再重新判
+    #[test]
+    fn notices_changed_rules() {
+        let _home = crate::home::own_home();
+        let home = std::env::temp_dir().join(format!("edith-news-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", &home) };
+        let seen = Cell::new(None);
+        assert!(news("s-news", &seen) && !news("s-news", &seen), "还没有设置：看一回就够");
+        SESSION_RULES.lock().unwrap().insert("s-news".into(), vec![Rule::new("run_shell", "ls")]);
+        assert!(news("s-news", &seen) && !news("s-news", &seen), "没往设置里记的「都行」");
+        let file = home.join("friday.json");
+        let write = |age: u64| {
+            std::fs::write(&file, "{}").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        };
+        write(60);
+        assert!(news("s-news", &seen) && !news("s-news", &seen));
+        // 刚写过的接着看：同一秒里可能又改
+        write(0);
+        assert!(news("s-news", &seen) && news("s-news", &seen));
+        SESSION_RULES.lock().unwrap().remove("s-news");
         let _ = std::fs::remove_dir_all(home);
     }
 
