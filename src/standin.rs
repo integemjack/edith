@@ -115,13 +115,20 @@ struct One {
     agent: Option<String>,
     /// 用户叫它现在再试
     nudged: AtomicBool,
+    /// 叫它换成这个接着做（用哪个不记在会话上的：助手）
+    engine: Mutex<Option<String>>,
 }
 
 /// 在等额度（丢掉就是不等了）
 pub struct Waiting(Arc<One>);
 
 pub fn wait(session: &str, agent: Option<&str>) -> Waiting {
-    let one = Arc::new(One { session: session.to_string(), agent: agent.map(str::to_string), nudged: AtomicBool::new(false) });
+    let one = Arc::new(One {
+        session: session.to_string(),
+        agent: agent.map(str::to_string),
+        nudged: AtomicBool::new(false),
+        engine: Mutex::new(None),
+    });
     WAITING.lock().unwrap().push(one.clone());
     Waiting(one)
 }
@@ -130,6 +137,12 @@ impl Waiting {
     /// 用户叫现在再试
     pub fn nudged(&self) -> bool {
         self.0.nudged.load(Ordering::Relaxed)
+    }
+
+    /// 叫它换成的那个（就是正在等的这个不算）
+    pub fn wanted(&self, model: &Model) -> Option<Model> {
+        let engine = self.0.engine.lock().unwrap().take()?;
+        Model::load_engine(Some(&engine)).ok().filter(|other| other.id != model.id)
     }
 }
 
@@ -143,9 +156,13 @@ impl Drop for Waiting {
     }
 }
 
-/// `sessions.retry`：这段会话里在等额度的马上再试，给了 agent 的只叫那一个；没有在等的回 false
-pub fn nudge(session: &str, agent: Option<&str>) -> bool {
+/// `sessions.retry`：这段会话里在等额度的马上再试，给了 agent 的只叫那一个，给了 engine 的换成它接着做；没有在等的回 false
+pub fn nudge(session: &str, agent: Option<&str>, engine: Option<&str>) -> bool {
     let all = WAITING.lock().unwrap();
     let ours = all.iter().filter(|one| one.session == session && (agent.is_none() || one.agent.as_deref() == agent));
-    ours.map(|one| one.nudged.store(true, Ordering::Relaxed)).count() > 0
+    let call = |one: &Arc<One>| match engine {
+        Some(engine) => *one.engine.lock().unwrap() = Some(engine.to_string()),
+        None => one.nudged.store(true, Ordering::Relaxed),
+    };
+    ours.map(call).count() > 0
 }

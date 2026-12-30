@@ -1268,6 +1268,10 @@ fn out_of_quota(
             return None;
         }
         wait(left.min(1.0), cancel);
+        if let Some(other) = waiting.wanted(model) {
+            on(Event::Notice(format!("改用 {} 接着做", other.model)));
+            return Some(other);
+        }
         if waiting.nudged() {
             // 自己叫的不算：下次照旧隔这么久再试
             *quota_waits -= 1;
@@ -1284,15 +1288,14 @@ fn out_of_quota(
     }
 }
 
-/// 用户在会话上改选了、又不是这个、也没歇着的。chosen：上回看的时候选的
+/// 用户在会话上改选了、又不是这个。和用完的是同一家也给它试：有的服务每个模型各算各的。chosen：上回看的时候选的
 fn picked(chosen: &mut Option<String>, model: &Model, context: &Context) -> Option<Model> {
     let wanted = context.prefs.now(&context.session).engine;
     if wanted == *chosen {
         return None;
     }
     *chosen = wanted;
-    let other = Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)?;
-    crate::usage::resting(&other.base_url, &other.secret_name, chrono::Utc::now()).is_none().then_some(other)
+    Model::load_engine(chosen.as_deref()).ok().filter(|other| other.id != model.id)
 }
 
 /// 用成过的服务现在问都问不到：没有网，或者它那边停了。Friday 的能力（自己起的）不算
@@ -1360,7 +1363,7 @@ fn out_of_service(
                 on(Event::Notice("现在再试一次".into()));
                 return None;
             }
-            if let Some(other) = picked(&mut chosen, model, context) {
+            if let Some(other) = waiting.wanted(model).or_else(|| picked(&mut chosen, model, context)) {
                 on(Event::Notice(format!("改用 {} 接着做", other.model)));
                 return Some(other);
             }

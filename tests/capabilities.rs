@@ -5240,6 +5240,25 @@ fn a_used_up_model_steps_aside() {
     desk.next("做完", ends);
     assert_eq!(models()[16..], ["spare"]);
     assert!(desk.ask("models.fallback", json!({ "mode": "别的" })).is_err());
+    // 改选的和用完的是同一家（同一个地址、密钥）：也马上试，有的服务每个模型各算各的
+    let sister = json!({ "title": "sister", "baseURL": format!("http://127.0.0.1:{}/v1", model.port), "model": "sister" });
+    let sister = desk.ask("models.save", sister).unwrap()["id"].clone();
+    desk.ask("models.fallback", json!({ "mode": "wait" })).unwrap();
+    std::fs::remove_file(home.join("service-usage.json")).unwrap();
+    start(&mut desk);
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": sister })).unwrap();
+    desk.next("同一家的接着做完", ends);
+    assert_eq!(models()[17..], ["used-up", "sister"]);
+    // 用哪个不记在会话上的（助手）：直接叫它换成哪个；说的就是在等的这个，接着等
+    desk.ask("sessions.prefs", json!({ "id": id, "engine": "main" })).unwrap();
+    start(&mut desk);
+    assert_eq!(desk.ask("sessions.retry", json!({ "id": id, "engine": "main" })).unwrap()["retrying"], true);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(models()[19..], ["used-up"]);
+    desk.ask("sessions.retry", json!({ "id": id, "engine": "other" })).unwrap();
+    desk.next("换成它做完", ends);
+    assert_eq!(models()[20..], ["spare"]);
+    assert_eq!(desk.ask("sessions.prefs", json!({ "id": id })).unwrap()["engine"], "main", "没改会话上选的");
 }
 
 #[test]

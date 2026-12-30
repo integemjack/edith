@@ -1054,7 +1054,8 @@ impl Capability {
             // 子智能体用哪个模型：id 空的是和对话一样、auto 按活挑
             "models.agents" => crate::staff::set(params["id"].as_str().unwrap_or("")).map(|_| json!({})).map_err(invalid),
             "sessions.retry" => {
-                let retrying = crate::standin::nudge(params["id"].as_str().unwrap_or(""), params["agent"].as_str());
+                let retrying =
+                    crate::standin::nudge(params["id"].as_str().unwrap_or(""), params["agent"].as_str(), params["engine"].as_str());
                 Ok(json!({ "retrying": retrying }))
             }
             // 新会话默认的权限模式、做完一轮有下一块时自动继续：给了哪样改哪样
