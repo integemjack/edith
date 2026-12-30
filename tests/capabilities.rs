@@ -1605,6 +1605,9 @@ fn a_fresh_machine_is_set_up_from_the_desktop() {
     let part = desk.ask("files.get", json!({ "path": work.join("a.bin"), "offset": 1, "limit": 1 })).unwrap();
     assert!(part["size"] == got["size"] && part["data"].as_str().unwrap().len() == 4, "{part}");
     assert_eq!((got["size"].as_u64(), got["data"].as_str()), (Some(3), Some("AgM=")));
+    // 断了接着要的看它变没变
+    let listed = level["items"].as_array().unwrap().iter().find(|item| item["name"] == "a.bin").unwrap();
+    assert!(got["modified"].as_u64() > Some(1_600_000_000_000) && got["modified"] == listed["modified"], "{got}");
 }
 
 #[test]

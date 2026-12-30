@@ -1316,7 +1316,12 @@ pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String,
 /// 多大以内的文件看看是什么编码
 const CODED: u64 = 4 << 20;
 
-/// 读一块文件（界面显示对话里的图用）：`{size, data（base64）}`，一块最多 1 MB，要得更小就按要的给
+/// 什么时候改的（毫秒）；问不出的是 0
+fn modified(metadata: &std::fs::Metadata) -> u64 {
+    metadata.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as u64)
+}
+
+/// 读一块文件（界面显示对话里的图用）：`{size, modified, data（base64）}`，一块最多 1 MB，要得更小就按要的给
 pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, String> {
     use base64::Engine;
     use std::io::Read;
@@ -1329,7 +1334,8 @@ pub fn get_file(path: &str, offset: u64, limit: Option<u64>) -> Result<Value, St
     file.seek(std::io::SeekFrom::Start(offset)).map_err(failed)?;
     let mut data = Vec::new();
     file.take(limit.unwrap_or(u64::MAX).min(CHUNK as u64)).read_to_end(&mut data).map_err(failed)?;
-    let mut reply = json!({ "size": metadata.len(), "data": base64::engine::general_purpose::STANDARD.encode(&data) });
+    let mut reply =
+        json!({ "size": metadata.len(), "modified": modified(&metadata), "data": base64::engine::general_purpose::STANDARD.encode(&data) });
     // 最后一块带上编码：不是 UTF-8 的文字，界面照它读
     if offset + data.len() as u64 == metadata.len()
         && metadata.len() <= CODED
@@ -1355,9 +1361,7 @@ pub fn list_dir(path: &str) -> Result<Value, String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             // 断了的链接：照文件列
             let metadata = std::fs::metadata(entry.path()).or_else(|_| entry.metadata()).ok()?;
-            let modified =
-                metadata.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as u64);
-            Some((metadata.is_dir(), name, if metadata.is_file() { metadata.len() } else { 0 }, modified))
+            Some((metadata.is_dir(), name, if metadata.is_file() { metadata.len() } else { 0 }, modified(&metadata)))
         })
         .collect();
     items.sort_by_cached_key(|(dir, name, ..)| (!dir, in_order(name), name.clone()));
