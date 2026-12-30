@@ -101,3 +101,51 @@ fn installs_checks_and_resolves_tools() {
     assert!(program.exists(), "没自己下");
     let _ = edith;
 }
+
+/// Friday 客户端装的（和 edith 放在一起，版本记在 .versions）：就地换新，不另装一份；没记版本的不碰
+#[test]
+fn updates_the_one_beside_it() {
+    let (work, home) = scratch("beside");
+    let index = fake_index(&home, false);
+    let name = |tool: &str| if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };
+    let bin = home.join("放在一起的");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_edith"), bin.join(name("edith"))).unwrap();
+    let (tool, notes) = (bin.join(name("fake-tool")), bin.join(".versions"));
+    std::fs::write(&tool, "旧的").unwrap();
+    let edith = |args: &[&str]| {
+        let mut command = Command::new(bin.join(name("edith")));
+        let output = command.args(args).current_dir(&work).env("EDITH_HOME", &home).env("EDITH_TOOLS_INDEX", &index).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    // 自己编的放在旁边，没记版本：不碰
+    assert_eq!(edith(&["tools", "update", "fake-tool"]), "");
+    // 名字开头一样的不是它
+    std::fs::write(&notes, "edith v1.2.3\r\nfake-tool-x v9.9.9\r\nfake-tool v0.0.1\r\n").unwrap();
+    std::fs::write(bin.join(format!("{}.old-7", name("fake-tool"))), "上回没删掉的").unwrap();
+    assert!(edith(&["tools"]).contains("fake-tool  装了 v0.0.1，有新的 v9.9.9"));
+    assert_eq!(std::fs::read(&tool).unwrap(), "旧的".as_bytes());
+    assert!(edith(&["tools", "update", "fake-tool"]).contains("装好了 fake-tool v9.9.9"));
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "edith v1.2.3\nfake-tool-x v9.9.9\nfake-tool v9.9.9\n");
+    assert!(edith(&["tools", "run", "fake-tool", "--version"]).starts_with("edith "));
+    let mut left: Vec<String> = std::fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    let mut wanted = [".versions".to_string(), name("edith"), name("fake-tool")];
+    wanted.sort();
+    assert_eq!(left, wanted);
+    assert!(!home.join("tools").exists(), "另装了一份");
+    assert_eq!(edith(&["tools", "update", "fake-tool"]), "");
+    // 换着的时候它还在跑（Windows 上盖不掉，要先挪开）
+    std::fs::write(&notes, "fake-tool v0.0.1\n").unwrap();
+    let mut running = Command::new(&tool)
+        .args(["run", "--idle", "--linger", "30"])
+        .current_dir(&work)
+        .env("EDITH_HOME", home.join("跑着的"))
+        .spawn()
+        .unwrap();
+    let updated = edith(&["tools", "update", "fake-tool"]);
+    let _ = running.kill();
+    let _ = running.wait();
+    assert!(updated.contains("装好了 fake-tool v9.9.9"));
+}
