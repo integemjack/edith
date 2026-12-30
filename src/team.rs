@@ -652,7 +652,7 @@ fn record(agent: &Agent, event: &Event) {
                     .push(json!({ "type": "tool", "call": id, "name": name, "arguments": arguments, "status": "running", "result": "", "at": now }));
                 ("tool", json!({ "id": id, "name": name, "arguments": arguments }))
             }
-            Event::Result { id, name, ok, text, lines } => {
+            Event::Result { id, name, ok, text, lines, media } => {
                 let lines = lines.map(|[added, removed]| json!({ "added": added, "removed": removed }));
                 if let Some(tool) = transcript.iter_mut().rev().find(|piece| piece["type"] == "tool" && piece["call"] == json!(id)) {
                     tool["status"] = json!(if *ok { "succeeded" } else { "failed" });
@@ -661,10 +661,16 @@ fn record(agent: &Agent, event: &Event) {
                     if let Some(lines) = &lines {
                         tool["lines"] = lines.clone();
                     }
+                    if !media.is_empty() {
+                        tool["media"] = json!(media);
+                    }
                 }
                 let mut data = json!({ "id": id, "name": name, "ok": ok, "text": text });
                 if let Some(lines) = lines {
                     data["lines"] = lines;
+                }
+                if !media.is_empty() {
+                    data["media"] = json!(media);
                 }
                 ("result", data)
             }

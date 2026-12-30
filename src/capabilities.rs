@@ -1669,6 +1669,10 @@ impl Capability {
                         if image && item.get("path").is_some() && Path::new(path).is_file() {
                             crate::tools::note_image(path);
                         }
+                        // 网页的截图是它自己看的，一步一张，不往对话里放
+                        if !name.contains("browser") {
+                            crate::tools::note_media(path);
+                        }
                     }
                 }
                 let text = if text.trim().is_empty() {

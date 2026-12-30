@@ -96,12 +96,55 @@ fn read_image(path: &str) -> Outcome {
     if let Err(why) = crate::pictures::check(path) {
         return Outcome::failed(format!("这张图看不了：{why}"));
     }
+    note_media(path);
     if VISION.with(std::cell::Cell::get) {
         note_image(path);
         Outcome::ok("这是图片文件，图片跟在后面给你看了。")
     } else {
         Outcome::ok("这是图片文件。当前模型看不了图：要理解内容请调用 analyze_image。")
     }
+}
+
+thread_local! {
+    /// 这一步读到的、写出来的图片、声音、视频（这台上的路径）：brain 随结果报出去，界面接在这一步下面放出来
+    static MEDIA: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 一步最多报几个：解开一包素材、拆成一帧帧的，不把对话刷满
+const MEDIA_MOST: usize = 9;
+
+/// 是图片、声音还是视频（看后缀）；别的是 None
+pub fn media_kind(path: &str) -> Option<&'static str> {
+    if crate::pictures::named(path) {
+        return Some("图片");
+    }
+    let kind = Path::new(path).extension()?.to_str()?.to_lowercase();
+    match kind.as_str() {
+        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "caf" => Some("音频"),
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => Some("视频"),
+        _ => None,
+    }
+}
+
+/// 这一步读到、写出来一个文件：能放给人看、听的才记
+pub fn note_media(path: &str) {
+    MEDIA.with_borrow_mut(|media| {
+        if media_kind(path).is_some() && media.len() < MEDIA_MOST && !media.iter().any(|one| one == path) && Path::new(path).is_file() {
+            media.push(path.to_string());
+        }
+    });
+}
+
+pub fn take_media() -> Vec<String> {
+    MEDIA.take()
+}
+
+/// read_file 读到声音、视频（同 Friday）：放给用户，模型要知道内容用能听、能看的工具
+fn read_media(kind: &str, path: &str) -> Outcome {
+    note_media(path);
+    let how =
+        if kind == "视频" { "要理解内容请调用 analyze_video" } else { "要知道里面说了什么请调用 transcribe_audio" };
+    Outcome::ok(format!("这是{kind}文件，已经放给用户了。{how}。"))
 }
 
 /// 这一步有张图要给模型看（这台上的路径）
@@ -344,6 +387,9 @@ pub fn run(
             if crate::pictures::named(&target) && Path::new(&target).is_file() {
                 return Some(read_image(&target));
             }
+            if let Some(kind) = media_kind(&target).filter(|_| Path::new(&target).is_file()) {
+                return Some(read_media(kind, &target));
+            }
             let read = tool_files::read_file(&target, int(arguments, "offset"), int(arguments, "limit"), &working);
             if let Ok(read) = &read {
                 remember(session, &target, read.span);
@@ -432,6 +478,7 @@ pub fn run(
             let outcome = run_shell(command, int(arguments, "timeout_seconds"), cwd, cancel);
             let (counts, changed) = friday_core::file_changes::after(&snapshot);
             crate::changes::note_shell(session, &changed, &spare);
+            changed.iter().for_each(|one| note_media(&one.path));
             if let Some(counts) = counts {
                 note_lines(counts.added, counts.removed);
             }
@@ -711,6 +758,44 @@ pub fn shell_title() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 读到的、命令写出来的图片、声音、视频报给界面；文字、删掉的、没动的不报；一下子很多个只报几个
+    #[test]
+    fn tells_what_can_be_seen_and_heard() {
+        let _home = home::own_home();
+        let root = std::env::temp_dir().join(format!("edith-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("旧")).unwrap();
+        unsafe { std::env::set_var("EDITH_HOME", root.with_extension("h")) };
+        let does = |name: &str, arguments: Value| {
+            take_media();
+            let outcome = run(name, arguments.as_object().unwrap(), &root, &AtomicBool::new(false), "media", false).unwrap();
+            let start = tool_files::slash(&std::fs::canonicalize(&root).unwrap());
+            let given = tool_files::slash(&root);
+            let names = |path: String| path.replace(&start, "").replace(&given, "");
+            (outcome.ok, outcome.text, take_media().into_iter().map(names).collect::<Vec<_>>())
+        };
+        for (name, says) in [("说话.MP3", "transcribe_audio"), ("片子.mov", "analyze_video")] {
+            std::fs::write(root.join(name), [0, 159, 146, 150]).unwrap();
+            let (ok, text, media) = does("read_file", json!({ "path": name }));
+            assert!(ok && text.contains("已经放给用户了") && text.contains(says), "{text}");
+            assert_eq!(media, [format!("/{name}")]);
+        }
+        image::DynamicImage::new_rgb8(4, 3).save(root.join("图.png")).unwrap();
+        assert_eq!(does("read_file", json!({ "path": "图.png" })).2, ["/图.png"]);
+        std::fs::write(root.join("坏.png"), "不是图").unwrap();
+        assert!(does("read_file", json!({ "path": "坏.png" })).2.is_empty());
+        assert!(!does("read_file", json!({ "path": "没有.mp4" })).0);
+        std::fs::write(root.join("旧/原来的.wav"), [0, 1, 2]).unwrap();
+        let copy = |from: &str, to: &str| if cfg!(windows) { format!("Copy-Item {from} {to}") } else { format!("cp {from} {to}") };
+        let made = does("run_shell", json!({ "command": format!("{}; echo 好 > 说明.txt", copy("片子.mov", "新的.mp4")) }));
+        assert_eq!((made.0, made.2), (true, vec!["/新的.mp4".to_string()]), "{}", made.1);
+        let gone = if cfg!(windows) { "Remove-Item 新的.mp4" } else { "rm 新的.mp4" };
+        assert!(does("run_shell", json!({ "command": gone })).2.is_empty());
+        let many = (0..12).map(|n| copy("图.png", &format!("帧{n}.png"))).collect::<Vec<_>>().join("; ");
+        assert_eq!(does("run_shell", json!({ "command": many })).2.len(), MEDIA_MOST);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// 改文件：几个子智能体同时改一个文件谁也不盖掉谁；只看过一段的不让整份重写；少给一段的不猜
     #[test]

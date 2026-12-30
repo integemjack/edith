@@ -12,6 +12,7 @@
 - CAP_ACTION_SESSIONS（逗号分开的会话 id）：remember 只给这几段会话用（动作的 sessions）
 - CAP_ACTION_ALWAYS=1：remember 声明 always（一直给那几段会话，不按需加载）
 - CAP_VISION=1：再报一个动作 analyze_image（像 Friday 网关的看图能力），回「一只橘猫，图上写着 42（<image>）」
+- CAP_MEDIA=<JSON 数组>：动作的结果带上这些文件（media），另外多一个看网页的动作 browser_look
 - CAP_LATE=秒：起来后过这么久才连进来
 - 收到的每一条都记进 CAP_LOG（一行一条）；大脑断开或发 shutdown 就退出"""
 import json
@@ -102,7 +103,9 @@ for line in reader:
                              **({"always": True} if os.environ.get("CAP_ACTION_ALWAYS") else {}))]
                        + ([{"name": "analyze_image", "description": "看图",
                             "parameters": {"type": "object", "properties": {"image": {"type": "string"}, "question": {"type": "string"}}}}]
-                          if os.environ.get("CAP_VISION") else []),
+                          if os.environ.get("CAP_VISION") else [])
+                       + ([{"name": "browser_look", "description": "看网页", "parameters": {"type": "object", "properties": {}}}]
+                          if os.environ.get("CAP_MEDIA") else []),
             "receives": receives,
             "approves": bool(os.environ.get("CAP_APPROVE")),
             "models": ["power://"] if os.environ.get("CAP_MODEL_URL") else [],
@@ -119,7 +122,8 @@ for line in reader:
             continue
         send({"jsonrpc": "2.0", "method": "act.progress", "params": {"call": params["call"], "text": "在记", "fraction": 0.5}})
         time.sleep(float(os.environ.get("CAP_ACT_DELAY", "0")))
-        send({"jsonrpc": "2.0", "id": message["id"], "result": {"text": "记住了：" + params["arguments"].get("text", "")}})
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "text": "记住了：" + params["arguments"].get("text", ""), "media": json.loads(os.environ.get("CAP_MEDIA", "[]"))}})
     elif method == "approve":
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"decision": os.environ["CAP_APPROVE"], "reason": "先别动"}})
     elif method == "model.endpoint":

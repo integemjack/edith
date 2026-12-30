@@ -265,11 +265,17 @@ fn answered(message: &ChatMessage, place: &mut dyn FnMut(&Value) -> Option<PathB
                 if lines("linesAdded") + lines("linesRemoved") > 0 {
                     step["lines"] = json!({ "added": lines("linesAdded"), "removed": lines("linesRemoved") });
                 }
+                let media = || tool.extra.get("media").and_then(Value::as_array).into_iter().flatten();
+                if !tool.name.starts_with("generate_") {
+                    let files: Vec<String> = media().filter_map(|media| Some(place(media)?.display().to_string())).collect();
+                    if !files.is_empty() {
+                        step["media"] = json!(files);
+                    }
+                }
                 steps.push(step);
                 // 画出来的图在工具的卡片里：接着写成一行图
                 if tool.name.starts_with("generate_") {
-                    let made = tool.extra.get("media").and_then(Value::as_array).into_iter().flatten();
-                    let made: Vec<String> = made.filter_map(|media| shown(media, place)).collect();
+                    let made: Vec<String> = media().filter_map(|media| shown(media, place)).collect();
                     if !made.is_empty() {
                         all.push(std::mem::replace(&mut one, blank()));
                         all.append(&mut results);

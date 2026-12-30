@@ -4827,6 +4827,66 @@ fn a_failed_request_tells_what_came_back() {
     assert!(desk.say(&id, "只聊天").get("fault").is_none());
 }
 
+/// 读到的、写出来的、能力给的图片、声音、视频跟着那一步的结果报出去，存档里也有：界面接在那一步下面放出来
+#[test]
+fn a_step_tells_what_can_be_seen_and_heard() {
+    let (work, home) = scratch("media");
+    let model = fake_model(&home.join("requests.jsonl"));
+    configure_cap(&home, json!([]), "");
+    let (spoken, page) = (work.join("合成的.wav"), work.join("没有的.mp4"));
+    let mut config: Value = serde_json::from_slice(&std::fs::read(home.join("capabilities.json")).unwrap()).unwrap();
+    config["capabilities"][0]["env"]["CAP_MEDIA"] =
+        json!(json!([{ "path": spoken, "mime": "audio/wav" }, { "path": page }, { "path": spoken }]).to_string());
+    std::fs::write(home.join("capabilities.json"), config.to_string()).unwrap();
+    for name in ["合成的.wav", "说话.mp3"] {
+        std::fs::write(work.join(name), [0, 159, 146, 150]).unwrap();
+    }
+    std::fs::write(work.join("图.png"), common::PNG).unwrap();
+    let mut desk = Desk::attach(&home, model.port, &work);
+    let id = desk.ask("sessions.create", json!({ "cwd": work })).unwrap()["id"].as_str().unwrap().to_string();
+    desk.ask("sessions.prefs", json!({ "id": id, "mode": "full" })).unwrap();
+    let copy = if cfg!(windows) { "Copy-Item 说话.mp3 片子.mp4" } else { "cp 说话.mp3 片子.mp4" };
+    let mut told = Vec::new();
+    for (tool, arguments) in [
+        ("read_file", json!({ "path": "图.png" })),
+        ("read_file", json!({ "path": "说话.mp3" })),
+        ("run_shell", json!({ "command": copy })),
+        ("remember", json!({ "text": "说一句" })),
+        // 网页的截图是它自己看的
+        ("browser_look", json!({})),
+        ("list_directory", json!({ "path": "." })),
+    ] {
+        desk.ask("sense", json!({ "text": format!("调用工具 {tool} 参数 {arguments}"), "kind": "user", "session": id })).unwrap();
+        let result = desk.until("结果", |message| message["params"]["type"] == "result");
+        told.push(result["params"]["data"]["media"].clone());
+        desk.until("做完", |message| message["params"]["type"] == "done");
+    }
+    let names = |media: &Value| -> Vec<String> {
+        let all = media.as_array().into_iter().flatten().filter_map(Value::as_str);
+        all.map(|path| path.rsplit(['/', '\\']).next().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        told.iter().map(names).collect::<Vec<_>>(),
+        [vec!["图.png"], vec!["说话.mp3"], vec!["片子.mp4"], vec!["合成的.wav"], vec![], vec![]]
+    );
+    assert!(told[0][0].as_str().is_some_and(|path| Path::new(path).is_absolute()) && told[5].is_null(), "{told:?}");
+    let history = desk.ask("sessions.get", json!({ "id": id })).unwrap()["history"].clone();
+    let steps = history.as_array().unwrap().iter().flat_map(|one| one["x_edith_steps"].as_array().cloned().unwrap_or_default());
+    assert_eq!(steps.filter(|step| step["type"] == "tool").map(|step| step["media"].clone()).collect::<Vec<_>>(), told);
+    // 派出去的读的也报，记录里也有
+    let task = format!("看图：一起做 {}", json!([{ "name": "read_file", "arguments": { "path": "图.png" } }]));
+    let tasks = json!([{ "task": task, "name": "看图的" }]);
+    desk.ask("sense", json!({ "text": format!("按活派活 {tasks}"), "kind": "user", "session": id })).unwrap();
+    let read = |message: &Value| {
+        let data = &message["params"]["data"];
+        message["params"]["type"] == "agent.event" && data["type"] == "result" && data["data"]["name"] == "read_file"
+    };
+    assert_eq!(desk.next("它读了", read)["params"]["data"]["data"]["media"], told[0]);
+    desk.all_back(&id);
+    let pieces = desk.agent(&id, "看图的")["transcript"].as_array().unwrap().clone();
+    assert_eq!(pieces.iter().find(|piece| piece["name"] == "read_file").unwrap()["media"], told[0]);
+}
+
 /// 命令改了另外加的目录里没提交的文件：算改动、看得到原文、能还原，命令里没写到它也一样
 #[test]
 fn a_command_changes_the_added_directory() {
@@ -5393,6 +5453,7 @@ fn friday_can_be_moved_in() {
     put("Plugins/p/.claude-plugin/plugin.json", r#"{ "name": "p", "description": "试的插件" }"#);
     put("Media/M1/图 一.png", "图");
     put("Media/M2/画的.png", "画");
+    put("Media/M3/说的.mp3", "声");
     let block = |kind: &str, value: Value| json!({ "id": "B", "kind": { kind: { "_0": value } } });
     let tool = |id: &str, name: &str, more: Value| {
         let mut one = json!({ "id": id, "name": name, "arguments": "{\"path\":\"a.txt\"}", "status": "succeeded", "result": "好了" });
@@ -5413,7 +5474,12 @@ fn friday_can_be_moved_in() {
         json!([
             block("thinking", json!("先看看")),
             block("text", json!("我来改")),
-            tool("T1", "edit_file", json!({ "linesAdded": 3, "linesRemoved": 1, "modelResult": "改好了，给模型看的" })),
+            tool(
+                "T1",
+                "edit_file",
+                json!({ "linesAdded": 3, "linesRemoved": 1, "modelResult": "改好了，给模型看的",
+                    "media": [{ "kind": "audio", "relativePath": "M3/说的.mp3", "fileName": "说的.mp3" }] })
+            ),
             tool("T2", "run_shell", json!({ "status": "denied", "result": "不许删" })),
             tool(
                 "T3",
@@ -5557,6 +5623,9 @@ fn friday_can_be_moved_in() {
         (&history[5]["x_edith_steps"][0]["lines"], &history[5]["x_edith_steps"][1]["ok"]),
         (&json!({ "added": 3, "removed": 1 }), &json!(false))
     );
+    let heard = history[5]["x_edith_steps"][0]["media"][0].as_str().unwrap();
+    assert!(heard.ends_with("说的.mp3") && std::fs::read_to_string(heard).unwrap() == "声", "{heard}");
+    assert!(history[5]["x_edith_steps"][2]["media"].is_null());
     assert_eq!(history[5]["x_edith_stats"]["turn"]["generateTime"], 2.0);
     // 出了错、一个字没回的记在问的那句上；Claude Code 跑的只显示
     assert_eq!((&history[6]["content"], &history[6]["x_edith_typed"]), (&json!("把甲看一遍"), &json!("/看看 甲")));

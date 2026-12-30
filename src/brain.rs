@@ -41,7 +41,8 @@ pub enum Event {
     /// 开始用一个工具
     Tool { id: String, name: String, arguments: Value },
     /// 用完（lines：改文件、跑命令这一步加了几行、删了几行）
-    Result { id: String, name: String, ok: bool, text: String, lines: Option<[usize; 2]> },
+    /// media：这一步读到、写出来的图片、声音、视频（这台上的路径）
+    Result { id: String, name: String, ok: bool, text: String, lines: Option<[usize; 2]>, media: Vec<String> },
     /// 一段请求的用量（engine_loop 的统计）
     Stats(Value),
     /// 顺带说一句（重试、压了上下文……）
@@ -1626,7 +1627,8 @@ pub fn carry_on(
             };
             let lines = crate::tools::take_lines();
             images.extend(crate::tools::take_images());
-            on(Event::Result { id: id.clone(), name: name.clone(), ok: outcome.ok, text: outcome.text.clone(), lines });
+            let media = crate::tools::take_media();
+            on(Event::Result { id: id.clone(), name: name.clone(), ok: outcome.ok, text: outcome.text.clone(), lines, media });
             if let Some(draft) = &context.draft {
                 draft.result(&json!({ "role": "tool", "tool_call_id": id, "name": name, "content": outcome.text }));
             }

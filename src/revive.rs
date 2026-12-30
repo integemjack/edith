@@ -284,6 +284,7 @@ fn happened(piece: &Value) -> Vec<Event> {
                     ok: piece["status"] == "succeeded",
                     text: text("result"),
                     lines: None,
+                    media: Vec::new(),
                 });
             }
             events

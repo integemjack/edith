@@ -367,8 +367,18 @@ pub fn replay(events: &[Value], recorder: &mut crate::checks::Recorder, steps: &
                     if data["lines"].is_object() {
                         tool["lines"] = data["lines"].clone();
                     }
+                    if data["media"].is_array() {
+                        tool["media"] = data["media"].clone();
+                    }
                 }
-                Event::Result { id: text("id"), name: text("name"), ok: data["ok"] == true, text: text("text"), lines: None }
+                Event::Result {
+                    id: text("id"),
+                    name: text("name"),
+                    ok: data["ok"] == true,
+                    text: text("text"),
+                    lines: None,
+                    media: Vec::new(),
+                }
             }
             _ => continue,
         };
@@ -380,4 +390,30 @@ pub fn replay(events: &[Value], recorder: &mut crate::checks::Recorder, steps: &
 pub fn written(events: &[Value]) -> usize {
     let texts = events.iter().filter(|event| event["type"] == "text").filter_map(|event| event["data"]["text"].as_str());
     texts.map(|text| text.chars().count()).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 接着做的：停下之前的每一步还在，改了几行、放给用户的也在
+    #[test]
+    fn goes_over_what_was_done() {
+        crate::brain::setup_prompts();
+        let events = [
+            json!({ "type": "tool", "at": 5, "data": { "id": "1", "name": "read_file", "arguments": { "path": "图.png" } } }),
+            json!({ "type": "result", "at": 9, "data": { "id": "1", "name": "read_file", "ok": true, "text": "给你看了", "media": ["/w/图.png"] } }),
+            json!({ "type": "tool", "at": 10, "data": { "id": "2", "name": "edit_file", "arguments": {} } }),
+            json!({ "type": "result", "at": 12, "data": { "id": "2", "name": "edit_file", "ok": false, "text": "", "lines": { "added": 1, "removed": 0 } } }),
+        ];
+        let mut steps = Vec::new();
+        replay(&events, &mut crate::checks::Recorder::default(), &mut steps);
+        assert_eq!(
+            steps,
+            [
+                json!({ "type": "tool", "call": "1", "at": 5, "ms": 4, "ok": true, "media": ["/w/图.png"] }),
+                json!({ "type": "tool", "call": "2", "at": 10, "ms": 2, "ok": false, "lines": { "added": 1, "removed": 0 } }),
+            ]
+        );
+    }
 }

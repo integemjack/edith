@@ -1219,7 +1219,7 @@ fn run_turn(session_id: &str, input: &Input, cancel: &Arc<AtomicBool>, again: Op
         let name = crate::next::NAME.to_string();
         for event in [
             Event::Tool { id: id.clone(), name: name.clone(), arguments: given.clone() },
-            Event::Result { id, name, ok: true, text: String::new(), lines: None },
+            Event::Result { id, name, ok: true, text: String::new(), lines: None, media: Vec::new() },
         ] {
             let (kind, data) = event_json(&event);
             emit(session_id, &input.turn, kind, data);
@@ -1349,12 +1349,15 @@ fn step(steps: &mut Vec<Value>, event: &Event) {
             }
         }
         Event::Tool { id, .. } => steps.push(json!({ "type": "tool", "call": id, "at": now })),
-        Event::Result { id, ok, lines, .. } => {
+        Event::Result { id, ok, lines, media, .. } => {
             if let Some(tool) = steps.iter_mut().rev().find(|step| step["type"] == "tool" && step["call"] == json!(id)) {
                 tool["ms"] = lasted(tool);
                 tool["ok"] = json!(ok);
                 if let Some([added, removed]) = lines {
                     tool["lines"] = json!({ "added": added, "removed": removed });
+                }
+                if !media.is_empty() {
+                    tool["media"] = json!(media);
                 }
             }
         }
@@ -1367,10 +1370,13 @@ pub fn event_json(event: &Event) -> (&'static str, Value) {
         Event::Text(text) => ("text", json!({ "text": text })),
         Event::Thinking(text) => ("thinking", json!({ "text": text })),
         Event::Tool { id, name, arguments } => ("tool", json!({ "id": id, "name": name, "arguments": arguments })),
-        Event::Result { id, name, ok, text, lines } => {
+        Event::Result { id, name, ok, text, lines, media } => {
             let mut data = json!({ "id": id, "name": name, "ok": ok, "text": text });
             if let Some([added, removed]) = lines {
                 data["lines"] = json!({ "added": added, "removed": removed });
+            }
+            if !media.is_empty() {
+                data["media"] = json!(media);
             }
             ("result", data)
         }
