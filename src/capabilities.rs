@@ -1210,6 +1210,9 @@ impl Capability {
                 if !std::path::Path::new(&cwd).is_dir() {
                     return Err(invalid(format!("工作目录不存在：{cwd}")));
                 }
+                // 带着第一句的一个一个来：断开前交的那遍还在大脑手上（建着、交着），又来的那遍等它做完再看说没说过
+                static FIRST: Mutex<()> = Mutex::new(());
+                let _first = params["first"].is_object().then(|| FIRST.lock().unwrap_or_else(|broken| broken.into_inner()));
                 let mut session = Session::new(&cwd);
                 // 用对方给的 id（edith-friday：Friday 客户端自己定会话的 UUID）；已经有这个会话就照旧回它
                 if let Some(id) = params.get("id").and_then(Value::as_str) {
@@ -1510,7 +1513,9 @@ impl Capability {
         let mut reply = session.summary();
         if let Some(first) = params["first"].as_object() {
             let id = &session.id;
-            let fresh = session.history.is_empty() && !mind::busy(id) && mind::waiting_words(id).iter().all(Vec::is_empty);
+            // 先看在不在忙，再读存档：反过来的话，读完它正好说完了，会当成没说过
+            let idle = !mind::busy(id) && mind::waiting_words(id).iter().all(Vec::is_empty);
+            let fresh = idle && Session::load(id).is_none_or(|now| now.history.is_empty());
             if fresh {
                 self.permitted("sense")?;
                 if let Some(engine) = first.get("engine").filter(|_| self.full()) {

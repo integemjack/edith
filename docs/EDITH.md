@@ -49,6 +49,8 @@
 
 目录**不加锁**，同一个目录可以开几个大脑一起干：会话各是各的文件（在 `~/.edith/projects/` 下，不在项目里），
 改文件前要读过、读完之后没变过（被别人改了就重读再改），不会互相盖掉。
+界面和网关起的（`run --idle`）只有一个：几个界面同时打开、起它的那头在它登记之前就断了又来接的，后起的那个看到已经有了就退，
+大家接的是同一个——各接各的话，互相看不到在做什么，断开前交的那句也会被另一个再做一遍。
 
 要并行又互不干扰时，**自己选** `-w`（`--worktree`）：开一个 git worktree（`<仓库根>/.edith/worktrees/<编号>`，分支 `edith/<编号>`，
 从 HEAD 开）去那里干；在子目录里起的对应到 worktree 的同一个子目录。退出时没改东西（没有没提交的改动、分支上没有新提交）
@@ -333,6 +335,7 @@ edith friday [install | uninstall | status]   装成这台的 Friday 服务端�
 | `projects/<工作目录的路径，不是字母数字的换成 ->-<路径哈希前 8 位>/` | 这个目录的数据：`sessions/<id>.jsonl` 会话（只追加，一行一条；同一个会话几个大脑接着写也不互相盖掉；记在 `#branch` 名下的是分出去的另一支）、`reads/<id>.json` 会话读过的文件（先读后改用）、`changes/<id>/` 会话改动的基线、`agents/<会话>/<id>.json` 子 Agent 的运行记录、`logs/<能力名>.log` 能力的日志 |
 | `Prompts/` | 提示词（`prompts-edith.md` 是 EDITH 自己的；改了下一段请求就用新的（在跑的大脑也是），改坏的段自动用自带的；friday-core 的 prompts 管合并） |
 | `instances/<目录的键>-<进程号>.json` | 在跑的大脑：目录、进程、套接字的地址和主令牌、能力、入口（[协议 §8.2](CAPABILITY-PROTOCOL.md#82-在跑的大脑instances)） |
+| `instances/<目录的键>.lock`、`.only` | 起大脑时排队的锁：起它的那头拿 `.lock`，它自己登记之前拿 `.only` |
 | `tools/<工具>/` | 从 edith.tools 下的工具；`tools/installed.json` 记版本 |
 | `devices.json`、`devices/` | 共享设备的定义、设备服务的登记和日志（edith-connect） |
 

@@ -295,6 +295,38 @@ fn stdio_starts_one_detached_brain_and_shares_it() {
     third.close();
 }
 
+/// 起大脑的那头在它登记之前就断了（正好断网、窗口关了），紧跟着又来接的：还是接那一个，不再起一个来管同一个目录
+#[test]
+fn a_brain_whose_starter_is_gone_is_still_the_only_one() {
+    let (work, home) = scratch("orphan");
+    let model = fake_model(&home.join("requests.jsonl"));
+    assert!(edith(&home, model.port, &work, &["只聊天"]).status.success());
+    // 有一轮别人正锁着：大脑登记之前先等它放开，起得慢
+    let going = common::project_dir(&home, &work).join("sessions").join(format!("{}.going", only_session(&home, &work).0));
+    std::fs::write(&going, "x").unwrap();
+    let held = std::fs::File::options().read(true).write(true).open(&going).unwrap();
+    held.lock().unwrap();
+    let started = |count: usize| {
+        let logs = || std::fs::read_dir(home.join("logs")).into_iter().flatten().flatten();
+        let brains = || logs().filter(|log| log.file_name().to_string_lossy().starts_with("brain-")).count();
+        assert!(wait_until(10, || brains() == count), "没起第 {count} 个");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let mut first = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    started(1);
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let mut second = Bridge::open(&home, model.port, &work, &["attach", "--stdio"]);
+    started(2);
+    assert_eq!(registry(&home).len(), 0, "还没登记");
+    drop(held);
+    second.shake();
+    std::thread::sleep(Duration::from_millis(1500));
+    let entries = registry(&home);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    second.close();
+}
+
 /// 界面说要看另一个目录：同一条连接换接那里的大脑，前面说的先送到，原来那个不受影响
 #[test]
 fn stdio_moves_to_another_directory() {

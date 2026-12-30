@@ -833,7 +833,7 @@ fn linger_exits_when_idle() {
     assert!(output.status.success(), "{}", text(&output));
     assert!(started.elapsed() < Duration::from_secs(20), "闲着没退");
     assert!(text(&output).contains("闲了 2 秒"), "{}", text(&output));
-    assert!(std::fs::read_dir(home.join("instances")).map_or(true, |mut dir| dir.next().is_none()), "登记没删");
+    assert!(common::registry(&home).is_empty(), "登记没删");
 }
 
 #[test]
@@ -967,7 +967,7 @@ fn linger_exits_after_upgrade_when_calm() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let registered = || std::fs::read_dir(home.join("instances")).is_ok_and(|mut dir| dir.next().is_some());
+    let registered = || !common::registry(&home).is_empty();
     assert!(wait_until(20, registered), "没登记");
     upgrade(&exe);
     let started = Instant::now();
@@ -2229,6 +2229,37 @@ fn a_session_starts_with_its_first_words() {
     }
     assert_eq!(desk.ask("sessions.create", create(&id, words)).unwrap()["first"], false);
     assert_eq!(get(&mut desk)["history"].as_array().unwrap().len(), 2);
+    // 上一遍还在大脑手上就又来了：一起做也只说一遍。来得有早有晚，正好赶上它在建、在交、刚说完的
+    let ids: Vec<String> = (0..24).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let mut again: Vec<Desk> = (0..3).map(|_| Desk::attach(&home, model.port, &work)).collect();
+    for id in &ids {
+        for one in &mut again {
+            one.write(request(9_000, "sessions.create", create(id, json!({ "text": "原样回答：好", "kind": "user" }))));
+        }
+    }
+    let mut fresh = 0;
+    for one in &mut again {
+        for _ in &ids {
+            let made = one.until("回建会话", |message| message["id"] == 9_000 && message.get("method").is_none());
+            assert!(made["result"]["first"].is_boolean(), "{made}");
+            fresh += usize::from(made["result"]["first"] == true);
+        }
+    }
+    assert_eq!(fresh, ids.len());
+    for id in &ids {
+        let users = |desk: &mut Desk| {
+            let got = desk.ask("sessions.get", json!({ "id": id })).unwrap();
+            let users = got["history"].as_array().unwrap().iter().filter(|one| one["role"] == "user").count();
+            (users > 0 && got["working"].is_null()).then_some(users)
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        let users = std::iter::repeat_with(|| {
+            assert!(std::time::Instant::now() < until, "没说完");
+            std::thread::sleep(Duration::from_millis(20));
+            users(&mut desk)
+        });
+        assert_eq!(users.flatten().next(), Some(1), "{id}");
+    }
     // 话里贴着密钥：收进库里叫什么，和 sense 一样回
     let pasted = json!({ "text": format!("原样回答：密钥 {}", ["sk-", &"a1B2c3D4".repeat(5)].concat()), "kind": "user" });
     let made = desk.ask("sessions.create", create(&uuid::Uuid::new_v4().to_string(), pasted)).unwrap();

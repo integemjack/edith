@@ -161,6 +161,8 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
     let mut brain = spawn(&workspace, linger, &log)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        // 先看它退了没有：看到已经有一个（instance::only_one）才退的，那一个这时候肯定登记好了
+        let ended = brain.ended();
         if let Some(entry) = running() {
             // 桥一直开着：它退了要有人收，不然留一个僵尸进程
             #[allow(irrefutable_let_patterns)]
@@ -169,7 +171,7 @@ fn find_or_start(linger: u64) -> Result<Value, String> {
             }
             return Ok(entry);
         }
-        if let Some(status) = brain.ended() {
+        if let Some(status) = ended {
             let said = std::fs::read_to_string(&log).unwrap_or_default();
             let reason = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim_start_matches("edith：");
             // 它自己说清了的（「edith：」开头）就这一句，别的才要去翻日志

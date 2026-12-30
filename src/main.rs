@@ -549,7 +549,9 @@ fn run(options: Options) -> Result<(), String> {
     // 程序文件现在的样子：登记（prepare）之前就记下，登记完马上被换掉的也认得出来
     let exe = std::env::current_exe().ok();
     let built = exe.as_deref().and_then(build_stamp);
+    let only = if options.idle { Some(instance::only_one()?) } else { None };
     prepare(true)?;
+    drop(only);
     let printer = Arc::new(Mutex::new(Printer::new(options.quiet, options.verbose)));
     mind::listen(move |envelope| printer.lock().unwrap().show(envelope.kind, &envelope.session, &envelope.data, true));
     watch_interrupt(true);

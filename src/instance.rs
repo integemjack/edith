@@ -191,10 +191,25 @@ pub fn release() {
 
 /// 起这个目录的大脑时拿的锁（bridge.rs）：几个界面同时打开也只起一个
 pub fn start_lock() -> Result<std::fs::File, String> {
+    lock_file("lock")
+}
+
+/// 界面、网关起的大脑（--idle）登记之前拿的锁：已经有一个的就不开了。起它的那头在它登记之前就断了的话，
+/// 上面那把锁跟着放开，紧跟着来的又会起一个——两个窗口接到两个大脑上，谁也看不到谁在做什么。拿着它直到登记好
+pub fn only_one() -> Result<std::fs::File, String> {
+    let lock = lock_file("only")?;
+    lock.lock().map_err(|error| format!("拿不到起大脑的锁：{error}"))?;
+    match running_in(&home::workspace()).first() {
+        Some(entry) => Err(format!("这个目录已经有一个大脑在跑了（进程 {}）", entry["pid"])),
+        None => Ok(lock),
+    }
+}
+
+fn lock_file(kind: &str) -> Result<std::fs::File, String> {
     let dir = registry_dir();
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     restrict(&dir, 0o700);
-    let path = dir.join(format!("{}.lock", brain_id()));
+    let path = dir.join(format!("{}.{kind}", brain_id()));
     std::fs::File::create(&path).map_err(|error| format!("开不了 {}：{error}", path.display()))
 }
 
