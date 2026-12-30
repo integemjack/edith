@@ -1303,6 +1303,10 @@ pub fn put_file(id: &str, name: &str, offset: u64, data: &str) -> Result<String,
     }
     let dir = home::dir().join("uploads").join(id);
     let file = dir.join(name);
+    // 隔了几天才接着传，前面的可能清掉了：别写出一个前面空着的
+    if std::fs::metadata(&file).map_or(0, |it| it.len()) < offset {
+        return Err("前面传的不在了，要从头传".into());
+    }
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         let mut handle = std::fs::OpenOptions::new().create(true).write(true).truncate(offset == 0).open(&file)?;
@@ -1758,6 +1762,11 @@ mod tests {
         let saved = put_file("u1", "../../a b.txt", 3, "5aW9").unwrap();
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "你好");
         assert_eq!(Path::new(&saved), home.join("uploads/u1/a b.txt"));
+        // 重发的一块照写；前面的不在了、不够长：不接着写
+        put_file("u1", "a b.txt", 3, "5aW9").unwrap();
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "你好");
+        assert!(put_file("u1", "a b.txt", 7, "5aW9").unwrap_err().contains("从头传"));
+        assert!(put_file("u2", "a b.txt", 3, "5aW9").is_err() && !home.join("uploads/u2").exists());
         assert!(put_file("../x", "a", 0, "").is_err());
 
         // 文件坏了：不动它
