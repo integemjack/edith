@@ -14,6 +14,8 @@ use crate::home;
 
 const INDEX: &str = "https://github.com/integemjack/edith.tools/releases/download/index/index.json";
 
+const VERSIONS: &str = ".versions";
+
 /// 一个工具在索引里的版本（各个工具各自发版：tools.<工具>.version；以前所有工具一个版本，在顶上的 version）
 fn version_of(index: &Value, tool: &Value) -> String {
     tool["version"].as_str().or_else(|| index["version"].as_str()).unwrap_or("").to_string()
@@ -75,10 +77,40 @@ pub fn find_in_path(command: &str) -> Option<PathBuf> {
     std::env::split_paths(&paths).find_map(|dir| names.iter().map(|name| dir.join(name)).find(|path| path.is_file()))
 }
 
-/// 装着的工具：和 edith 放在一起的（Friday 客户端装的）→ 装好的 → PATH 里的
+/// 和 edith 放在一起的（Friday 客户端装的）
+fn beside(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.canonicalize().unwrap_or(exe).parent()?.join(executable(name))).filter(|path| path.is_file())
+}
+
+/// Friday 客户端把装了哪个版本记在旁边的 `.versions`（每行「名字 版本」）；没记的（自己编的）是空的
+fn noted(program: &Path, name: &str) -> String {
+    let notes = std::fs::read_to_string(program.with_file_name(VERSIONS)).unwrap_or_default();
+    notes.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(' ')).unwrap_or("").trim().to_string()
+}
+
+fn note(program: &Path, name: &str, version: &str) -> Result<(), String> {
+    let file = program.with_file_name(VERSIONS);
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let others = old.lines().map(str::trim).filter(|line| line.split(' ').next() != Some(name) && !line.is_empty());
+    let new: String = others.map(|line| format!("{line}\n")).chain([format!("{name} {version}\n")]).collect();
+    std::fs::write(&file, new).map_err(|error| format!("记不下装了哪个版本：{error}"))
+}
+
+/// 管得着的那份在哪、是哪个版本：记了版本的旁边那份先用着，就换它；没有就是 `~/.edith/tools` 里的（没装过版本是空的）
+fn ours(name: &str) -> (PathBuf, String) {
+    if let Some(path) = beside(name) {
+        let version = noted(&path, name);
+        if !version.is_empty() {
+            return (path, version);
+        }
+    }
+    (installed_path(name), installed()[name]["version"].as_str().unwrap_or("").to_string())
+}
+
+/// 装着的工具：和 edith 放在一起的 → 装好的 → PATH 里的
 fn find(name: &str) -> Option<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.canonicalize().unwrap_or(exe).parent()?.join(executable(name))));
-    beside.into_iter().chain([installed_path(name)]).find(|path| path.is_file()).or_else(|| find_in_path(name))
+    beside(name).or_else(|| Some(installed_path(name)).filter(|path| path.is_file())).or_else(|| find_in_path(name))
 }
 
 /// edith tools run：接着跑它（标准输入输出、退出码都是它的），它起大脑用的就是这个 edith
@@ -99,13 +131,9 @@ pub fn run(name: &str, arguments: &[String]) -> Result<(), String> {
     Err(format!("跑不了 {}：{failed}", program.display()))
 }
 
-/// 一个工具程序的完整路径：装好的、PATH 里的；都没有、edith.tools 里有就下载（同 resolve，但一定回能直接打开的路径）
+/// 一个工具程序的完整路径：旁边的、装好的、PATH 里的；都没有、edith.tools 里有就下载（同 resolve，但一定回能直接打开的路径）
 pub fn locate(command: &str) -> Result<PathBuf, String> {
-    let tool = installed_path(command);
-    if tool.is_file() {
-        return Ok(tool);
-    }
-    if let Some(path) = find_in_path(command) {
+    if let Some(path) = find(command) {
         return Ok(path);
     }
     install(command)?;
@@ -163,9 +191,9 @@ pub fn install(name: &str) -> Result<String, String> {
     install_from(&index()?, name)
 }
 
-/// 装过的、有新版的才装，回装上的版本；不是 edith tools 装的不碰
+/// 装过的、有新版的才装，回装上的版本；不是 edith tools、Friday 客户端装的不碰
 pub fn update(name: &str) -> Result<Option<String>, String> {
-    let current = installed()[name]["version"].as_str().unwrap_or("").to_string();
+    let current = ours(name).1;
     if current.is_empty() {
         return Ok(None);
     }
@@ -185,42 +213,61 @@ fn install_from(index: &Value, name: &str) -> Result<String, String> {
     if asset["sha256"].as_str().is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&digest)) {
         return Err(format!("{name} 的包校验不对（下载不完整或被改过）"));
     }
-    // 解到临时目录，再换上
+    // 解到它旁边的临时目录，再换上
+    let destination = ours(name).0;
     let file = asset["file"].as_str().map(str::to_string).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("tool").to_string());
-    let staging = tools_dir().join(format!(".staging-{name}-{}", std::process::id()));
+    let staging = destination.with_file_name(format!(".staging-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let archive = staging.join(&file);
-    std::fs::write(&archive, &bytes).map_err(|error| error.to_string())?;
-    let program = staging.join(executable(name));
-    let unpacked = extract(&archive, &staging)
-        .map_err(|why| format!("解不开 {file}：{why}"))
-        .and_then(|()| if program.is_file() { Ok(()) } else { Err(format!("{file} 里没有 {}", executable(name))) });
-    if unpacked.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    let done = unpack(&staging, &file, &bytes, name).and_then(|program| swap(&program, &destination));
+    let _ = std::fs::remove_dir_all(&staging);
+    done.map_err(|error| format!("装不上 {name}：{error}"))?;
+    let version = version_of(index, tool);
+    if destination != installed_path(name) {
+        note(&destination, name, &version)?;
+        return Ok(version);
     }
-    unpacked?;
+    let mut record = installed();
+    record[name] = json!({ "version": version, "platform": platform(), "installed": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false) });
+    home::write_json(&tools_dir().join("installed.json"), &record)?;
+    Ok(version)
+}
+
+/// 包解到这个目录里，回里面的程序
+fn unpack(staging: &Path, file: &str, bytes: &[u8], name: &str) -> Result<PathBuf, String> {
+    let archive = staging.join(file);
+    std::fs::write(&archive, bytes).map_err(|error| error.to_string())?;
+    extract(&archive, staging).map_err(|why| format!("解不开 {file}：{why}"))?;
+    let program = staging.join(executable(name));
+    if !program.is_file() {
+        return Err(format!("{file} 里没有 {}", executable(name)));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
     }
-    let target = tools_dir().join(name);
-    std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-    // Windows 上正在跑的程序不能覆盖，先挪开
-    let destination = installed_path(name);
-    if destination.exists() {
-        let old = target.join(format!(".old-{}", std::process::id()));
-        let _ = std::fs::rename(&destination, &old);
-        let _ = std::fs::remove_file(&old);
+    Ok(program)
+}
+
+/// 换上新的。Windows 上正在跑的程序不能覆盖，先挪开（下次换时再删）；换不上就挪回来
+fn swap(program: &Path, destination: &Path) -> Result<(), String> {
+    let name = destination.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let olds = [format!("{name}.old-"), ".old-".to_string()];
+    for entry in destination.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if olds.iter().any(|old| file.starts_with(old)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
-    std::fs::rename(&program, &destination).map_err(|error| format!("装不上 {name}：{error}"))?;
-    let _ = std::fs::remove_dir_all(&staging);
-    let version = version_of(index, tool);
-    let mut record = installed();
-    record[name] = json!({ "version": version, "platform": platform(), "installed": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false) });
-    home::write_json(&tools_dir().join("installed.json"), &record)?;
-    Ok(version)
+    let old = destination.with_file_name(format!("{name}.old-{}", std::process::id()));
+    let moved = cfg!(windows) && std::fs::rename(destination, &old).is_ok();
+    let done = std::fs::rename(program, destination).map_err(|error| error.to_string());
+    if moved && done.is_err() {
+        let _ = std::fs::rename(&old, destination);
+    }
+    let _ = std::fs::remove_file(&old);
+    done
 }
 
 /// tar.gz / zip 都交给系统的 tar（macOS、Linux 自带；Windows 10 起的 tar.exe 也认 zip）
@@ -262,7 +309,7 @@ pub fn list() -> Result<Vec<(String, String, String, String)>, String> {
         for (name, tool) in index["tools"].as_object().into_iter().flatten() {
             let available =
                 if tool["assets"].get(platform()).is_some() { version_of(index, tool) } else { "（这个平台没有）".into() };
-            let current = record[name]["version"].as_str().unwrap_or("").to_string();
+            let current = ours(name).1;
             rows.push((name.clone(), current, available, tool["description"].as_str().unwrap_or("").to_string()));
         }
     }
