@@ -6,6 +6,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -176,14 +178,78 @@ fn fetch(location: &str) -> Result<Vec<u8>, String> {
         let path = location.strip_prefix("file://").unwrap_or(location);
         return std::fs::read(path).map_err(|error| format!("读不了 {path}：{error}"));
     }
-    let mut response = crate::http::agent().get(location).call().map_err(|error| format!("下载不了 {location}：{error}"))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("下载 {location}：HTTP {status}"));
+    download(location, QUIET)
+}
+
+/// 多久一个字节都没来就算卡住了，换一条连接接着下
+const QUIET: Duration = Duration::from_secs(30);
+
+/// 下整个文件。断了、卡住了（连接还开着，就是不来东西）从断的地方接着下；一连几次一点都没下到才算下不了
+fn download(url: &str, quiet: Duration) -> Result<Vec<u8>, String> {
+    let (mut bytes, mut misses) = (Vec::new(), 0);
+    loop {
+        let before = bytes.len();
+        let why = match piece(url, &mut bytes, quiet) {
+            Ok(()) => return Ok(bytes),
+            Err((why, true)) => why,
+            Err((why, false)) => return Err(why),
+        };
+        misses = if bytes.len() > before { 0 } else { misses + 1 };
+        if misses == 3 {
+            return Err(why);
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    let mut bytes = Vec::new();
-    response.body_mut().as_reader().read_to_end(&mut bytes).map_err(|error| format!("下载 {location} 断了：{error}"))?;
-    Ok(bytes)
+}
+
+/// 从已经有的后面接着下一段；没下完的：为什么、再试有没有用
+fn piece(url: &str, bytes: &mut Vec<u8>, quiet: Duration) -> Result<(), (String, bool)> {
+    let (tx, rx) = sync_channel(16);
+    let (location, had) = (url.to_string(), bytes.len());
+    // 卡住的读不出来也停不下：另起一个线程读，不等它了就丢下
+    std::thread::spawn(move || {
+        let mut request = crate::http::agent().get(&location);
+        if had > 0 {
+            request = request.header("Range", format!("bytes={had}-"));
+        }
+        let mut response = match request.call() {
+            Ok(response) => response,
+            Err(error) => return drop(tx.send(Err((format!("下载不了 {location}：{error}"), true)))),
+        };
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return drop(tx.send(Err((format!("下载 {location}：HTTP {status}"), status >= 500))));
+        }
+        // 不认从哪接着的：从头给
+        let _ = tx.send(Ok(Got::Start(status == 206)));
+        let (mut reader, mut buffer) = (response.body_mut().as_reader(), vec![0; 64 << 10]);
+        loop {
+            let sent = match reader.read(&mut buffer) {
+                Ok(0) => return drop(tx.send(Ok(Got::End))),
+                Ok(n) => tx.send(Ok(Got::Some(buffer[..n].to_vec()))),
+                Err(error) => return drop(tx.send(Err((format!("下载 {location} 断了：{error}"), true)))),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    loop {
+        match rx.recv_timeout(quiet) {
+            Ok(Ok(Got::Start(on))) => bytes.truncate(if on { had } else { 0 }),
+            Ok(Ok(Got::Some(more))) => bytes.extend(more),
+            Ok(Ok(Got::End)) => return Ok(()),
+            Ok(Err(why)) => return Err(why),
+            Err(_) => return Err((format!("下载 {url} 卡住了：{} 秒没有动静", quiet.as_secs()), true)),
+        }
+    }
+}
+
+enum Got {
+    /// 是不是接着前面的
+    Start(bool),
+    Some(Vec<u8>),
+    End,
 }
 
 /// 装（或更新）一个工具：下这个平台的包、核对 SHA-256、解开、换上
@@ -343,5 +409,58 @@ mod tests {
         extract(&root.join("包.tar.gz"), &into).unwrap();
         assert_eq!(std::fs::read_to_string(into.join("a.txt")).unwrap(), "在");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 假的下载站：每来一条连接照着答一次；body 之后 hang 的不关，就那么挂着。回地址、各次要的从哪开始
+    fn site(all: Vec<(&'static str, &'static str, bool)>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for (head, body, hang) in all {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let range = lines.by_ref().take_while(|line| !line.is_empty()).filter(|line| line.to_lowercase().starts_with("range:"));
+                let _ = tx.send(range.collect::<String>().to_lowercase());
+                if !head.is_empty() {
+                    let _ = stream.write_all(format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n{body}").as_bytes());
+                }
+                if hang {
+                    open.push(stream);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn goes_on_after_a_stall() {
+        let quiet = Duration::from_millis(400);
+        let get = |all| {
+            let (url, asked) = site(all);
+            (download(&url, quiet), asked.try_iter().collect::<Vec<_>>())
+        };
+        // 下到一半不动了、断了、连上了什么都不说：从有的后面接着要
+        let half = ("200 OK\r\nContent-Length: 6", "ab", true);
+        let (done, asked) = get(vec![
+            half,
+            ("", "", true),
+            ("206 Partial Content\r\nContent-Length: 4", "cd", false),
+            ("206 Partial Content\r\nContent-Length: 2", "ef", false),
+        ]);
+        assert_eq!(
+            (done.as_deref(), asked),
+            (Ok(&b"abcdef"[..]), ["", "range: bytes=2-", "range: bytes=2-", "range: bytes=4-"].map(String::from).to_vec())
+        );
+        // 不认的从头给：不重
+        assert_eq!(get(vec![half, ("200 OK\r\nContent-Length: 6", "abcdef", false)]).0.as_deref(), Ok(&b"abcdef"[..]));
+        // 没有这个文件：不再试；一直没动静：三次就算了
+        let (done, asked) = get(vec![("404 Not Found\r\nContent-Length: 0", "", false)]);
+        assert!(done.unwrap_err().contains("404") && asked.len() == 1);
+        let (done, asked) = get(vec![("", "", true), ("", "", true), ("", "", true)]);
+        assert!(done.unwrap_err().contains("卡住了") && asked.len() == 3);
     }
 }
