@@ -638,6 +638,8 @@ edith tools                    可装的和装了的（版本、有没有新的�
 edith tools install <工具>…     下载、核对 SHA-256、装到 ~/.edith/tools/<工具>/
 edith tools remove <工具>
 edith tools run <工具> [参数…]  跑装好的（和 edith 放在一起的也算）；没装就说没装，退出码 1
+edith tools have <工具>         「平台 版本」，没装的版本是空的
+edith tools take <工具> <版本> <SHA-256>   装标准输入送来的包：客户端替上不了 GitHub 的远程机器下好了送过去
 ```
 
 能力配置里写了 `edith-connect` 这样的名字、本机又没有时，大脑当场下载。`EDITH_TOOLS_INDEX` 可以换索引（网址或本地文件）。

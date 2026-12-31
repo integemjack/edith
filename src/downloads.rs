@@ -274,29 +274,47 @@ fn install_from(index: &Value, name: &str) -> Result<String, String> {
     let tool = index["tools"].get(name).ok_or(format!("edith.tools 里没有 {name}（edith tools 看有哪些）"))?;
     let asset = tool["assets"].get(platform()).ok_or(format!("{name} 没有这个平台（{}）的包", platform()))?;
     let url = asset["url"].as_str().ok_or("索引里没有包的地址")?;
-    let bytes = fetch(url)?;
-    let digest: String = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
-    if asset["sha256"].as_str().is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&digest)) {
+    let file = asset["file"].as_str().map(str::to_string).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("tool").to_string());
+    let version = version_of(index, tool);
+    put(name, &version, &file, &fetch(url)?, asset["sha256"].as_str())?;
+    Ok(version)
+}
+
+/// 这台是哪个平台的、管得着的那份是哪个版本（没有的、没记版本的是空的）
+pub fn have(name: &str) -> String {
+    format!("{} {}", platform(), ours(name).1)
+}
+
+/// 包别人下好了送过来（标准输入）：连着远程的客户端在它那边下，这台上不了 GitHub、下得慢都不要紧
+pub fn take(name: &str, version: &str, sha256: &str) -> Result<(), String> {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || version.split_whitespace().count() != 1 {
+        return Err(format!("不认识：{name} {version}"));
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut bytes).map_err(|error| format!("没收全：{error}"))?;
+    put(name, version, &format!("{name}.pack"), &bytes, Some(sha256))
+}
+
+/// 核对、解开、换上、记下版本
+fn put(name: &str, version: &str, file: &str, bytes: &[u8], sha256: Option<&str>) -> Result<(), String> {
+    let digest: String = sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    if sha256.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&digest)) {
         return Err(format!("{name} 的包校验不对（下载不完整或被改过）"));
     }
     // 解到它旁边的临时目录，再换上
     let destination = ours(name).0;
-    let file = asset["file"].as_str().map(str::to_string).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("tool").to_string());
     let staging = destination.with_file_name(format!(".staging-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let done = unpack(&staging, &file, &bytes, name).and_then(|program| swap(&program, &destination));
+    let done = unpack(&staging, file, bytes, name).and_then(|program| swap(&program, &destination));
     let _ = std::fs::remove_dir_all(&staging);
     done.map_err(|error| format!("装不上 {name}：{error}"))?;
-    let version = version_of(index, tool);
     if destination != installed_path(name) {
-        note(&destination, name, &version)?;
-        return Ok(version);
+        return note(&destination, name, version);
     }
     let mut record = installed();
     record[name] = json!({ "version": version, "platform": platform(), "installed": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false) });
-    home::write_json(&tools_dir().join("installed.json"), &record)?;
-    Ok(version)
+    home::write_json(&tools_dir().join("installed.json"), &record)
 }
 
 /// 包解到这个目录里，回里面的程序

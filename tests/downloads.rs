@@ -136,6 +136,26 @@ fn updates_the_one_beside_it() {
     assert_eq!(left, wanted);
     assert!(!home.join("tools").exists(), "另装了一份");
     assert_eq!(edith(&["tools", "update", "fake-tool"]), "");
+    // 客户端下好了送过来：不看索引；收到的不对就不动
+    std::fs::write(&notes, "fake-tool v0.0.1\n").unwrap();
+    std::fs::write(&tool, "旧的").unwrap();
+    assert_eq!(edith(&["tools", "have", "nope"]).trim_end().split(' ').count(), 1);
+    let platform = edith(&["tools", "have", "fake-tool"]).trim_end().strip_suffix(" v0.0.1").unwrap().to_string();
+    assert!(PLATFORMS.contains(&platform.as_str()), "{platform}");
+    let archive = home.join("fake-tool-v9.9.9.tar.gz");
+    let digest: String = sha2::Sha256::digest(std::fs::read(&archive).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let give = |sha256: &str| {
+        let mut command = Command::new(bin.join(name("edith")));
+        command.args(["tools", "take", "fake-tool", "v9.9.7", sha256]).current_dir(&work).env("EDITH_HOME", &home);
+        command.env("EDITH_TOOLS_INDEX", home.join("没有这个")).stdin(std::fs::File::open(&archive).unwrap()).output().unwrap()
+    };
+    let refused = give(&"00".repeat(32));
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("校验不对"), "{}", text(&refused));
+    assert_eq!(std::fs::read(&tool).unwrap(), "旧的".as_bytes());
+    let done = give(&digest);
+    assert!(String::from_utf8_lossy(&done.stdout).contains("装好了 fake-tool v9.9.7"), "{}", text(&done));
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "fake-tool v9.9.7\n");
+    assert!(edith(&["tools", "run", "fake-tool", "--version"]).starts_with("edith "));
     // 换着的时候它还在跑（Windows 上盖不掉，要先挪开）
     std::fs::write(&notes, "fake-tool v0.0.1\n").unwrap();
     let mut running = Command::new(&tool)

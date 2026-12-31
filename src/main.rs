@@ -135,6 +135,8 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
   edith tools                      列出 edith.tools 里的工具（装了哪个版本、有没有新的）
   edith tools install <工具>       下载、装上（edith-websocket、edith-connect……；能力要用时也会自己下）
   edith tools remove <工具>        去掉
+  edith tools have <工具>          这台是什么平台、装着哪个版本
+  edith tools take <工具> <版本> <SHA-256>   装标准输入送来的包（客户端替远程那台下好了送过去）
   edith tools run <工具> [参数…]   跑装好的（和 edith 放在一起的也算），没装就说没装
   edith --pack | ssh <主机> edith --unpack   把这台的模型和密钥、在线服务、记忆、MCP 服务、技能、命令、子智能体带到那台（已经有的不盖；--list 只看缺什么、哪些密钥不一样）
   edith --give <目录> <会话> | ssh <主机> edith --take <目录>   把一段会话连同附件、项目文件带到那台接着聊（那边改得更晚的文件不动，--over 才换）
@@ -910,6 +912,16 @@ fn tools_command(arguments: &[String]) -> Result<(), String> {
                 let version = downloads::install(name)?;
                 println!("装好了 {name} {version}");
             }
+            Ok(())
+        }
+        // 客户端给远程那台换新的用：问是什么平台、哪个版本；包从标准输入送过来
+        Some("have") if arguments.len() == 2 => {
+            println!("{}", downloads::have(&arguments[1]));
+            Ok(())
+        }
+        Some("take") if arguments.len() == 4 => {
+            downloads::take(&arguments[1], &arguments[2], &arguments[3])?;
+            println!("装好了 {} {}", arguments[1], arguments[2]);
             Ok(())
         }
         Some("remove") if arguments.len() == 2 => {
