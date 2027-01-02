@@ -134,6 +134,7 @@ const HELP: &str = "EDITH——能自己把事做完的大脑。按目录工作�
   edith agents [--json]            列出现成的子智能体（~/.edith/agents、~/.claude/agents、Friday 的、项目的 .edith/.claude/.friday 下的 agents）
   edith tools                      列出 edith.tools 里的工具（装了哪个版本、有没有新的）
   edith tools install <工具>       下载、装上（edith-websocket、edith-connect……；能力要用时也会自己下）
+  edith tools update <工具>        有新版就换上（edith 是它自己）
   edith tools remove <工具>        去掉
   edith tools have <工具>          这台是什么平台、装着哪个版本
   edith tools take <工具> <版本> <SHA-256>   装标准输入送来的包（客户端替远程那台下好了送过去）

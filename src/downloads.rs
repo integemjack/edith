@@ -16,6 +16,9 @@ use crate::home;
 
 const INDEX: &str = "https://github.com/integemjack/edith.tools/releases/download/index/index.json";
 
+/// edith 自己的包在哪（`EDITH_RELEASES` 可以换：网址或本地目录，里面有 SHA256SUMS 和各个包）
+const RELEASES: &str = "https://github.com/integemjack/edith/releases/latest/download";
+
 const VERSIONS: &str = ".versions";
 
 /// 一个工具在索引里的版本（各个工具各自发版：tools.<工具>.version；以前所有工具一个版本，在顶上的 version）
@@ -257,17 +260,52 @@ pub fn install(name: &str) -> Result<String, String> {
     install_from(&index()?, name)
 }
 
-/// 装过的、有新版的才装，回装上的版本；不是 edith tools、Friday 客户端装的不碰
+/// 装过的、有新版的才装，回装上的版本；不是 edith tools、Friday 客户端装的不碰。`edith` 是它自己
 pub fn update(name: &str) -> Result<Option<String>, String> {
     let current = ours(name).1;
     if current.is_empty() {
         return Ok(None);
+    }
+    if name == "edith" {
+        return renew(&current);
     }
     let index = index()?;
     if index["tools"].get(name).is_none_or(|tool| version_of(&index, tool) == current) {
         return Ok(None);
     }
     install_from(&index, name).map(Some)
+}
+
+/// 自己有新版就换上：正在跑的大脑看到文件换了，闲下来自己让位（main.rs）
+fn renew(current: &str) -> Result<Option<String>, String> {
+    let releases = std::env::var("EDITH_RELEASES").ok().filter(|place| !place.is_empty()).unwrap_or_else(|| RELEASES.into());
+    let sums = String::from_utf8_lossy(&fetch(&format!("{releases}/SHA256SUMS"))?).into_owned();
+    let (sha256, file, version) = package(&sums, platform()).ok_or(format!("最新那版没有这个平台（{}）的包", platform()))?;
+    if !newer(version, current) {
+        return Ok(None);
+    }
+    put("edith", version, file, &fetch(&format!("{releases}/{file}"))?, Some(sha256))?;
+    Ok(Some(version.to_string()))
+}
+
+/// SHA256SUMS 里这个平台的那个包：（校验值，文件名，版本）
+fn package<'a>(sums: &'a str, platform: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    sums.lines().find_map(|line| {
+        let (sha256, file) = line.trim().split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        let stem = file.strip_suffix(".tar.gz").or_else(|| file.strip_suffix(".zip"))?;
+        let version = stem.strip_prefix("edith-")?.strip_suffix(platform)?.strip_suffix('-')?;
+        numbers(version).map(|_| (sha256, file, version))
+    })
+}
+
+fn numbers(version: &str) -> Option<Vec<u64>> {
+    version.strip_prefix('v')?.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// 记着的不像版本号的不换
+fn newer(version: &str, current: &str) -> bool {
+    numbers(version).zip(numbers(current)).is_some_and(|(version, current)| version > current)
 }
 
 fn install_from(index: &Value, name: &str) -> Result<String, String> {
@@ -306,7 +344,13 @@ fn put(name: &str, version: &str, file: &str, bytes: &[u8], sha256: Option<&str>
     let staging = destination.with_file_name(format!(".staging-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let done = unpack(&staging, file, bytes, name).and_then(|program| swap(&program, &destination));
+    let done = unpack(&staging, file, bytes, name).and_then(|program| {
+        // 换上一个跑不起来的大脑，就再没有谁能换回来
+        if name == "edith" {
+            runs(&program)?;
+        }
+        swap(&program, &destination)
+    });
     let _ = std::fs::remove_dir_all(&staging);
     done.map_err(|error| format!("装不上 {name}：{error}"))?;
     if destination != installed_path(name) {
@@ -322,16 +366,24 @@ fn unpack(staging: &Path, file: &str, bytes: &[u8], name: &str) -> Result<PathBu
     let archive = staging.join(file);
     std::fs::write(&archive, bytes).map_err(|error| error.to_string())?;
     extract(&archive, staging).map_err(|why| format!("解不开 {file}：{why}"))?;
-    let program = staging.join(executable(name));
-    if !program.is_file() {
-        return Err(format!("{file} 里没有 {}", executable(name)));
-    }
+    // edith 自己的包里还有一层目录
+    let inner = file.strip_suffix(".tar.gz").or_else(|| file.strip_suffix(".zip")).unwrap_or(file);
+    let places = [staging.join(executable(name)), staging.join(inner).join(executable(name))];
+    let program = places.into_iter().find(|path| path.is_file()).ok_or(format!("{file} 里没有 {}", executable(name)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
     }
     Ok(program)
+}
+
+fn runs(program: &Path) -> Result<(), String> {
+    let output = friday_core::launch::output(std::process::Command::new(program).arg("--version")).map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("新的跑不起来：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(())
 }
 
 /// 换上新的。Windows 上正在跑的程序不能覆盖，先挪开（下次换时再删）；换不上就挪回来
@@ -452,6 +504,16 @@ mod tests {
             std::thread::sleep(Duration::from_secs(20));
         });
         (url, rx)
+    }
+
+    #[test]
+    fn finds_its_own_package() {
+        let sums =
+            "AA  SHA256SUMS\nb1  edith-v0.1.9-linux-x64.tar.gz\nb2 *edith-v0.1.9-windows-x64.zip\nb3  edith-latest-linux-x86.tar.gz\n";
+        assert_eq!(package(sums, "linux-x64"), Some(("b1", "edith-v0.1.9-linux-x64.tar.gz", "v0.1.9")));
+        assert_eq!(package(sums, "windows-x64"), Some(("b2", "edith-v0.1.9-windows-x64.zip", "v0.1.9")));
+        assert_eq!((package(sums, "linux-x86"), package(sums, "x64")), (None, None));
+        assert!(newer("v0.1.10", "v0.1.9") && !newer("v0.1.9", "v0.1.9") && !newer("v0.1.9", "v0.2.0") && !newer("v0.2.0", "自己编的"));
     }
 
     #[test]

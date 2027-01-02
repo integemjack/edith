@@ -280,6 +280,9 @@ MCP 服务每次请求再多 2.1k，而大多数用不上（改完实测：「�
 `~/.edith/projects/` 下换成 `.jsonl`，`main-session` 删掉；能力配置里经 `edith-mcp` 接的 MCP 服务（edith.tools 已经没有它了）、
 更早的 `"protocol": "mcp"` 项，挪进同一层的 MCP 配置。
 
+`edith tools update edith` 把自己换成最新的发布（integemjack/edith 的 `SHA256SUMS`，核对、试跑过才换；`EDITH_RELEASES` 换地方）。只管 `.versions` 里记了版本的，
+自己编的不碰。没有界面连着的机器上由 edith-friday 常驻的那份每小时跑一次（edith.tools 的 docs/FRIDAY.md），连着的桌面端也每小时看一次。
+
 界面连着的大脑（`edith run --linger`）自己换新版：程序文件换了、10 秒里手上没有在做的，就退出让位，界面马上接上新起的。
 停在那儿等的不算在做——等批准、等回答、等密钥、等额度、等网，自己的、派出去的都一样：都记着的（见上面「大脑重启以后」），新的接着等，
 界面上还是那张卡片。只要有一样真在做、或者停着的接不回来（终端里打的、Claude Code 等额度的、助手自己那一轮），就等它完。

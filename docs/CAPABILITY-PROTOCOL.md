@@ -636,6 +636,7 @@ Release 上是这个工具每个平台一个包）；固定的 `index` Release �
 ```
 edith tools                    可装的和装了的（版本、有没有新的）
 edith tools install <工具>…     下载、核对 SHA-256、装到 ~/.edith/tools/<工具>/
+edith tools update <工具>…      装过的、有新版的才装，没新的什么也不说；`edith` 是它自己（见 EDITH.md「升级」）
 edith tools remove <工具>
 edith tools run <工具> [参数…]  跑装好的（和 edith 放在一起的也算）；没装就说没装，退出码 1
 edith tools have <工具>         「平台 版本」，没装的版本是空的

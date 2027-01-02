@@ -175,3 +175,80 @@ fn updates_the_one_beside_it() {
     assert_eq!(std::fs::read(&tool).unwrap(), "自己编的".as_bytes());
     assert!(!notes.exists() && home.join("tools/fake-tool").join(name("fake-tool")).is_file());
 }
+
+/// 它自己：旁边记了版本、发布里有更新的才换；校验不对、跑不起来的不换。正在跑的大脑闲下来自己让位
+#[test]
+fn updates_itself() {
+    let (work, home) = scratch("itself");
+    let (bin, releases) = (home.join("装在这"), home.join("发布"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = if cfg!(windows) { "edith.exe" } else { "edith" };
+    let (program, notes) = (bin.join(exe), bin.join(".versions"));
+    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &program).unwrap();
+    let edith = |args: &[&str]| {
+        let mut command = Command::new(&program);
+        command.args(args).current_dir(&work).env("EDITH_HOME", &home).env("EDITH_RELEASES", &releases).output().unwrap()
+    };
+    let platform = String::from_utf8_lossy(&edith(&["tools", "have", "nope"]).stdout).trim().to_string();
+    // 里面还有一层目录，和真的一样；what 是里面的程序
+    let publish = |version: &str, what: &[u8], sha256: Option<&str>| {
+        let name = format!("edith-{version}-{platform}");
+        std::fs::create_dir_all(releases.join(&name)).unwrap();
+        std::fs::write(releases.join(&name).join(exe), what).unwrap();
+        let file = format!("{name}.tar.gz");
+        assert!(Command::new("tar").args(["-czf", &file, &name]).current_dir(&releases).status().unwrap().success());
+        let digest: String =
+            sha2::Sha256::digest(std::fs::read(releases.join(&file)).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+        let sums = format!("{}  edith-{version}-别的平台.tar.gz\n{}  {file}\n", "00".repeat(32), sha256.unwrap_or(&digest));
+        std::fs::write(releases.join("SHA256SUMS"), sums).unwrap();
+    };
+    let update = || edith(&["tools", "update", "edith"]);
+    let same = || {
+        let output = update();
+        assert!(output.status.success() && output.stdout.is_empty(), "{}", text(&output));
+    };
+    let mut new = std::fs::read(&program).unwrap();
+    new.extend(b"new");
+    let old = std::fs::read(&program).unwrap();
+    // 自己编的（没记版本）：看都不看
+    same();
+    std::fs::write(&notes, "edith-friday v1.0.0\nedith v0.1.9\n").unwrap();
+    let missing = update();
+    assert!(!missing.status.success(), "{}", text(&missing));
+    for version in ["v0.1.9", "v0.1.8"] {
+        publish(version, &new, None);
+        same();
+    }
+    let zeros = "00".repeat(32);
+    for (what, sha256, why) in [(&new[..], Some(zeros.as_str()), "校验不对"), ("坏的".as_bytes(), None, "装不上 edith")] {
+        publish("v0.1.10", what, sha256);
+        let refused = update();
+        assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains(why), "{}", text(&refused));
+        assert!(std::fs::read(&program).unwrap() == old, "换了：{why}");
+    }
+    let mut brain = Command::new(&program)
+        .args(["run", "--idle", "--linger", "600"])
+        .current_dir(&work)
+        .env("EDITH_HOME", &home)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(brain.try_wait().unwrap().is_none(), "大脑没起来");
+    publish("v0.1.10", &new, None);
+    let done = update();
+    assert!(String::from_utf8_lossy(&done.stdout).contains("装好了 edith v0.1.10"), "{}", text(&done));
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "edith-friday v1.0.0\nedith v0.1.10\n");
+    assert!(
+        std::fs::read(&program).unwrap() == new
+            && !std::fs::read_dir(&bin).unwrap().any(|one| one.unwrap().file_name().to_string_lossy().contains("staging"))
+    );
+    same();
+    let gone = (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        brain.try_wait().unwrap().is_some()
+    });
+    let _ = brain.kill();
+    let _ = brain.wait();
+    assert!(gone, "换了新版，旧的大脑没让位");
+}
