@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use common::{alive, command, edith, fake, fake_model, fake_server, kill, python, registry, scratch, text};
+use common::{alive, command, copy_program, edith, fake, fake_model, fake_server, kill, python, registry, scratch, text};
 use serde_json::{Value, json};
 
 /// 写 capabilities.json：假能力，script 是它握手后按时发的消息
@@ -855,14 +855,14 @@ fn own_copy(home: &Path) -> std::path::PathBuf {
     let dir = home.join("bin");
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join(if cfg!(windows) { "edith.exe" } else { "edith" });
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &exe).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_edith"), &exe);
     exe
 }
 
 /// 装新版本：换掉程序文件（Unix 上像部署脚本那样 mv 盖过去；Windows 上跑着的程序文件不能删，改名后放新的）
 fn upgrade(exe: &Path) {
     let fresh = exe.with_extension("new");
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &fresh).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_edith"), &fresh);
     std::fs::OpenOptions::new().append(true).open(&fresh).unwrap().write_all(b"\0").unwrap();
     if cfg!(windows) {
         std::fs::rename(exe, exe.with_extension(uuid::Uuid::new_v4().to_string())).unwrap();

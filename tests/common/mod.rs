@@ -41,6 +41,16 @@ pub fn fake_model(log: &Path) -> FakeModel {
     model
 }
 
+/// 拷一份马上要跑的程序。不自己写：写着的那一刻别的测试正好起了个进程，那个进程也拿着它，Linux 上就说「正被占用」跑不了
+pub fn copy_program(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    if cfg!(unix) {
+        assert!(Command::new("cp").args([from, to]).status().unwrap().success());
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
 /// 在跑的大脑的登记
 pub fn registry(home: &Path) -> Vec<serde_json::Value> {
     std::fs::read_dir(home.join("instances"))

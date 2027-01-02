@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
-use common::{edith, fake_model, scratch, text};
+use common::{copy_program, edith, fake_model, scratch, text};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -32,7 +32,7 @@ fn fake_index(root: &Path, corrupt: bool) -> std::path::PathBuf {
     let staging = root.join("staging");
     std::fs::create_dir_all(&staging).unwrap();
     let exe = if cfg!(windows) { "fake-tool.exe" } else { "fake-tool" };
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), staging.join(exe)).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_edith"), staging.join(exe));
     let archive = root.join("fake-tool-v9.9.9.tar.gz");
     let status = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&staging).arg(exe).status().unwrap();
     assert!(status.success());
@@ -110,7 +110,7 @@ fn updates_the_one_beside_it() {
     let name = |tool: &str| if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };
     let bin = home.join("放在一起的");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), bin.join(name("edith"))).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_edith"), bin.join(name("edith")));
     let (tool, notes) = (bin.join(name("fake-tool")), bin.join(".versions"));
     std::fs::write(&tool, "旧的").unwrap();
     let edith = |args: &[&str]| {
@@ -184,7 +184,7 @@ fn updates_itself() {
     std::fs::create_dir_all(&bin).unwrap();
     let exe = if cfg!(windows) { "edith.exe" } else { "edith" };
     let (program, notes) = (bin.join(exe), bin.join(".versions"));
-    std::fs::copy(env!("CARGO_BIN_EXE_edith"), &program).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_edith"), &program);
     let edith = |args: &[&str]| {
         let mut command = Command::new(&program);
         command.args(args).current_dir(&work).env("EDITH_HOME", &home).env("EDITH_RELEASES", &releases).output().unwrap()
